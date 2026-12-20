@@ -1,0 +1,27 @@
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c	2026-12-19 13:05:56.442057820 +0000
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c	2026-12-19 13:05:56.444504934 +0000
+@@ -12392,15 +12392,22 @@
+      * non-conformant are incomplete Mesa drivers and Vulkan-on-12. hasvk is one
+      * example of a non-conformant driver that's built by default.
+      * -flibit
++     *
++     * Nativ v156: on Android the player explicitly imports a custom driver
++     * (malisx2/PanVK report conformanceVersion 0.0.0.0 while exposing every
++     * feature SDL checks), so a non-conformant device is accepted here and
++     * ranked below every conformant one instead of being rejected outright
++     * ("Failed to determine a suitable physical device" on Mali-G52/G57).
+      */
+     if (!isConformant) {
+-        return 0;
++        SDL_LogWarn(SDL_LOG_CATEGORY_GPU,
++                    "Nativ v156: accepting non-conformant Vulkan driver (conformanceVersion major < 1), ranked below conformant devices");
+     }
+ 
+     /* Apply a large bias on the devicePriority so that we always respect the order in the priority arrays.
+      * We also rank by e.g. VRAM which should have less influence than the device type.
+      */
+-    Uint64 devicePriorityValue = devicePriority[deviceType] * 1000000;
++    Uint64 devicePriorityValue = isConformant ? devicePriority[deviceType] * 1000000 : 1;
+ 
+     if (*deviceRank < devicePriorityValue) {
+         /* This device outranks the best device we've found so far!
