@@ -8,6 +8,7 @@ original paths. Run once after cloning, before building libmain:
     python3 tools/restore_binary_assets.py
 """
 import base64
+import gzip
 import os
 import sys
 
@@ -32,6 +33,17 @@ def main():
         with open(dst, "wb") as f:
             f.write(data)
         print("restored", rel, len(data), "byte")
+    # Generated FSR shader header, stored gzipped+base64 (too large for one push).
+    rel = "nativ-SP/runtime/gfx/fsr_shaders.h"
+    src = os.path.join(ROOT, rel + ".gz.b64")
+    if not os.path.isfile(src):
+        print("missing", src)
+        return 1
+    with open(src, "rb") as f:
+        data = gzip.decompress(base64.b64decode(f.read()))
+    with open(os.path.join(ROOT, rel), "wb") as f:
+        f.write(data)
+    print("restored", rel, len(data), "byte")
     return 0
 
 

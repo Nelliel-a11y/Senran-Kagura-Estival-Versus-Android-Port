@@ -40,3 +40,6 @@ dev/local.env
 docs/android.md
 *.muse-github-snapshot-sync.json
 *.muse-github-snapshot-sync.json.tmp-*
+
+# Generated FSR shader header (stored as .gz.b64)
+nativ-SP/runtime/gfx/fsr_shaders.h
