@@ -1,0 +1,42 @@
+# Game data and private files -- never commit
+*.pkg
+*.bin
+work.bin
+dump/
+library/
+android-export/
+toolchain-android/
+id-patch/
+android-importer/assets/
+*.apk
+*.idsig
+*.keystore
+*.jks
+*.log
+logs/
+*.zip
+*.psv
+savedata*.dat
+
+# Build outputs
+build/
+work/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+launcher/nativ
+launcher/nativ.exe
+launcher/SDL3.dll
+
+# Restored binary assets (stored as .b64 in the repo)
+nativ-SP/runtime/ui/touch_icons.png
+nativ-SP/runtime/ui/touch_icons_gray.png
+nativ-SP/runtime/ui/settings_skin.png
+nativ-SP/third_party/kenney-prompts/prompts.png
+
+# Local/private config
+dev/local.env
+docs/android.md
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*
