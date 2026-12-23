@@ -33,12 +33,21 @@
 #include "view_swz.h"
 #include "shadow_ident.h"   /* Senran v90: identity depth-view gate + reject reasons */
 #include "bind_memo.h"      /* Senran v91: negative target_view memo */
+#include "tex_index.h"      /* texture hint index, 4-way (texhash scan avoidance) */
+#include "shader_predict.h" /* vc217: predicted-shader pass gate (Android Vulkan too) */
 #include "mapped_cache.h"   /* Senran v99 stage 1 persistent index cache rules */
 #include "ring_dedup.h"     /* Senran v103 within-batch exact ring-copy dedup */
 #include "effects_shadow.h" /* Senran v112 effects/shadow modes + classification */
+#include "mob_low.h"        /* Senran v193 mob pairs/geometry (vc217: tag, never skip) */
+#include "half_layer.h"     /* vc217 candidate: mob pct / particle 0.5x layers */
+#include "desc_census.h"    /* descriptor-layout census (diagnostic only) */
 #include "sub3d.h"          /* Senran v116 sub-1x 3D layer classification */
+#include "render_scale.h"   /* main resolution 1x..6x, quarter units */
+#include "serial_gap.h"     /* guest/render serial gap counters */
 #include "view_u16.h"
 #include "pass_count.h"
+#include "rame_census.h"  /* census rame 2026-12-23: counter-only, env-gated */
+#include "timing_gate.h"  /* per-draw timer gate: fence stats alone must not enable timers */
 #include "target_rows.h"
 #ifdef __linux__
 #include <sched.h>   /* Senran v8: build-worker affinity */
@@ -85,19 +94,26 @@ static int trace_sync(void);
 static int uniform_slim_on(void) { static int v=-1; if(v<0){const char*e=getenv("RECOMP_UNIFORM_SLIM"); v=!(e&&*e=='0');} return v; } /* v106 default on, =0 v105 layout */
 /* The per-draw timers below (the t_* accumulators and the hitch thresholds) read the clock ~20 times a draw
  * whether or not anything prints them: clock_gettime/mach_absolute_time was 5.5-6% of the render thread's
- * on-CPU time at every render scale, ~1 ms per heavy frame. us_now() returns 0 unless something reads the
- * timers -- RECOMP_GPU_STATS, RECOMP_HITCH_LOG, RECOMP_GPU_FENCE_STATS, or RECOMP_GPU_TIMERS=1 to force them
- * on (=0 forces them off: the A/B of the clock reads) -- resolved once. Every use in this file is an
- * accumulator or a threshold test, so zeros are harmless; the metrics line's render time is gfx_dispatch.c's
- * own clock. */
+ * on-CPU time at every render scale, ~1 ms per heavy frame (comment estimate, not a phone A/B). us_now()
+ * returns 0 unless something reads the timers -- RECOMP_GPU_STATS, RECOMP_HITCH_LOG/diag_hitch,
+ * record-stats (incl. the rame census), the full metrics overlay (level 2 only), or RECOMP_GPU_TIMERS=1
+ * to force them on (=0 forces them off, overlay included: the A/B of the clock reads) -- resolved once,
+ * except the full-overlay request. RECOMP_GPU_FENCE_STATS and the perflog CSV are NOT reasons: the launch
+ * sets fence stats =1 for the HUD GPU row, and Kirim log needs the perflog CSV, but neither may tax every
+ * draw; the CSV's timer-derived columns read -1 (not collected) instead. Fence marks stamp themselves
+ * with plat_now_us() directly (timing_gate.h), so normal play no longer pays per-draw clock reads just
+ * because fence stats or the CSV exist. Every us_now() use is an accumulator or a threshold
+ * test, so zeros are harmless; the metrics line's render time is gfx_dispatch.c's own clock. */
+static int record_stats_on(void);   /* defined below; its record/issue split reads us_now() */
 static int timing_on(void) {
 	static int v = -1, off;   /* off: RECOMP_GPU_TIMERS=0, which also keeps the full overlay's timers off */
 	if (v < 0) {
-		const char *e = getenv("RECOMP_GPU_TIMERS"), *h = getenv("RECOMP_HITCH_LOG");
-		{ extern int settings_int(const char *, int); v = e && *e ? atoi(e) != 0 : getenv("RECOMP_GPU_STATS") != 0 || (h && *h && atoi(h) > 0) || getenv("RECOMP_GPU_FENCE_STATS") != 0 || settings_int("diag_hitch", 0) != 0; }
-		off = e && *e && atoi(e) == 0;
+		extern int settings_int(const char *, int);
+		v = recomp_timing_base_on(getenv("RECOMP_GPU_TIMERS"), getenv("RECOMP_GPU_STATS"),
+		                          getenv("RECOMP_HITCH_LOG"), settings_int("diag_hitch", 0),
+		                          record_stats_on(), &off);
 	}
-	return v || (!off && metrics_costs_wanted());   /* (the full overlay shows the build and wait times: on while it does) */
+	return recomp_timing_on(v, off, metrics_timers_wanted());   /* (only the full overlay shows the build/wait/step times: on while it does; perflog alone never) */
 }
 static uint64_t us_now(void) { return timing_on() ? plat_now_us() : 0; }
 /* Senran v72 CPU-lean bits (RECOMP_CPU_LEAN, launch sets 15; 0 = v71 paths):
@@ -127,19 +143,23 @@ static GfxGpuFrameCosts last_costs;
 void gfx_gpu_last_frame_costs(GfxGpuFrameCosts *out) { *out = last_costs; }
 int gfx_gpu_perf_steps(uint64_t *us, int n) {   /* (DECKPERF-01: the performance log's step columns; the same buckets as RECOMP_GPU_STATS' "gpu time" line) */
 	const GfxGpuFrameCosts *c = &last_costs;
+	if (!c->timers_collected) return 0;   /* perflog alone: steps not collected, the CSV columns read -1, never a measured 0.00 */
 	const uint64_t v[GFX_PERF_STEPS] = { c->t_total, c->t_setup, c->t_vfetch, c->t_shader, c->t_pipe_get, c->t_vbuf, c->t_bind, c->t_texhash, c->t_texup, c->t_scene_sync, c->t_pass, c->t_submit };
 	int k = 0; for (; k < n && k < GFX_PERF_STEPS; k++) us[k] = v[k];
 	return k;
 }
-/* the full performance overlay (metrics.c, once a game frame while it shows): the frame just presented's shader and
- * pipeline builds and their time, texture uploads, waits (target downloads, readbacks, ring wraps) and draws skipped
- * for an unfinished build; 0 on the software backend */
+/* the full performance overlay and the perflog (metrics.c, once a game frame while either wants costs): the frame just
+ * presented's shader and pipeline builds and their time, texture uploads, waits (target downloads, readbacks, ring
+ * wraps) and draws skipped for an unfinished build; 0 on the software backend. The counts are always real; build_us /
+ * wait_us are UINT64_MAX when that frame's per-draw timers did not run (perflog alone, RECOMP_GPU_TIMERS=0), so the
+ * CSV/snapshot prints -1 (not collected) instead of a measured-looking 0.00 */
 static SDL_GPUDevice *gpu(void);
 int gfx_gpu_overlay_costs(uint32_t *builds, uint32_t *uploads, uint32_t *skipped, uint64_t *build_us, uint64_t *wait_us) {
 	if (!gpu()) return 0;
 	const GfxGpuFrameCosts *c = &last_costs;
 	*builds = c->shaders + c->pipes; *uploads = c->tex_uploads; *skipped = c->skipped;
-	*build_us = c->t_shader + c->t_pipe; *wait_us = c->t_tgt_download + c->t_readback_wait + c->t_ring_wait;
+	if (c->timers_collected) { *build_us = c->t_shader + c->t_pipe; *wait_us = c->t_tgt_download + c->t_readback_wait + c->t_ring_wait; }
+	else *build_us = *wait_us = UINT64_MAX;
 	return 1;
 }
 /* Senran v42 ring diet: sizes env-tunable in MiB (RECOMP_VRING_MB etc), defaults the old
@@ -195,11 +215,12 @@ static uint64_t t_vfetch, t_texhash, t_texup, t_tsync, t_view, t_submit, t_shade
  * so the burn recording cost (~19-21 ms at 800-900 draws) names its sub-cost before any
  * uniform-trim/raw-Vulkan change. Counters only in issue_draws; two extra clocks per draw
  * around the bounds/mix test and the uniform fill. Off = one cached getenv test. */
-static struct { uint64_t t_record, t_issue, t_bounds, t_uniform;
+static struct { uint64_t t_record, t_issue, t_bounds, t_uniform, t_hud;
 	uint32_t draws, issued, pipe_bind, vp_set, sc_set, stencil_set, storage_bind,
 		vu_push, vu_same, fu_push, fu_same, fsamp_bind, fsamp_same,
 		vsamp_bind, vsamp_same, index_bind, draw_calls, merge_cand, merge_runs; } rec_stats;
 static uint64_t merge_cand_total, merge_draw_total;   /* v83: consecutive same-state draws (log-only merge evidence) */
+static DescCensus desc_census;   /* descriptor-layout census: noted in issue_draws only while record-stats (Diagnostik) is on, reported+reset with the gpu record line */
 /* Senran v86 efficiency counters (gpu mem2 line): fetch copies full-rect vs
  * DONT_CARE, texture-budget trims after upload, blended draws and their
  * fragment sampler units (the sampled-blend load, counted where fs is known). */
@@ -241,17 +262,36 @@ enum { V88_FETCH_COPY, V88_FETCH_PX, V88_FETCH_REQ, V88_FETCH_COAL, V88_SCENE_SE
 static uint64_t v88c[V88_N];
 static int fetch_dontcare_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_FETCH_DONT_CARE"); v = !(e && *e == '0'); } return v; }
 static int tex_trim_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_TEX_BUDGET_TRIM"); v = !(e && *e == '0'); } return v; }
-static int record_stats_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_RECORD_STATS"); v = e && *e && *e != '0'; } return v; }
+static int rame_census_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_RAME_CENSUS"); v = e && *e && *e != '0'; } return v; }   /* census rame: counter-only; menyalakan pass-count + record-stats supaya satu sesi ramai memberi pass-break + CPU recording split tanpa toggle Diagnostik */
+static int record_stats_on(void) { static int v = -1; if (v < 0) { extern int settings_int(const char *, int); const char *e = getenv("RECOMP_RECORD_STATS"); v = e && *e ? *e != '0' : (rame_census_on() || settings_int("diag_hitch", 0) != 0); } return v; }   /* 196+: ikut toggle "Diagnostik hitch" (menu Performance) bila env tidak di-set, supaya rincian pass_ms + merge-cand tercatat di sesi diagnostik tanpa edit launch.txt; RECOMP_RECORD_STATS=0 tetap mematikan */
 static uint64_t write_clock;   /* bumps whenever a GPU target or depth surface gets new content: views (see target_view) follow it */
 /* Senran v91 bind memo (bind_memo.h): serial bumps at every structural
- * change of the target/depth tables (scene begin, entry create/repurpose/
- * recreate, depth fmt/type/ms change); only proven non-overlapping
- * descriptors are cached, get_texture freshness still runs per bind.
- * RECOMP_BIND_MEMO=0 restores the v90 scan on every bind. */
+ * change of the target/depth tables (entry create/repurpose/recreate,
+ * depth fmt/type/ms change, target kind switch, render-scale change);
+ * only proven non-overlapping descriptors are cached, get_texture
+ * freshness still runs per bind. RECOMP_BIND_MEMO=0 restores the v90
+ * scan on every bind.
+ * vc215-fix stutter (satu variabel, visual identik): scene begin TIDAK
+ * lagi menaikkan serial. Log vc215 G85: serial 5741, memo hit 440038
+ * scan 277035 -- bump per scene (~2,6 seg/frame) membatalkan memo tiap
+ * scene sehingga bind pertama tiap tekstur per scene memindai ulang
+ * tabel target/depth (bind_ms G85 3,67 ms/frame). Jawaban negatif
+ * hanya bergantung struktur tabel, dan setiap perubahan struktur
+ * menaikkan serial di titiknya sendiri (audit di bind_memo.h);
+ * pelepasan idle hanya menghilangkan overlap (negatif tetap benar),
+ * pembuatan ulang menaikkan serial. Bukti aktivasi log berikut:
+ * serial jauh di bawah jumlah scene, scan/frame turun, hit naik. */
 static uint64_t bind_serial = 1;
 static BindMemoEntry bind_memo_tab[BIND_MEMO_SLOTS];
 static uint64_t n_bind_memo_hit, n_bind_memo_scan;
 static int bind_memo_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_BIND_MEMO"); v = !(e && *e == '0'); } return v; }
+/* serial guest/render gap (serial_gap.h): counters only, 3 clock reads a
+ * frame + 1 a submit; RECOMP_SERIAL_GAP=0 turns clocks and log off.
+ * State memo below: RECOMP_ISSUE_STATE_MEMO=0 restores unconditional
+ * viewport/scissor sets in the mix/sub3d layers. */
+static SerialGap serial_gap; static uint64_t n_state_memo_saved;
+static int serial_gap_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_SERIAL_GAP"); v = !(e && *e == '0'); } return v; }
+static int issue_state_memo_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_ISSUE_STATE_MEMO"); v = !(e && *e == '0'); } return v; }
 #ifdef RECOMP_SPIRV_CROSS
 #include <spirv_cross/spirv_cross_c.h>
 #endif
@@ -1192,7 +1232,18 @@ static int pipe_predict_on(void) {
 		const char *e = getenv("RECOMP_PIPE_PREDICT");
 		if (e && *e) on = *e != '0';
 		else { const char *name = SDL_GetStringProperty(SDL_GetGPUDeviceProperties(gpu()), SDL_PROP_GPU_DEVICE_NAME_STRING, "");
-			on = canon_vary_on() && !(SDL_GetGPUShaderFormats(gpu()) & SDL_GPU_SHADERFORMAT_MSL) && name && strstr(name, "NVIDIA"); }
+			/* vc217: Android Vulkan (Mali/Adreno) too, following shader_prep -- the warm-up alone only
+			 * covers this phone's recorded recipes, so unrecorded variants compiled at first draw */
+			extern int settings_int(const char *, int);
+			const int msl = (SDL_GetGPUShaderFormats(gpu()) & SDL_GPU_SHADERFORMAT_MSL) != 0;
+#ifdef __ANDROID__
+			const int android_vulkan = !msl;
+#else
+			const int android_vulkan = 0;
+#endif
+			on = shader_predict_default(canon_vary_on(), msl, name && strstr(name, "NVIDIA") != 0,
+			                            android_vulkan, settings_int("shader_prep", 1));
+			if (on && android_vulkan) fprintf(stderr, "    gpu: shader predict vc217: on (Android Vulkan, shader_prep on; RECOMP_PIPE_PREDICT=0 off)\n"); }
 	}
 	return on;
 }
@@ -1285,6 +1336,10 @@ static struct WarmDone { uint64_t key; int kind; } *warm_dones; static int nwarm
 static struct WarmRel { ShaderEntry *e; SDL_GPUGraphicsPipeline *pipe; } *warm_rels; static int nwarm_rels, warm_rels_cap;
 static int warm_record;   /* warm.txt is open: every build that works goes into it (the OS's shader cache has it from then on) */
 static uint32_t prep_built;   /* the warm-up's builds finished, shaders and pipelines (any thread: the shader prep card's progress, below) */
+enum { PREP_OFF, PREP_MEASURE, PREP_QUIET, PREP_CARD, PREP_BACKGROUND, PREP_FINISHED };
+static int prep_state;   /* (under the renderer lock; read by the overlay without it) */
+static int prep_first_all;   /* vc217: first play, card through recipes + every predicted shader/pipeline */
+static void prep_account(int n) { if (prep_first_all && n > 0) __atomic_add_fetch(&prep_built, (uint32_t)n, __ATOMIC_RELAXED); }   /* scanned/already-warm work counts toward the card */
 static void warm_done(uint64_t key, int kind, int ok) {   /* any thread: a build that worked, for warm.txt */
 	if (!ok || !key || !__atomic_load_n(&warm_record, __ATOMIC_RELAXED)) return;
 	pthread_mutex_lock(&warm_m);
@@ -1385,7 +1440,9 @@ static int build_enqueue(BuildJob *src) {   /* 0: no worker -- the caller builds
 		bq_workers = -1;
 		for (int i = 0; i < n; i++) { pthread_t t; if (!pthread_create(&t, 0, build_worker, 0)) { pthread_detach(t); bq_workers = bq_workers < 0 ? 1 : bq_workers + 1; } }
 		{ const char *r = getenv("RECOMP_SHADER_PREBUILD_RESERVE"); const int keep = r && *r ? atoi(r) : 2;
-		  pthread_mutex_lock(&bq_m); bq_low_cap = bq_workers - keep < 1 ? 1 : bq_workers - keep; pthread_mutex_unlock(&bq_m); }
+		  pthread_mutex_lock(&bq_m); bq_low_cap = bq_workers - keep < 1 ? 1 : bq_workers - keep;
+		  if (__atomic_load_n(&prep_state, __ATOMIC_ACQUIRE) == PREP_CARD) bq_low_cap = bq_workers;   /* vc217 first-all card: no reserve */
+		  pthread_mutex_unlock(&bq_m); }
 		fprintf(stderr, "    gpu: shaders and pipelines build asynchronously on %d worker thread%s (RECOMP_GPU_ASYNC=0: on the render thread)\n", bq_workers, bq_workers == 1 ? "" : "s");
 	}
 	if (bq_workers < 0) return 0;
@@ -1471,7 +1528,8 @@ static struct {
 	int used_sh, used_pp, verified, differ, recorded, too_many_sa, p_missed;
 	int warm_phase, warm_at, warm_fd, w_keyed, w_missing, w_built, w_fail, w_sh, w_pp, w_need_sh, w_need_pp; uint32_t scratch[2]; uint64_t warm_t0, t_warm;   /* the warm-up (recipes_warm): phase 0 off, 1 waiting for the program index, 2 keys, 3 builds, 4 queued, 6 predicted shaders (predict_warm), 7 their builds queued, 5 done */
 	int pred_at, p_frag, p_sh, p_warm, p_recorded, p_fail; uint64_t pred_t0;   /* the predicted shaders' pass */
-	int32_t pst[8][26]; int npst, p_pp, p_pp_warm; ShaderEntry *stand_vs;   /* predicted pipelines (pipe_predict_on): their states (pred_states) and stand-in vertex shader */
+	int all_marker_ok, all_marker_count; char all_fp[512];   /* vc217 first-all marker: fingerprint ok + program count it covered */
+	int32_t pst[8][26]; int npst, p_pp, p_pp_warm, p_vert, p_vert_warm; ShaderEntry *stand_vs, *stand_fs;   /* predicted pipelines: states, stand-in vertex/fragment */
 } rc = { .fd = -1, .warm_fd = -1 };
 static const char *recipes_file(void) {   /* this machine's recipes: what play recorded */
 	static char path[1100]; static int done;
@@ -1668,8 +1726,8 @@ static ShaderEntry *get_shader(uint32_t addr, const UsseProgram *prog, const Uss
 			const uint32_t pcube = usse_spirv_predict_cube(prog, fl, sa);
 			uint32_t rd[8]; usse_spirv_sa_read(rd);   /* (the entries shader_new's translation read: its samplers) */
 			int sa_differ = 0; for (int i = 0; i < 256; i++) sa_differ += (rd[i >> 5] >> (i & 31) & 1) && (sa[i] & 0xFF) != (sa_tex_unit[i] & 0xFF);
-			fprintf(stderr, "    gpu: predicted shaders: fragment %#x (%08x) drawn in a variant not predicted -- cube %#x (predicted %#x), snap %#x, points %d, fzero %d, %d of its samplers not where its own tables put them; built now and recorded for next time\n",
-			        addr, hash, cube_mask, pcube, snap_mask, g_points_draw, g_fzero_draw, sa_differ);
+			fprintf(stderr, "    gpu: predicted shaders: fragment %#x (%08x) drawn in a variant not predicted -- kind %d, cube %#x (predicted %#x), snap %#x, points %d, fzero %d, %d of its samplers not where its own tables put them; built now and recorded for next time\n",
+			        addr, hash, kind, cube_mask, pcube, snap_mask, g_points_draw, g_fzero_draw, sa_differ);
 		}
 	}
 	return e;
@@ -1688,7 +1746,7 @@ typedef struct { uint32_t addr, format, width, height, palette; int layout; int 
 	uint64_t chash; int levels; uint64_t bytes; int rep; uint32_t rbytes;   /* rbytes: that replacement's own size (pack_bytes) */   /* rep: e->tex is a texture pack's replacement (texpack.c), not the game's bytes */
 	uint8_t yuv_gpu;   /* Senran v13: e->tex was made SAMPLER|COLOR_TARGET for the GPU YUV conversion (upload_texture_yuv); a tex made any other way must be remade before that pass can write it */
 	uint64_t view_frame;   /* Senran v75: gpu_frame_no+1 a view was last handed out (view_entry/mip_view); the idle sweep releases tex past RECOMP_TARGET_AUX_IDLE_FRAMES, identity kept for recreation */
-	uint8_t sx, sy; } TexEntry;   /* sx, sy: a view's scale in half units (1x = 2, 1.5x = 3; its source's: target_scale) */   /* chash/levels: the uploaded bytes' hash over the whole span and its mip count (get_texture: a texture that moved) */   /* samp[min][mag][addrmode_u][addrmode_v]; layout: GfxTexture's (3 = cube: a 6-layer cube texture) */
+	uint8_t sx, sy; } TexEntry;   /* sx, sy: a view's scale in quarter units (render_scale.h: 0.5x = 2, 1x = 4, 1.5x = 6; its source's: target_scale) */   /* chash/levels: the uploaded bytes' hash over the whole span and its mip count (get_texture: a texture that moved) */   /* samp[min][mag][addrmode_u][addrmode_v]; layout: GfxTexture's (3 = cube: a 6-layer cube texture) */
 /* The texture table: up to MAXTEX entries and tex_budget() bytes of GPU textures (an estimate per entry, TexEntry.bytes), the
  * least recently used one replaced past either. It was a fixed 512 entries: a Killzone area that samples more than that a
  * frame thrashed it -- least-recently-used order evicts exactly what the next frame needs first, so the same 277 textures
@@ -1698,11 +1756,15 @@ typedef struct { uint32_t addr, format, width, height, palette; int layout; int 
 #define MAXTEX 4096
 static void tex_release_samplers(TexEntry *e);
 static TexEntry textures[MAXTEX]; static int ntextures; static uint64_t tex_clock, tex_bytes;
-#define TEX_INDEX 16384
-static uint16_t tex_index[TEX_INDEX];   /* slot + 1, 0 none */
-static unsigned tex_key(const GfxTexture *t) {
-	uint32_t h = t->data * 0x9E3779B1u ^ t->format * 0x85EBCA77u ^ (t->width << 16 | t->height) * 0xC2B2AE3Du;
-	return (h ^ h >> 15) & (TEX_INDEX - 1);
+/* vc215 perf: 4-way set-associative hint index (tex_index.h) -- the old
+ * direct-mapped hint made two hot textures sharing a slot rescan the
+ * whole table on every bind. Counters separate hint hits from scans in
+ * the record-stats line (texhash_ms attribution). */
+static uint16_t tex_index[TEX_INDEX_SETS][TEX_INDEX_WAYS];   /* slot + 1, 0 none */
+static uint64_t n_texidx_hit, n_texidx_scan, n_texidx_scan_entries;
+static int tex_index_4way(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_TEX_INDEX_4WAY"); v = !(e && *e == '0'); } return v; }
+static uint32_t tex_key(const GfxTexture *t) {
+	return t->data * 0x9E3779B1u ^ t->format * 0x85EBCA77u ^ (t->width << 16 | t->height) * 0xC2B2AE3Du;
 }
 static uint64_t tex_budget(void) {   /* v146: setting texture_budget_mb (in-game Performa lanjutan + launcher, nilai sama) live via settings_gen; env menang */
 	extern int settings_int(const char *, int); extern unsigned settings_gen(void);
@@ -1711,10 +1773,10 @@ static uint64_t tex_budget(void) {   /* v146: setting texture_budget_mb (in-game
 	if (b && g == gen) return b;
 	/* setting menang atas env launcher (env diisi dari setting yang sama
 	 * saat start; in-game harus bisa mengubah live) */
-	int mb = settings_int("texture_budget_mb", 512);   /* v156 baseline: balik 512 (v146 256 tersangka reload tekstur); Lowest tetap menulis 256 */
+	int mb = settings_int("texture_budget_mb", 256);   /* default 256 MB semua perangkat; nilai tersimpan (termasuk 512) menang, clamp pilihan 160..512 */
 	if (mb < 160) mb = 160; if (mb > 512) mb = 512;
 	b = (uint64_t)mb << 20; gen = g;
-	fprintf(stderr, "    gpu: texture cache budget aktif %d MB (v156 baseline texture_budget_mb)\n", mb);
+	fprintf(stderr, "    gpu: texture cache budget aktif %d MB (texture_budget_mb, default 256; nilai tersimpan menang)\n", mb);
 	return b;
 }
 /* ANDROID-PERF-06 (tex_caps.h): the replacements' own bytes, apart from tex_bytes, which charges every entry by the game
@@ -1799,10 +1861,14 @@ static MappedBufferStats mapped_stats;
  * restores exact v105 single 1536B block (fallback counter). */
 static void uniform_push_note(uint32_t bytes){mapped_stats.push_uniform_count++;mapped_stats.push_uniform_bytes+=bytes;mapped_stats.memcpy_uniform+=bytes;mapped_stats.upload_uniform+=bytes;}
 static int uniform_push(SDL_GPUCommandBuffer*cmd,int frag,int base_slot,const UsseDrawUniforms*cur,const UsseDrawUniforms*last){
- uint64_t t0=plat_now_us(); int pushed=0;
+ /* vc202 gpu-record: ~570 calls/frame crowded, vu push every draw; the two
+  * plat_now_us() were unconditional production cost for a log counter.
+  * Time only in a diagnostic session (record_stats_on, cached); the
+  * mapped line's uni rec reads 0 in production, output identical. */
+ uint64_t t0=record_stats_on()?plat_now_us():0; int pushed=0;
  if(!uniform_slim_on()){
    if(!last||memcmp(last,cur,sizeof*cur)){ if(frag)SDL_PushGPUFragmentUniformData(cmd,(uint32_t)base_slot,cur,sizeof*cur); else SDL_PushGPUVertexUniformData(cmd,(uint32_t)base_slot,cur,sizeof*cur); uniform_push_note(sizeof*cur); pushed=1; }
-   mapped_stats.uniform_bda_fallback++; mapped_stats.uniform_recording_us+=plat_now_us()-t0; return pushed;
+   mapped_stats.uniform_bda_fallback++; if(t0)mapped_stats.uniform_recording_us+=plat_now_us()-t0; return pushed;
  }
  int sa_diff=!last||memcmp(last->sa,cur->sa,1024);
  if(sa_diff){ if(frag)SDL_PushGPUFragmentUniformData(cmd,(uint32_t)base_slot,cur->sa,1024); else SDL_PushGPUVertexUniformData(cmd,(uint32_t)base_slot,cur->sa,1024); uniform_push_note(1024); pushed=1; }
@@ -1813,13 +1879,12 @@ static int uniform_push(SDL_GPUCommandBuffer*cmd,int frag,int base_slot,const Us
    else mapped_stats.uniform_bda_bytes_avoided+=512;
  }else{
    /* fragment tail 256B: viewport/win/tex/vfetch (176B) + lod_bias/rrep, stream dropped */
-   uint8_t tail[256]; memcpy(tail,(const uint8_t*)cur+1024,176); memcpy(tail+176,cur->lod_bias,64); memcpy(tail+240,cur->tex_rrep,16);
    int diff=!last||memcmp((const uint8_t*)last+1024,(const uint8_t*)cur+1024,176)||memcmp(last->lod_bias,cur->lod_bias,64)||memcmp(last->tex_rrep,cur->tex_rrep,16);
-   if(diff){ SDL_PushGPUFragmentUniformData(cmd,(uint32_t)base_slot+1,tail,256); uniform_push_note(256); pushed=1; }
+   if(diff){ uint8_t tail[256]; memcpy(tail,(const uint8_t*)cur+1024,176); memcpy(tail+176,cur->lod_bias,64); memcpy(tail+240,cur->tex_rrep,16); SDL_PushGPUFragmentUniformData(cmd,(uint32_t)base_slot+1,tail,256); uniform_push_note(256); pushed=1; }   /* tail built only when pushed: fu same ~197/frame crowded (vc202 log) copied 256B for nothing */
    else mapped_stats.uniform_bda_bytes_avoided+=256;
    mapped_stats.uniform_bda_bytes_avoided+=256; /* stream[16] never pushed for fragment */
  }
- mapped_stats.uniform_bda_hit++; mapped_stats.uniform_recording_us+=plat_now_us()-t0; return pushed;
+ mapped_stats.uniform_bda_hit++; if(t0)mapped_stats.uniform_recording_us+=plat_now_us()-t0; return pushed;
 }
 static uint32_t mapped_protect(uint32_t addr,uint32_t bytes){ mapped_stats.protect_calls++; mapped_stats.protect_pages+=(bytes+4095)/4096; return gwatch_protect(addr,bytes); }
 
@@ -1856,8 +1921,8 @@ static MappedIndexEntry mapped_index[MAPPED_INDEX_ENTRIES];
 static struct{uint32_t addr,bytes;int isize;uint64_t fp;} mapped_index_seen[MAPPED_INDEX_ENTRIES]; /* v106 second-sighting admission, no protect on first */
 static uint64_t mapped_index_clock, mapped_index_bytes;
 static SDL_GPUTransferBuffer *mapped_index_xfer;
-int mapped_cache_default(void) { /* v107: T820 evidence (repeat 1185->8, dropped 780->526, FPS bins up/same) makes mapped cache the default only on >=4-big-core devices when the user never saved a choice; 2-big-core T612/G80 stay OFF, saved choice/env always win */
-	extern int thread_place_big_cores(void); static int v = -1; if (v < 0) v = thread_place_big_cores() >= 4; return v; }
+int mapped_cache_default(void) { /* Nelliel: default ON di semua HP fresh/reset; pilihan tersimpan/env tetap menang */
+	return 1; }
 static int mapped_cache_on(void) {
 	extern int settings_int(const char *, int); extern unsigned settings_gen(void);
 	static int cached = -1; static unsigned gen;
@@ -2243,7 +2308,7 @@ static void tex_release_samplers(TexEntry *e) {
 /* RECOMP_GPU_PASS_COUNT=1 (pass_count.h, ANDROID-PERF-04): the breaks of an open scene's render pass, printed every 60 presents */
 static PassCount pass_count;
 static uint64_t n_pipe_switch, n_pipe_draws;   /* Senran v10: pipeline binds that switch (vs repeat) in scene passes, reported with the pass-count line: sorting opaque draws by pipeline only pays if switches are a large share */
-static int pass_count_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_GPU_PASS_COUNT"); v = e && *e && *e != '0'; } return v; }
+static int pass_count_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_GPU_PASS_COUNT"); v = (e && *e && *e != '0') || rame_census_on(); } return v; }
 static void pass_count_upload(void);   /* (below, with the batch) */
 /* a texture decoded from memory a GPU target has since been downloaded over: decode it again */
 static void textures_invalidate(uint32_t lo, uint32_t hi) {
@@ -2332,7 +2397,7 @@ static int mixed_on(void) {   /* re-read once a presented frame: the menu's pick
 		else if (e && *e) { nv = atoi(e) != 0; src = headless ? "env (headless)" : "env (Setup default, no in-game value saved)"; }
 		else { nv = 0; src = "default"; }
 		if (nv != v) fprintf(stderr, "    gpu: render_scale_mode effective %s (source: %s; RECOMP_MIXED_2D=%s, saved render_scale_mode=%s)\n",
-		                     nv ? "Pintar (mixed effects)" : "Penuh (full scale)", src, e && *e ? e : "(unset)",
+		                     nv ? "Smart (mixed effects)" : "Full (full scale)", src, e && *e ? e : "(unset)",
 		                     saved ? (settings_int("render_scale_mode", 0) == 1 ? "1" : "0") : "(none)");
 		v = nv;
 	}
@@ -2365,6 +2430,139 @@ static int fx_mode_cached(const char *key, const char *env_name, const char *lab
 }
 static int effects_mode(void) { return fx_mode_cached("effects_mode", "RECOMP_EFFECTS_MODE", "effects"); }
 static int shadow_mode(void) { return fx_mode_cached("shadow_mode", "RECOMP_SHADOW_MODE", "shadow"); }
+/* Senran vc217 candidate: Resolusi mob slider (mob_res_pct 10..100,
+ * step 5 in both UIs, default 100 = full/original; Lowest writes 50
+ * once). The old method skipped the EN00/zako outline hull
+ * (mob_low_pct share); Nelliel replaced it: ordinary mobs now render
+ * at mob_res_pct% of the scene texels, outline kept, main
+ * character/bosses/playable untouched at full scene scale. Back-
+ * compat: while mob_res_pct has never been saved, the legacy mob_low
+ * boolean decides (1 -> 50%, 0/absent -> 100%); the UIs keep mob_low
+ * in sync (pct < 100) so a downgrade still renders mobs at 0.5x.
+ * Classification is the proven mob_low.h identity: both EN00 body
+ * variants register their geometry, and an outline draw (program
+ * shared with main/boss) is a mob outline only when its geometry
+ * matches an EN00 body this/previous frame (per-submesh keys, plus
+ * merged-outline index-range overlap + shared vertex stream;
+ * kill-switch RECOMP_MOB_LOW_MERGED=0). Tagged draws are deferred
+ * inside their opaque segment and rendered into the mob layer at the
+ * recorded pct (half_layer.h, mob_half_group at the flush); anything
+ * doubtful falls back to the original draw order for that segment.
+ * The mob_low_pct value is kept in settings but no longer used.
+ * Census logs every 60 presented frames while pct < 100 or effects
+ * are Reduced (half census at the flush), so a log proves engage or
+ * names the fallback. Env: RECOMP_MOB_RES_PCT wins (Maksimal/Vita3K-
+ * like force 100 in NativActivity, saved choice kept), then legacy
+ * RECOMP_MOB_LOW (1 -> 50, 0 -> 100). Live: read per draw, cached
+ * against settings_gen; a mid-batch change only tags new draws, the
+ * flush renders each segment at its recorded pct or falls back. */
+static int mob_res_pct(void) { extern int settings_int(const char *, int); extern int settings_has(const char *); extern unsigned settings_gen(void);
+	static int v = -1; static unsigned gen;
+	unsigned g = settings_gen(); if (v >= 0 && gen == g) return v;
+	const char *e = getenv("RECOMP_MOB_RES_PCT");
+	const char *le = getenv("RECOMP_MOB_LOW");
+	int nv; const char *src;
+	if (e && *e) { nv = mob_res_pct_clamp(atoi(e)); src = "RECOMP_MOB_RES_PCT"; }
+	else if (le && *le) { nv = mob_res_pct_legacy(atoi(le) != 0); src = "RECOMP_MOB_LOW"; }
+	else if (settings_has("mob_res_pct")) { nv = mob_res_pct_clamp(settings_int("mob_res_pct", 100)); src = "mob_res_pct setting"; }
+	else { nv = mob_res_pct_legacy(settings_int("mob_low", 0) != 0); src = "mob_low legacy setting"; }
+	if (nv != v) fprintf(stderr, "    gpu: mob_res_pct %d%% (source %s; render mob EN00 at %d%% of scene texels, outline kept, main/boss/playable full%s)\n", nv, src, nv, nv >= 100 ? "; 100% = full/off, no mob layer" : "");
+	v = nv; gen = g; return v; }
+static int mob_res_on(void) { return mob_res_pct() < 100; }
+static MobLowTable mob_table;
+static uint64_t mob_body_draws, mob_outline_seen, mob_matched;
+/* mismatch-reason census (mob_low.h): why outlines missed, plus
+ * live-collision evictions while noting bodies. Census only; the tag
+ * criteria are unchanged, so main/boss outline is never tagged. */
+static uint64_t mob_miss_stale, mob_miss_idxstream, mob_miss_idx, mob_miss_stream, mob_miss_none, mob_coll, mob_merged;
+/* kill-switch for the merged-outline overlap criterion only
+ * (RECOMP_MOB_LOW_MERGED=0: geometry keys + census stay, merged
+ * outlines render in the scene pass; mob_res_pct 100 = full rollback) */
+static int mob_merged_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_MOB_LOW_MERGED"); v = !(e && *e && *e == '0'); } return v; }
+/* Diagnostik-gated geometry samples (record_stats_on / diag_hitch, or
+ * RECOMP_MOB_LOW_SAMPLE=1): a few body + outline draws per census
+ * window with indices/count/stream0. */
+static int mob_sample_left[3] = { 6, 6, 2 };   /* body, outline-miss, outline-match */
+static int mob_sample_on(void) { static int e = -1; if (e < 0) { const char *v = getenv("RECOMP_MOB_LOW_SAMPLE"); e = v && *v && *v != '0'; } return e || record_stats_on(); }
+static void mob_sample(int kind, const char *what, const GfxDraw *d, uint32_t vh, uint32_t fh, int reason, uint64_t stale_age) {
+	if (!mob_sample_on() || mob_sample_left[kind] <= 0) return;
+	mob_sample_left[kind]--;
+	fprintf(stderr, "    gpu: mob_low sample %s fr %llu idx %08x count %u stream0 %08x nstream %d stride0 %u prim %08x idxfmt %u dw %d df %u blend %d/%d cull %d vh %08x fh %08x reason %d stale-age %llu\n",
+	        what, (unsigned long long)gpu_frame_no, d->indices, d->count,
+	        d->nstream > 0 ? d->stream[0] : 0, d->nstream, d->nstream > 0 ? d->stride[0] : 0,
+	        d->prim, d->index_format, d->depth_write, d->depth_func,
+	        d->blend.present ? d->blend.color_func : -1, d->blend.present ? d->blend.alpha_func : -1,
+	        d->cull, vh, fh, reason,
+	        (unsigned long long)stale_age); }
+/* vc217 half-layer proof counters (mob + particle), reported by the
+ * half census at the flush: groups/draws actually rendered reduced,
+ * fallback segments by reason, blocker bits seen. A zero group count
+ * with a named fallback is a visible no-op, never a silent one. */
+static struct {
+	uint64_t mob_groups, mob_draws, fx_groups, fx_draws, fx_thinned;   /* fx_thinned: kept for log/CSV shape, must stay 0 since the parity thinning was removed (kedip 2026-12-23) */
+	uint64_t fx_blocked_untagged;   /* vc231: blocked fx draws rendered in place, never thinned/poisoning */
+	uint64_t fx_whole_fallback, fx_whole_by_reason[HALF_R_N];   /* kedip: fx draws issued whole at scene scale because their segment/batch could not use the 0.5x layer, by HALF_R_* reason (off = Render 3D/kill-switch/mode switch) */
+	uint64_t mob_fallback[HALF_R_N], fx_fallback[HALF_R_N];
+	uint64_t mob_block_bits, fx_block_bits;   /* OR over the census window, reset at print */
+	int last_mob_count, last_fx_count, last_reason;
+	int max_mob_count, max_fx_count;   /* largest segment this window vs the floor */
+} half_stats;
+static const char *const half_reason_name[HALF_R_N] =
+	{ "ok", "off", "scene", "light", "block", "dir", "clear", "cap" };
+/* Kedip diagnostic (2026-12-23): aggregate counters only, reported
+ * with the other suspects in one line per 60 presents at
+ * gfx_gpu_present (present dropped/repeat, shadow skip, post
+ * FXAA/CAS, fb-blend, fx whole-fallback). No per-draw log: the
+ * transformation lettering has no known identity to mark, and a
+ * per-draw line in the skill burst would spam and perturb pacing.
+ * ui_always_*: presented depth-ALWAYS blended draws (UI/cutin/
+ * lettering candidates) by blend bucket (effects_shadow.h);
+ * fb_asq: presented FRAGCOLOR draws accepted to the alpha-squared
+ * blend classes (ADD_ASQ/LERP_ASQ); shadow_*_frames: distinct
+ * presented frames whose learned caster scene was skipped / ran
+ * under Shadow Half/Off (Half should read ~30/30 per 60). */
+static struct {
+	uint64_t ui_always[KEDIP_UI_N];
+	uint64_t fb_asq;
+	uint64_t shadow_skip_frames, shadow_run_frames;
+	uint64_t shadow_skip_last, shadow_run_last;   /* gpu_frame_no dedup, ~0 = none yet */
+} kedip_stats = { {0}, 0, 0, 0, ~0ull, ~0ull };
+/* 1 = EN00 body, 2 = geometry-matched EN00 outline, 0 = not a mob
+ * draw. Called in gfx_gpu_draw once vp/fp are known; the tag rides
+ * the BatchDraw to the flush. Nothing is skipped here any more. */
+static int mob_low_classify(const GfxDraw *d, const UsseProgram *vp, const UsseProgram *fp) {
+	if (!mob_res_on()) return 0;
+	uint32_t vh = usse_program_hash(vp), fh = usse_program_hash(fp);
+	int en00_body = mob_low_is_en00_body(vh, fh);
+	int outline = mob_low_is_outline(vh, fh);
+	if (!en00_body && !outline) return 0;
+	/* vc218: player clothes sometimes entered the mob layer. EN00
+	 * body+outline vertex stride is 56; playable/main/boss clothes
+	 * and outline are stride 48. Gate on stride before registering
+	 * or matching, so player clothes can never be tagged even on a
+	 * geometry/allocation collision. */
+	if (!mob_low_stride_ok(d->nstream > 0 ? d->stride[0] : 0)) return 0;
+	/* UI gate: depth-ALWAYS is 2D/UI (panel/portrait/pause), never
+	 * an EN00 mob; return before registering body geometry so a
+	 * UI draw cannot seed an outline match either. */
+	if (half_ui_excluded(0, d->depth_func)) return 0;
+	if (en00_body) {
+		mob_body_draws++;
+		mob_coll += (uint64_t)mob_low_note_body_streams(&mob_table, d->indices, d->count, d->stream, d->nstream, d->index_format ? 4 : 2, gpu_frame_no);
+		mob_sample(0, "body", d, vh, fh, -1, 0);
+		return 1;
+	}
+	mob_outline_seen++;
+	int reason = MOB_LOW_R_NONE; uint64_t stale_age = 0;
+	int m = mob_low_match_streams(&mob_table, d->indices, d->count, d->stream, d->nstream, d->index_format ? 4 : 2, gpu_frame_no, mob_merged_on(), &reason, &stale_age);
+	if (m > 0) { mob_matched++; if (m == 4) mob_merged++; mob_sample(2, "outline-match", d, vh, fh, reason, stale_age); return 2; }
+	if (reason == MOB_LOW_R_STALE) mob_miss_stale++;
+	else if (reason == MOB_LOW_R_IDX_STREAM) mob_miss_idxstream++;
+	else if (reason == MOB_LOW_R_IDX) mob_miss_idx++;
+	else if (reason == MOB_LOW_R_STREAM) mob_miss_stream++;
+	else mob_miss_none++;
+	mob_sample(1, "outline-miss", d, vh, fh, reason, stale_age);
+	return 0; }
 /* Senran v116 sub-1x 3D layer (sub3d.h): sub3d_scale 0 off (1x) /
  * 1 = 0.75x / 2 = 0.5x, 3D draws only, UI/HUD/text stays 1x.
  * RECOMP_SUB3D_SCALE wins (Maksimal/Vita3K-like force 0 in
@@ -2394,7 +2592,7 @@ static struct { uint64_t groups, draws, ui_draws, fallback[SUB3D_R_N];
 	int last_draws, last_3d, last_runs, last_blk, last_reason, last_movie;
 } sub3d_stats;
 static const char *const sub3d_reason_name[SUB3D_R_N] =
-	{ "ok", "off", "scene", "movie", "scale", "depth", "split", "light", "runs", "block" };
+	{ "ok", "off", "scene", "movie", "scale", "depth", "split", "light", "runs", "block", "widen" };
 static FxShadowStats fx_stats;
 void gfx_gpu_fx_stats(FxShadowStats *out) {
 	*out = fx_stats;
@@ -3012,10 +3210,14 @@ static TexEntry *get_texture(const GfxTexture *t) {
 	int layout = (t->u_mode >> 4) & 3, watch = gwatch_on();
 	n_tex_binds++;
 	TexEntry *e = 0;   /* one entry per (address, format, size): a layout change re-decodes it in place */
-	const unsigned key = tex_key(t);
+	const uint32_t key = tex_key(t);
 	#define TEX_MATCH(x) ((x)->addr == t->data && (x)->format == t->format && (x)->width == t->width && (x)->height == t->height && (x)->palette == t->palette)
-	{ int hint = tex_index[key] - 1; if (hint >= 0 && hint < ntextures && TEX_MATCH(&textures[hint])) e = &textures[hint]; }
-	if (!e) for (int i = 0; i < ntextures; i++) { TexEntry *x = &textures[i]; if (TEX_MATCH(x)) { e = x; tex_index[key] = (uint16_t)(i + 1); break; } }
+	{ const uint16_t *set = tex_index[tex_index_set(key)];
+	  for (int w = 0; w < tex_index_ways(tex_index_4way()); w++) { int hint = set[w] - 1;
+		if (hint >= 0 && hint < ntextures && TEX_MATCH(&textures[hint])) { e = &textures[hint]; n_texidx_hit++; break; } } }
+	if (!e) { n_texidx_scan++;
+		for (int i = 0; i < ntextures; i++) { TexEntry *x = &textures[i]; n_texidx_scan_entries++;
+			if (TEX_MATCH(x)) { e = x; tex_index_store(tex_index, key, (uint16_t)(i + 1), tex_index_4way()); break; } } }
 	#undef TEX_MATCH
 	if (e && e->ph && e->layout == layout && !e->full) {   /* the common case: nothing written over it since its last check */
 		int fresh = watch && !e->hot ? gwatch_unchanged(e->addr, e->span, &e->wclock) && (!tex_verify() || e->checked_frame == gpu_frame_no + 1)
@@ -3096,7 +3298,7 @@ static TexEntry *get_texture(const GfxTexture *t) {
 		if (trace_sync()) fprintf(stderr, "gpu trace: texture %#x fmt %#x %ux%u u%#x uploaded: new\n", t->data, t->format, t->width, t->height, t->u_mode);
 		memset(e, 0, sizeof *e); e->addr = t->data; e->format = t->format; e->width = t->width; e->height = t->height; e->palette = t->palette; n_tex_new++;
 	}
-	tex_index[key] = (uint16_t)(e - textures + 1);
+	tex_index_store(tex_index, key, (uint16_t)(e - textures + 1), tex_index_4way());
 	e->span = span; e->nph = tex_pages(t->data, span); e->ph = calloc(e->nph ? e->nph : 1, sizeof *e->ph);
 	if (!e->ph) { oom_log("texture page hashes", (size_t)(e->nph ? e->nph : 1) * sizeof *e->ph); e->nph = 0; }   /* Senran v36: no hashes, rehash is a no-op */
 	e->hot = e->streak = e->calm = e->full = 0; e->big_frame = 0;
@@ -3132,7 +3334,7 @@ typedef struct {
 	uint64_t used;   /* last use, for eviction */
 	int kind;        /* target_kind: the GPU texture's format family */
 	uint64_t gen;    /* write_clock when the GPU texture last got new content (a draw, an upload from guest) */
-	uint8_t sx, sy;  /* its scale across and down in half units (1x = 2, 1.5x = 3): the render scale, or a boosted target's (target_scale) */
+	uint8_t sx, sy;  /* its scale across and down in quarter units (0.5x = 2, 0.75x = 3, 1x = 4, 1.5x = 6): the render scale, or a boosted target's (target_scale) */
 	uint64_t rows_gen; uint32_t rows_y0, rows_y1;   /* target_download_rows: the rows last brought down alone and the gen they were of (still gpu_dirty) */
 	SDL_GPUTexture *mv; uint64_t mv_frame; uint32_t mv_n;   /* the motion target beside it (RECOMP_MV: mv_target), the frame it was
 	                                                          * last cleared in (mv_qframe + 1) and its motion draws that frame */
@@ -3194,42 +3396,47 @@ static SDL_GPUTextureFormat kind_format(int k) {
 }
 static uint32_t kind_bytes(int k) { return k == TK_F32 ? (f32_rg() ? 8u : 16u) : k == TK_F16 || k == TK_F16RAW ? 8 : 4; }   /* (TK_HDR10: 4) */
 static int target_kind_matches(int logical, int stored) { return logical == stored || (logical == TK_F16 && stored == TK_F16RAW); }
-/* ---- internal resolution. RECOMP_RENDER_SCALE=n (1-RSCALE_MAX in half steps: 1, 1.5, 2, ... 6;
- * F2 in the window cycles 1 -> 1.5 -> 2 -> 3 -> ... -> 6): every GPU render target, depth/stencil
+/* ---- internal resolution. RECOMP_RENDER_SCALE=n (0.5, 0.75, 1, 1.5, 2, ... 6;
+ * F2 in the window cycles the same picks): every GPU render target, depth/stencil
  * surface, view and FRAGCOLOR copy is n times its guest surface's size, and every draw's viewport
- * and scissor n times its own -- the game's geometry is rasterised at n times the Vita's resolution.
+ * and scissor n times its own -- the game's geometry is rasterised at n times the Vita's resolution
+ * (picks 1/1.5/2/2.5/3/4/5/6x; 6x = 5760x3264 for the 960x544 frame. A saved
+ * 0.5x/0.75x main scale migrates to 1x -- sub-1x is the separate Render 3D
+ * layer, sub3d.h. Maksimal still forces 2x from the launcher, unchanged).
  * TargetEntry and DepthEntry keep the guest's sizes (the syncs, views and address lookups all work
  * in guest pixels); RSX()/RSY() are the GPU texture's. Guest memory stays 1x: a download
  * point-samples each pixel's block down through a 1x copy (TargetEntry.lo), an upload replicates
- * each pixel up the same way. Textures from guest memory are unchanged (sampled at the finer rate,
- * they pick finer mip levels). RECOMP_GFX_CHECK compares per guest pixel: 1x.
- * Senran v14 (1.5x = 1440x816 for the 960x544 frame, between 1x and the GPU-saturating 2x): every
- * scale in this file is stored in HALF units (1x = 2, 1.5x = 3, 2x = 4, ... 6x = 12) -- rscale,
- * rscale_x, scene_sx/sy, Target/Tex/DepthEntry sx/sy, the batch's gsx/gsy, snap_fetch's word 3 --
- * so fractional scales stay exact integer arithmetic and integer scales are bit-identical to
- * before. A guest size v at half-unit scale s2 is scaled_dim(v, s2) = round(v*s2/2) texels (exact
- * for even v at 1.5x: 960->1440, 544->816; odd sizes round half up). Coordinates use the same
- * rounding on both endpoints and take the difference, so adjacent rects tile without gaps. */
-static int rscale = 2, rscale_req;   /* half units (above); rscale_req 0 = no request */
-#define RSCALE_MAX 12   /* half units: 6x = 5760x3264 for a 960x544 frame; at 8x a 2048-wide target would pass Metal's 16384-texel limit */
-int gfx_gpu_render_scale_max(void) { return RSCALE_MAX; }   /* half units */
-static uint32_t scaled_dim(uint32_t v, int s2) { return (uint32_t)(((uint64_t)v * (uint32_t)s2 + 1) / 2); }   /* round(v * s2/2); v = 0 -> 0 */
-static int scaled_coord(int v, int s2) { return (v * s2 + (v >= 0 ? 1 : -1)) / 2; }   /* a guest coordinate's texel, same rounding (scissor/fetch endpoints) */
-static float scale_f(int s2) { return s2 * 0.5f; }
+ * each pixel up the same way (below 1x, which only a boosted/factor-0 target
+ * rule can still produce, the same 1x copy is the bridge, blitted down/up).
+ * Textures from guest memory are unchanged (sampled at the finer/coarser rate,
+ * they pick finer/coarser mip levels). RECOMP_GFX_CHECK compares per guest pixel: 1x.
+ * Scales are stored in QUARTER units (render_scale.h: 0.5x = 2, 0.75x = 3, 1x = 4, 1.5x = 6,
+ * 2x = 8, ... 6x = 24) -- rscale, rscale_x, scene_sx/sy, Target/Tex/DepthEntry sx/sy, the
+ * batch's gsx/gsy, snap_fetch's word 3 -- so 0.75x is exact integer arithmetic and every scale
+ * the old half units could name is bit-identical (scaled_dim/scaled_coord double both sides). */
+static int rscale = RSCALE_Q_1, rscale_req;   /* quarter units (above); rscale_req 0 = no request */
+#define RSCALE_MAX RSCALE_Q_MAX   /* quarter units: 6x = 5760x3264 for a 960x544 frame */
+int gfx_gpu_render_scale_max(void) { return RSCALE_MAX; }   /* quarter units */
+static uint32_t scaled_dim(uint32_t v, int q) { return rscale_dim(v, q); }
+static int scaled_coord(int v, int q) { return rscale_coord(v, q); }
+static float scale_f(int q) { return rscale_f(q); }
 /* and horizontally: for a wider aspect ratio (window.c window_aspect_widen: the game's camera hook draws a
  * k-times wider view into the same guest frame) stock nativ-SP makes the x scale rscale * k rounded up, so
  * the extra view gets its own pixels instead of being squeezed -- at render scale 1 on a 2400x1080 phone
  * (k 1.259) that silently doubles every target to 1920x544, twice the fragment work the player picked.
  * Senran v12 caps it anamorphically at the chosen render scale (rscale_x <= rscale, want_rscale_x): the
- * frame stays 960x544 at scale 1, present stretches it to the window, the view is k times wider with the
- * vertical untouched and the HUD narrowed 1/k (hud_layout) -- the same pixel count as the native aspect at
- * that scale, at every scale. RECOMP_ASPECT_XCAP=0 restores the stock rounded-up width. Every target,
+ * frame stays 960x544 at scale 1 (480x272 at 0.5x, 720x408 at 0.75x), present stretches it to the
+ * window, the view is k times wider with the vertical untouched and the HUD narrowed 1/k
+ * (hud_layout) -- the same pixel count as the native aspect at that scale, at every scale, no crop
+ * and no squash. RECOMP_ASPECT_XCAP=0 restores the stock rounded-up width. Every target,
  * depth surface, view, viewport, scissor and copy below is RSX wide and RSY high; the texel-addressed
  * shader paths (target views, snap_fetch) take both factors. 1 and rscale at the native aspect either way. */
-static int rscale_x = 2;   /* half units */
+static int rscale_x = RSCALE_Q_1;   /* quarter units */
 #define RSX(v) scaled_dim((uint32_t)(v), rscale_x)
 #define RSY(v) scaled_dim((uint32_t)(v), rscale)
-#define SCALED (rscale > 2 || rscale_x > 2)
+/* above 1x only: snap_fetch/sprite-clamp/warm-up semantics were proven
+ * there; at 0.5x/0.75x they stay off exactly as at 1x */
+#define SCALED (rscale > RSCALE_Q_1 || rscale_x > RSCALE_Q_1)
 /* ---- a target's own resolution (RECOMP_TARGET_SCALE, a game's RUN_ENV: "<w>x<h>:<factor>[,...]"): a render target of that
  * guest size draws at <factor> times the render scale, rounded to whole texels a guest pixel -- a game that renders its
  * world below the screen's resolution (Uncharted: 720x408, composited onto its 960x544 frame) gets the world at the
@@ -3254,15 +3461,13 @@ static void target_scale(uint32_t w, uint32_t h, uint8_t *sx, uint8_t *sy) {
 static int any_scaled(void) { tscale_init(); return SCALED || ntscale > 0; }
 #define TSX(e, v) scaled_dim((uint32_t)(v), (e)->sx)
 #define TSY(e, v) scaled_dim((uint32_t)(v), (e)->sy)
-#define TSCALED(e) ((e)->sx > 2 || (e)->sy > 2)
-static int scene_sx = 2, scene_sy = 2;   /* the current scene's target's scale, half units (gfx_gpu_begin_scene) */
+/* != 1x: the guest-memory sync bridge (target_lo) is needed below 1x too */
+#define TSCALED(e) ((e)->sx != RSCALE_Q_1 || (e)->sy != RSCALE_Q_1)
+static int scene_sx = RSCALE_Q_1, scene_sy = RSCALE_Q_1;   /* the current scene's target's scale, quarter units (gfx_gpu_begin_scene) */
 float window_aspect_widen(void);   /* window.c (gfxreplay.c: 1, replays render at the captured aspect) */
-static int want_rscale_x(int n) {   /* n and the result in half units */
-	float k = window_aspect_widen(), xf = scale_f(n) * k;
-	int x = (int)(xf * 2.0f); if (scale_f(x) < xf * 0.97f) x++;   /* rounded up to the half, unless within 3%: 32:9 at 2x is 4.03 -- 4.5 drew 12% more pixels on every wide target for a 0.7% narrower picture (stock integer rounding drew 5x, 24% more) */
-	static int xcap = -1; if (xcap < 0) { const char *e = getenv("RECOMP_ASPECT_XCAP"); xcap = !(e && *e && *e == '0'); }   /* anamorphic cap (above): widening never raises the width past the render scale the player chose; =0 is stock. At 1.5x Hor+ the target stays 1440x816, the same pixels as native aspect */
-	if (xcap && x > n) x = n;   /* native k=1: x is already n, untouched at every scale; a narrower-than-native ratio keeps the x < n floor below */
-	return x < n ? n : x > 16 ? (16 > n ? 16 : n) : x;   /* 16 half units = 8x: a 2048-wide target stays within Metal's 16384 */
+static int want_rscale_x(int n) {   /* n and the result in quarter units (render_scale.h) */
+	static int xcap = -1; if (xcap < 0) { const char *e = getenv("RECOMP_ASPECT_XCAP"); xcap = !(e && *e && *e == '0'); }   /* anamorphic cap (above): widening never raises the width past the render scale the player chose; =0 is stock */
+	return rscale_want_x(n, window_aspect_widen(), xcap);
 }
 /* RECOMP_GPU_PRESENT_NOSYNC=1 (headless measurement): a presented frame is NOT downloaded to guest memory
  * at present when nothing reads it there. With a window the frame goes to the swapchain from its GPU
@@ -3283,38 +3488,70 @@ static int fetch_blit(void) {
 	return v;
 }
 static int present_nosync(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_GPU_PRESENT_NOSYNC"); v = !(e && *e && *e == '0'); } return v; }   /* headless present default: lazy (2026-11-07); =0 restores the eager guest-memory present */
-static int scale_quantize(float f) {   /* a scale as written ("1.5", "2") to half units, clamped 1x..6x */
-	int n = (int)(f * 2.0f + 0.5f);
-	return n < 2 ? 2 : n > RSCALE_MAX ? RSCALE_MAX : n;
+static int scale_quantize(float f) {   /* a scale as written ("1.5", "2", "6") to quarter units, clamped 1x..6x (saved 0.5/0.75 -> 1x) */
+	return rscale_quantize(f);
 }
 static void render_scale_log(const char *what) {
+	/* proof line: the active size itself, at every scale incl. 1x */
 	fprintf(stderr, "gpu: render scale %gx (%ux%u for a 960x544 frame, %gx horizontally)%s\n",
 	        scale_f(rscale), scaled_dim(960, rscale_x), scaled_dim(544, rscale), scale_f(rscale_x), what);
 }
 static void render_scale_init(void) {
 	static int done; if (done) return; done = 1;
 	const char *e = getenv("RECOMP_RENDER_SCALE");
-	/* the environment over the game's settings.ini; the setting is a float now (1.5), old integer values parse as themselves */
-	int n = scale_quantize(e && *e ? (float)atof(e) : (float)settings_float("render_scale", 1.0));
-	if (getenv("RECOMP_GFX_CHECK")) n = 2;
+	/* the environment over the game's settings.ini; the setting is a float (1/1.5/2/2.5/3/4/5/6), old integer values parse as themselves; default 1x unchanged */
+	const float written = e && *e ? (float)atof(e) : (float)settings_float("render_scale", 1.0);
+	int n = scale_quantize(written);
+	/* a saved sub-1x (0.5/0.75, removed) or over-6x value migrates durably, not
+	 * just in memory -- but only when the saved value is the source: an env
+	 * override (Maksimal forcing 2x over a saved 6x) never rewrites the save */
+	if ((!e || !*e) && settings_has("render_scale") && (!(written >= 1.0f) || written > 6.0f)) {
+		fprintf(stderr, "    gpu: saved render_scale %g migrated to %gx (main resolution is 1x..6x)\n", written, scale_f(n));
+		settings_set_float("render_scale", scale_f(n)); settings_save();
+	}
+	if (getenv("RECOMP_GFX_CHECK")) n = RSCALE_Q_1;
 	rscale = n; rscale_x = want_rscale_x(n); metrics_set_render_scale(scale_f(n));
-	if (n > 2 || rscale_x > 2 || window_aspect_widen() > 1.01f) render_scale_log("");   /* widened at 1x too: the cap (or its kill switch) is visible in the log */
+	render_scale_log("");   /* always: the log must prove the active size, 1x included */
 }
-/* F2 (window.c): the next scale, 1 -> 1.5 -> 2 -> 3 -> ... -> 6 -> 1, applied at the next scene */
+/* F2 (window.c): 1 -> 1.5 -> 2 -> 2.5 -> 3 -> 4 -> 5 -> 6 -> 1, next scene */
 void gfx_gpu_render_scale_cycle(void) {
-	static const int steps[] = { 2, 3, 4, 6, 8, 10, 12 };
 	int cur = __atomic_load_n(&rscale_req, __ATOMIC_RELAXED); if (!cur) cur = rscale;
-	int next = steps[0];
-	for (unsigned i = 0; i < sizeof steps / sizeof steps[0]; i++) if (steps[i] > cur) { next = steps[i]; break; }
-	__atomic_store_n(&rscale_req, next, __ATOMIC_RELAXED);
+	__atomic_store_n(&rscale_req, rscale_next(cur), __ATOMIC_RELAXED);
 }
-/* the overlay menu's Display page: a direct pick instead of cycling, same clamp and timing as F2 (half units) */
+/* the overlay menu's Display page: a direct pick instead of cycling, same clamp and timing as F2 (quarter units) */
 void gfx_gpu_render_scale_request(int n) {
-	if (n < 2) n = 2; if (n > RSCALE_MAX) n = RSCALE_MAX;
+	if (n < RSCALE_Q_1) n = RSCALE_Q_1; if (n > RSCALE_MAX) n = RSCALE_MAX;
 	__atomic_store_n(&rscale_req, n, __ATOMIC_RELAXED);
 }
-int gfx_gpu_render_scale(void) { return rscale; }   /* half units: 2 = 1x, 3 = 1.5x, 4 = 2x */
+int gfx_gpu_render_scale(void) { return __atomic_load_n(&rscale, __ATOMIC_RELAXED); }   /* quarter units: 4 = 1x, 6 = 1.5x, 8 = 2x, 24 = 6x (read from the present thread too) */
 int gfx_gpu_render_scale_wanted(void) { const int r = __atomic_load_n(&rscale_req, __ATOMIC_RELAXED); return r ? r : rscale; }   /* (the menus' pick: a request waits for the next scene, and the game is paused under the menu) */
+/* Allocation safety for manual >2x: a failed frame-sized surface (main
+ * colour/depth, snapshot, FRAGCOLOR copy, view, depth preload, present slot,
+ * post FXAA/framegen-blend texture) must not crash, black-screen, or retry
+ * the same huge allocation every scene/present. Step DOWN one pick at the
+ * next scene (6 -> 5 -> 4 -> 3 -> 2.5 -> 2, rscale_step_down; apply_render_scale
+ * persists the stepped value, so the next launch starts there too) and keep
+ * stepping if the lower pick also fails, floored at 2x (Maksimal's proven
+ * ceiling: at/below 2x a failure is not a resolution problem and the
+ * existing software/no-depth/plain-blit guards own it). The failing scene
+ * itself uses those same guards (software scene, no depth, guest-memory
+ * snapshot, plain present blit, previous frame held). A request already
+ * queued for a different scale (an earlier failure this scene, or the
+ * player's own pick) is left alone -- it applies at the next scene and any
+ * failure there steps down from that scale. Re-picking a higher scale later
+ * and failing again steps down again: there is no once-per-process latch. */
+static void rscale_alloc_failed(const char *what, uint32_t w, uint32_t h) {
+	const int cur = __atomic_load_n(&rscale, __ATOMIC_RELAXED);
+	if (cur <= RSCALE_Q_2) return;
+	const int pending = __atomic_load_n(&rscale_req, __ATOMIC_RELAXED);
+	if (pending && pending != cur) return;   /* already stepping/picked: next scene decides */
+	const int down = rscale_step_down(cur);
+	fprintf(stderr, "    gpu: resolution %gx allocation failed (%s %ux%u: %s); stepping down to %gx next scene\n",
+	        scale_f(cur), what, w, h, SDL_GetError(), scale_f(down));
+	__atomic_store_n(&rscale_req, down, __ATOMIC_RELAXED);
+}
+/* window.c present slots + post.c frame-sized textures report through here */
+void gfx_gpu_render_scale_alloc_failed(const char *what, uint32_t w, uint32_t h) { rscale_alloc_failed(what, w, h); }
 static uint16_t f2h(float f) {   /* round-to-nearest-even half, with the specials */
 	uint32_t b; memcpy(&b, &f, 4);
 	uint32_t s = (b >> 16) & 0x8000, e = (b >> 23) & 0xff, m = b & 0x7fffff;
@@ -3378,10 +3615,10 @@ static void target_release(TargetEntry *e) {
 static struct { uint32_t addr, w, h; } fsr_lo; static int fsr_forward = 1;   /* (fsr_forward: last frame's lit image was the main target -- a deferred renderer doesn't upscale: its G-buffer would shrink under its full-size lighting) */
 static int fsr_render_scale(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_FSR_RENDER"); v = e ? atoi(e) : 0; if (v < 0) v = 0; } return v; }
 static int fsr_on(void);
-static int fsr_upscaling(void) { return fsr_on() && fsr_forward && fsr_render_scale() > 0 && !(rscale & 1) && fsr_render_scale() * 2 < rscale; }   /* FSR's internal scale is an integer: no FSR under 1.5x */
-static void fsr_lo_scale(uint8_t *sx, uint8_t *sy) {   /* the internal scale, its across in proportion to the render scale's (a widened aspect's rscale_x); half units out */
-	const int i = fsr_render_scale(), x = (rscale_x * i * 2 + rscale / 2) / rscale;
-	*sx = (uint8_t)(x < 2 ? 2 : x); *sy = (uint8_t)(i * 2);
+static int fsr_upscaling(void) { return fsr_on() && fsr_forward && fsr_render_scale() > 0 && !(rscale % 4) && fsr_render_scale() * 4 < rscale; }   /* FSR's internal scale is an integer: integer render scale only, no FSR at/below it */
+static void fsr_lo_scale(uint8_t *sx, uint8_t *sy) {   /* the internal scale, its across in proportion to the render scale's (a widened aspect's rscale_x); quarter units out */
+	const int i = fsr_render_scale(), x = (rscale_x * i * 4 + rscale / 2) / rscale;
+	*sx = (uint8_t)(x < 4 ? 4 : x); *sy = (uint8_t)(i * 4);   /* quarter units: FSR internal 1x = 4 (was half-unit i*2, half the intended height) */
 }
 static TargetEntry *get_target_at(const GfxTarget *t, uint8_t sx, uint8_t sy);
 static TargetEntry *get_target(const GfxTarget *t) {
@@ -3399,7 +3636,7 @@ static TargetEntry *get_target_at(const GfxTarget *t, uint8_t sx, uint8_t sy) {
 				.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
 				.width = TSX(e, e->width), .height = TSY(e, e->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 			e->color = SDL_CreateGPUTexture(gpu(), &tci);
-			if (!e->color) { fprintf(stderr, "    gpu: render target %#x %ux%u recreate after idle release: %s\n", e->addr, e->width, e->height, SDL_GetError()); return 0; }
+			if (!e->color) { rscale_alloc_failed("colour target recreate", TSX(e, e->width), TSY(e, e->height)); fprintf(stderr, "    gpu: render target %#x %ux%u recreate after idle release: %s\n", e->addr, e->width, e->height, SDL_GetError()); return 0; }
 			e->cpu_dirty = 1; e->gpu_dirty = 0;
 		}
 		/* the same colour address can be used by one scene with a depth buffer and another
@@ -3407,9 +3644,10 @@ static TargetEntry *get_target_at(const GfxTarget *t, uint8_t sx, uint8_t sy) {
 		 * a pipeline built for the depth case needs an actual depth attachment to hand the render
 		 * pass, even if this target's very first use here didn't have one yet */
 		if (t->depth && !e->own_depth) {
-			SDL_GPUTextureCreateInfo dci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = depth_format(), .usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+			SDL_GPUTextureCreateInfo dci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = depth_format(), .usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,   /* SAMPLER: vc217 particle 0.5x conservative depth downsample reads it */
 				.width = TSX(e, e->width), .height = TSY(e, e->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 			e->depth = e->own_depth = SDL_CreateGPUTexture(gpu(), &dci);
+			if (!e->depth) { rscale_alloc_failed("depth target", TSX(e, e->width), TSY(e, e->height)); e->cpu_dirty = 1; return 0; }
 		}
 		return e;
 	}
@@ -3430,10 +3668,11 @@ static TargetEntry *get_target_at(const GfxTarget *t, uint8_t sx, uint8_t sy) {
 		.width = TSX(e, e->width), .height = TSY(e, e->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 	e->color = SDL_CreateGPUTexture(gpu(), &tci);
 	if (t->depth) {
-		SDL_GPUTextureCreateInfo dci = tci; dci.format = depth_format(); dci.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+		SDL_GPUTextureCreateInfo dci = tci; dci.format = depth_format(); dci.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;   /* SAMPLER: vc217 fx_half depth */
 		e->depth = e->own_depth = SDL_CreateGPUTexture(gpu(), &dci);
 	}
 	if (!e->color || (t->depth && !e->depth)) {   /* the software path takes this scene instead */
+		rscale_alloc_failed("colour/depth target", TSX(e, e->width), TSY(e, e->height));
 		fprintf(stderr, "    gpu: render target %#x %ux%u fmt %#x: %s\n", t->data, e->width, e->height, t->format, SDL_GetError());
 		target_release(e);
 		memset(e, 0, sizeof *e);
@@ -3682,7 +3921,7 @@ typedef struct PipeEntry {
 	GfxBlend blend; int cull; int cull_sdl; uint32_t depth_func; int depth_write;   /* cull_sdl: the SDL cull mode this draw's cull + viewport flip resolve to */
 	uint8_t stencil_func, stencil_fail, depth_fail, depth_pass, stencil_cmask, stencil_wmask, stencil_ref;
 	uint8_t two_sided_stencil, back_stencil_func, back_stencil_fail, back_depth_fail, back_depth_pass;
-	int has_depth, ckind; uint8_t depthf;   /* ckind: the colour target's kind; depthf: Senran v72 fragment uses DEPTHF (from the real program at pipeline creation) */
+	int has_depth, ckind; uint8_t depthf, killf;   /* killf: census rame, fragment program contains KILL (cached at creation, no per-draw program scan) */   /* ckind: the colour target's kind; depthf: Senran v72 fragment uses DEPTHF (from the real program at pipeline creation) */
 	int depth_ok, stencil_ok;   /* the bound depth/stencil surface's own format: an S8-only surface
 	                             * must not depth-test, a depth-only one must not stencil-test */
 	uint8_t fp_disabled;       /* sceGxmSetFrontFragmentProgramEnable(..., DISABLED): no colour write */
@@ -3710,7 +3949,7 @@ static void pipeline_build(PipeJob *j) {
 	if (!j->ci.vertex_shader || !j->ci.fragment_shader) {   /* a shader that failed to compile: no pipeline -- its draws are dropped at the flush */
 		fprintf(stderr, "    gpu: pipeline %#x/%#x: a shader failed to build\n", j->vprog, j->fprog);
 		j->p->pipe = 0; __atomic_store_n(&j->p->pending, 0, __ATOMIC_RELEASE);
-		if (j->warm) { warm_unref(j->vse); warm_unref(j->fse); free(j->p); }
+		if (j->warm) { __atomic_add_fetch(&prep_built, 1, __ATOMIC_RELAXED); warm_unref(j->vse); warm_unref(j->fse); free(j->p); }
 		return;
 	}
 	uint64_t tpb0 = us_now();
@@ -3890,7 +4129,7 @@ static void pipe_create_info(const GfxDraw *d, const ShaderEntry *vs, const Shad
 	ci.rasterizer_state.enable_depth_clip = false;   /* clamp, not clip: gfx_soft.c (the reference) never discards a fragment for its z being outside [0,w], only for failing the depth test */
 	if (d->depth_bias_factor || d->depth_bias_units) {   /* polygon offset (GfxDraw.depth_bias_*): units in the depth format's steps, factor on the slope */
 		ci.rasterizer_state.enable_depth_bias = true; ci.rasterizer_state.depth_bias_constant_factor = (float)d->depth_bias_units;
-		ci.rasterizer_state.depth_bias_slope_factor = d->depth_bias_factor * dbs * 0.5f;   /* dbs is in half units (bias_scale) */ ci.rasterizer_state.depth_bias_clamp = 0;   /* (bias_scale) */
+		ci.rasterizer_state.depth_bias_slope_factor = d->depth_bias_factor * dbs * 0.25f;   /* dbs is in quarter units (bias_scale) */ ci.rasterizer_state.depth_bias_clamp = 0;   /* (bias_scale) */
 	}
 	ci.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
 	ci.depth_stencil_state = dss;
@@ -3937,7 +4176,7 @@ static PipeEntry *get_pipeline(const GfxDraw *d, const ShaderEntry *vs, const Sh
 	p->back_depth_fail = d->back_depth_fail; p->back_depth_pass = d->back_depth_pass;
 	p->stencil_cmask = d->stencil_cmask; p->stencil_wmask = d->stencil_wmask; p->stencil_ref = d->stencil_ref; p->has_depth = has_depth; p->ckind = ckind;
 	p->depth_ok = depth_ok; p->stencil_ok = stencil_ok; p->fp_disabled = d->fp_disabled; p->dbf = d->depth_bias_factor; p->dbu = d->depth_bias_units; p->dbs = (uint8_t)dbs;
-	p->smp_units = fs->smp_units; p->nsmp = fs->nsmp; p->fetch = fs->fetch == 1; p->vse = vs; p->fse = fs; p->depthf = (uint8_t)usse_program_uses_depthf(usse_get(d->fprog));   /* v72: d->fprog is the guest address here */
+	p->smp_units = fs->smp_units; p->nsmp = fs->nsmp; p->fetch = fs->fetch == 1; p->vse = vs; p->fse = fs; p->depthf = (uint8_t)usse_program_uses_depthf(usse_get(d->fprog)); p->killf = (uint8_t)usse_program_uses_kill(usse_get(d->fprog));   /* v72: d->fprog is the guest address here */
 
 	int null_fs = null_fs_rec; SDL_GPUGraphicsPipelineCreateInfo ci; SDL_GPUColorTargetDescription ctd;
 	pipe_create_info(d, vs, fs, has_depth, ckind, depth_ok, stencil_ok, cull_sdl, &null_fs, &ci, &ctd);
@@ -3987,6 +4226,7 @@ static DepthEntry *depth_entry_for(const GfxTarget *t, int sx, int sy, int *fres
 	SDL_GPUTextureCreateInfo dci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = depth_format(), .usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,   /* SAMPLER: a depth buffer read back as an X8U24 texture is a view of this (target_view) */
 		.width = TSX(d, d->w), .height = TSY(d, d->h), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 	d->tex = SDL_CreateGPUTexture(gpu(), &dci);
+	if (!d->tex) rscale_alloc_failed("depth surface", TSX(d, d->w), TSY(d, d->h));
 	if (fresh) *fresh = 1;
 	return d;
 }
@@ -4080,8 +4320,8 @@ static void depth_preload_from_guest(DepthEntry *de, const GfxTarget *t) {
 	uint32_t W = TSX(de, de->w), H = TSY(de, de->h);
 	if (TSCALED(de)) {   /* render scale: each sample replicated over its block */
 		float *zs = malloc(sizeof(float) * W * H); uint8_t *ss = malloc((size_t)W * H);
-		if (!zs || !ss) { oom_log("depth preload scaled", sizeof(float) * W * H + (size_t)W * H); free(zs); free(ss); free(z); free(st); return; }
-		for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) { uint32_t gy = y * 2 / de->sy, gx = x * 2 / de->sx; if (gy >= de->h) gy = de->h - 1; if (gx >= de->w) gx = de->w - 1; uint32_t i = gy * de->w + gx; zs[y * W + x] = z[i]; ss[y * W + x] = st[i]; }   /* half units: guest texel = texel*2/scale (1.5x rows alternate 1/2 texels a guest row) */
+		if (!zs || !ss) { oom_log("depth preload scaled", sizeof(float) * W * H + (size_t)W * H); rscale_alloc_failed("depth preload buffer", W, H); free(zs); free(ss); free(z); free(st); return; }
+		for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) { uint32_t gy = y * 4 / de->sy, gx = x * 4 / de->sx; if (gy >= de->h) gy = de->h - 1; if (gx >= de->w) gx = de->w - 1; uint32_t i = gy * de->w + gx; zs[y * W + x] = z[i]; ss[y * W + x] = st[i]; }   /* quarter units: guest texel = texel*4/scale (1.5x rows alternate 1/2 texels a guest row; 0.5x each texel covers 2 guest rows) */
 		free(z); free(st); z = zs; st = ss; n = W * H;
 	}
 	if (!de->pre_z) {
@@ -4089,12 +4329,24 @@ static void depth_preload_from_guest(DepthEntry *de, const GfxTarget *t) {
 		de->pre_z = SDL_CreateGPUTexture(gpu(), &zi);
 		SDL_GPUTextureCreateInfo si = zi; si.format = SDL_GPU_TEXTUREFORMAT_R8_UNORM; de->pre_s = SDL_CreateGPUTexture(gpu(), &si);   /* (UNORM: SDL_GPU won't sample an integer format -- its debug mode stops there -- and the shaders scale it back) */
 	}
+	if (!de->pre_z || !de->pre_s) rscale_alloc_failed("depth preload texture", W, H);
 	if (!de->pre_z || !de->pre_s || !preload_pipeline(-1)) { free(z); free(st); return; }
 	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu());
+	if (!cmd) { free(z); free(st); return; }
 	SDL_GPUTransferBufferCreateInfo xzi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = 4u * n }, xsi = { .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = n };
 	SDL_GPUTransferBuffer *xz = SDL_CreateGPUTransferBuffer(gpu(), &xzi), *xs = SDL_CreateGPUTransferBuffer(gpu(), &xsi);
-	void *mz = SDL_MapGPUTransferBuffer(gpu(), xz, false); memcpy(mz, z, 4u * n); SDL_UnmapGPUTransferBuffer(gpu(), xz);
-	void *ms = SDL_MapGPUTransferBuffer(gpu(), xs, false); memcpy(ms, st, n); SDL_UnmapGPUTransferBuffer(gpu(), xs);
+	void *mz = xz ? SDL_MapGPUTransferBuffer(gpu(), xz, false) : 0;
+	void *ms = xs ? SDL_MapGPUTransferBuffer(gpu(), xs, false) : 0;
+	if (!mz || !ms) {   /* a 6x preload is ~100 MB of transfer buffers: fail soft, never memcpy into a null map */
+		rscale_alloc_failed("depth preload transfer", W, H);
+		if (mz) SDL_UnmapGPUTransferBuffer(gpu(), xz);
+		if (ms) SDL_UnmapGPUTransferBuffer(gpu(), xs);
+		if (xz) SDL_ReleaseGPUTransferBuffer(gpu(), xz);
+		if (xs) SDL_ReleaseGPUTransferBuffer(gpu(), xs);
+		SDL_SubmitGPUCommandBuffer(cmd);   /* empty: nothing recorded yet */ free(z); free(st); return;
+	}
+	memcpy(mz, z, 4u * n); SDL_UnmapGPUTransferBuffer(gpu(), xz);
+	memcpy(ms, st, n); SDL_UnmapGPUTransferBuffer(gpu(), xs);
 	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
 	SDL_GPUTextureTransferInfo srcz = { .transfer_buffer = xz, .pixels_per_row = W, .rows_per_layer = H }, srcs = { .transfer_buffer = xs, .pixels_per_row = W, .rows_per_layer = H };
 	SDL_GPUTextureRegion dz = { .texture = de->pre_z, .w = W, .h = H, .d = 1 }, ds = { .texture = de->pre_s, .w = W, .h = H, .d = 1 };
@@ -4142,7 +4394,7 @@ static TargetEntry *scratch_target(const GfxTarget *t) {
 		SDL_GPUTextureCreateInfo tci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = kind_format(e->kind), .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
 			.width = TSX(e, e->width), .height = TSY(e, e->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 		e->color = SDL_CreateGPUTexture(gpu(), &tci);
-		if (!e->color) { fprintf(stderr, "    gpu: depth-only scene %ux%u: %s\n", e->width, e->height, SDL_GetError()); return 0; }
+		if (!e->color) { rscale_alloc_failed("depth-only colour", TSX(e, e->width), TSY(e, e->height)); fprintf(stderr, "    gpu: depth-only scene %ux%u: %s\n", e->width, e->height, SDL_GetError()); return 0; }
 	}
 	e->used = ++target_clock; e->depth = 0;
 	return e;
@@ -4241,7 +4493,7 @@ static int target_snapshot(TargetEntry *e) {
 	if (!e->snap) {
 		SDL_GPUTextureCreateInfo tci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = kind_format(e->kind), .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
 			.width = TSX(e, e->width), .height = TSY(e, e->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
-		if (!(e->snap = SDL_CreateGPUTexture(gpu(), &tci))) return 0;
+		if (!(e->snap = SDL_CreateGPUTexture(gpu(), &tci))) { rscale_alloc_failed("snapshot target", TSX(e, e->width), TSY(e, e->height)); return 0; }   /* caller downloads to guest memory instead */
 	}
 	SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu());
 	if (!cmd) return 0;
@@ -4462,24 +4714,40 @@ static void hud_movie_update(void) {
  * (pass_ms 28 ms at 400-700 draws in Nelliel's Hor log vs ~4 ms native). Prefilter +
  * per-vprog verdict cache: depth-writing draws are 3D; a vprog seen 8x with w != 1 and
  * never as HUD is 3D (models/particles) and skips bounds. Mixed programs keep checking. */
-static struct { uint32_t vprog; uint8_t state, n3d; } hud_vcache[512]; /* state 1 = always-3D, 2 = mixed/HUD */
+/* vc203: 4-way set-associative verdict cache. Direct-mapped collisions
+ * reset a program's n3d streak, so an always-3D program sharing a slot
+ * with a HUD/mixed program paid the CPU bounds run forever -- inside
+ * the record tail the vc203 log could not attribute (bounds timer only
+ * covers the blended/mix test, not hud_classify). */
+typedef struct { uint32_t vprog; uint8_t state, n3d; } HudVEntry; /* state 1 = always-3D, 2 = mixed/HUD */
+static HudVEntry hud_vcache[512][4];
+static HudVEntry *hud_vcache_find(uint32_t vprog, int create) {
+	HudVEntry *set = hud_vcache[(vprog * 2654435761u >> 23) & 511];
+	for (int i = 0; i < 4; i++) if (set[i].vprog == vprog) return &set[i];
+	if (!create) return 0;
+	HudVEntry *e = &set[(vprog >> 9) & 3];
+	for (int i = 0; i < 4; i++) if (!set[i].vprog) { e = &set[i]; break; }
+	e->vprog = vprog; e->state = 0; e->n3d = 0;
+	return e;
+}
 static int hud_classify(const GfxDraw *d, float out[4], int *large) {   /* 1: a HUD draw, its NDC extent in out */
 	*large = 0;
 	if (window_aspect_widen() < 1.01f || !hud_draws()) return 0;
 	if (hud_native_only() != 2 && (!hud_mode_cur || hud_movie_native)) return 0;   /* v80 none: b->hud classification constant incl. movie/stretch (exclusions never flip) */
 	if (hud_draws() == 1 && d->depth_write) return 0;   /* v78: opaque 3D writes depth; HUD/2D does not */
-	uint32_t slot = (d->vprog * 2654435761u >> 23) & 511;
-	if (hud_vcache[slot].vprog == d->vprog && hud_vcache[slot].state == 1) return 0;
+	HudVEntry *ve = hud_vcache_find(d->vprog, 0);
+	if (ve && ve->state == 1) return 0;
 	uint64_t t0 = us_now(); float b[6];
-	int ok = gfx_draw_clip_bounds(d, 16, b);
-	int is2d = ok && (hud_draws() == 2 || (b[4] > 0.999f && b[5] < 1.001f));
+	static int hud_fast = -1; if (hud_fast < 0) { const char *e = getenv("RECOMP_HUD_BOUNDS_FAST"); hud_fast = !(e && *e == '0'); }
+	int ok = hud_fast ? gfx_draw_clip_bounds_hud(d, 16, b, hud_draws() == 1) : gfx_draw_clip_bounds(d, 16, b);
+	int is2d = ok == 1 && (hud_draws() == 2 || (b[4] > 0.999f && b[5] < 1.001f));
 	/* v78: large/full-screen 2D (title logo/backdrop) is HUD too, marked large; hud_layout
 	 * only narrows it in light scenes (title/menu), never gameplay flash/vignette. */
 	int hud = is2d && b[3] - b[2] < 2.2f;
 	*large = hud && (b[1] - b[0] >= 1.8f || b[3] - b[2] >= 1.8f);
-	if (hud_vcache[slot].vprog != d->vprog) { hud_vcache[slot].vprog = d->vprog; hud_vcache[slot].state = 0; hud_vcache[slot].n3d = 0; }
-	if (hud) hud_vcache[slot].state = 2;
-	else if (ok && hud_vcache[slot].state != 2 && ++hud_vcache[slot].n3d >= 8) hud_vcache[slot].state = 1;
+	if (!ve) ve = hud_vcache_find(d->vprog, 1);
+	if (hud) ve->state = 2;
+	else if ((ok == 1 || ok == 2) && ve->state != 2 && ++ve->n3d >= 8) ve->state = 1;   /* ok==2: proven not-HUD early */
 	t_hud += us_now() - t0;
 	static int log = -1; if (log < 0) { const char *e = getenv("RECOMP_HUD_LOG"); log = e ? atoi(e) : 0; }   /* v14: =0 means off (presence alone used to log: 1.1M lines in the v13 Hor+ session) */
 	if (log) fprintf(stderr, "    hud: vprog %#x %u verts %s x %.3f..%.3f y %.3f..%.3f w %.3f..%.3f\n", d->vprog, d->count, !ok ? "no bounds" : hud ? "HUD" : "not HUD", b[0], b[1], b[2], b[3], b[4], b[5]);
@@ -4576,7 +4844,7 @@ static int mv_jitter_phases(void) {
 	if (v == -2) { const char *e = getenv("RECOMP_MV_JITTER"); v = e ? atoi(e) : -1; if (v == 1) v = 8; if (v < -1) v = 0; }   /* (-1: not asked for, FSR's) */
 	if (v >= 0) return v;
 	if (!fsr_on()) return 0;   /* (with FSR: on while it is, F4) */
-	const int k = fsr_upscaling() ? rscale / 2 / fsr_render_scale() : 1; return 8 * k * k;   /* (FSR's 8 * (display / render)^2) */
+	const int k = fsr_upscaling() ? rscale / 4 / fsr_render_scale() : 1; return 8 * k * k;   /* (FSR's 8 * (display / render)^2) */
 }
 static float halton(uint32_t i, uint32_t b) { float f = 1, r = 0; while (i) { f /= (float)b; r += f * (float)(i % b); i /= b; } return r; }
 static void mv_jitter(uint64_t frame, float *jx, float *jy) {   /* the frame's offset in render pixels (x right, y down) */
@@ -4621,7 +4889,7 @@ static SDL_GPUTexture *mv_target(TargetEntry *e) {   /* (a size or render scale 
 		SDL_GPUTextureCreateInfo ci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
 			.width = TSX(e, e->width), .height = TSY(e, e->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 		e->mv = SDL_CreateGPUTexture(gpu(), &ci);
-		if (!e->mv) { static int said; if (!said++) fprintf(stderr, "    gpu mv: motion target %ux%u: %s\n", ci.width, ci.height, SDL_GetError()); }
+		if (!e->mv) { rscale_alloc_failed("motion target", ci.width, ci.height); static int said; if (!said++) fprintf(stderr, "    gpu mv: motion target %ux%u: %s\n", ci.width, ci.height, SDL_GetError()); }
 	}
 	return e->mv;
 }
@@ -4853,6 +5121,7 @@ static SDL_GPUTexture *fsr_opaque_for(const TargetEntry *e) {
 	SDL_GPUTextureCreateInfo ci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = kind_format(e->kind), .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
 		.width = w, .height = h, .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 	fsr_opaque = SDL_CreateGPUTexture(gpu(), &ci); fsr_opaque_w = w; fsr_opaque_h = h; fsr_opaque_kind = e->kind;
+	if (!fsr_opaque) rscale_alloc_failed("FSR opaque target", w, h);
 	return fsr_opaque;
 }
 static int fsr_reactive(float *threshold, float *value) {   /* RECOMP_FSR_REACTIVE=<threshold>,<value> (0.2,0.9: the SDK sample's), =0 no mask */
@@ -4932,7 +5201,10 @@ void gfx_gpu_frame_queued(void) {
 	mv_frame_end(); mv_qframe++;
 }
 void gfx_gpu_begin_scene(const GfxTarget *t) {
-	bind_serial++;   /* v91: new scene, target/depth tables may change below */
+	if (serial_gap_on()) sg_scene_begin(&serial_gap, plat_now_us());
+	/* vc215-fix: tanpa bind_serial++ di sini (lihat komentar memo di
+	 * atas); get_target/depth_entry_for di bawah menaikkan serial
+	 * hanya bila entri benar-benar dibuat/diubah strukturnya. */
 	scene_open = 1; scene_thread = pthread_self();
 	if (pass_count_on()) pc_scene_begin(&pass_count);
 	scene_trace_addr = scene_trace_draw = 0;
@@ -5252,12 +5524,13 @@ static int target_switch_kind(TargetEntry *e, int kind) {
 	SDL_GPUTextureCreateInfo ci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = kind_format(kind), .usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER,
 		.width = TSX(e, e->width), .height = TSY(e, e->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 	SDL_GPUTexture *color = SDL_CreateGPUTexture(gpu(), &ci);
-	if (!color) { fprintf(stderr, "    gpu: target %#x raw storage: %s\n", e->addr, SDL_GetError()); return 0; }
+	if (!color) { rscale_alloc_failed("target storage switch", TSX(e, e->width), TSY(e, e->height)); fprintf(stderr, "    gpu: target %#x raw storage: %s\n", e->addr, SDL_GetError()); return 0; }   /* caller soft-fallbacks the draw */
 	if (e->color) SDL_ReleaseGPUTexture(gpu(), e->color);
 	if (e->fetch_copy) SDL_ReleaseGPUTexture(gpu(), e->fetch_copy);
 	if (e->lo) SDL_ReleaseGPUTexture(gpu(), e->lo);
 	if (e->snap) SDL_ReleaseGPUTexture(gpu(), e->snap);
 	e->color = color; e->fetch_copy = e->lo = e->snap = 0; e->format = scene_target.format; e->kind = kind;
+	bind_serial++;   /* vc215-fix: kind/format/bpp target berubah = struktur tabel berubah */
 	e->cpu_dirty = 1; e->gpu_dirty = 0; e->gen = ++write_clock;
 	return 1;
 }
@@ -5329,18 +5602,18 @@ static const char *view_msl =
 	"static float q(float f, uint mbits) { return sfl(tsf(f, mbits), mbits); }\n"
 	/* destination texel -> the source pixel holding its bytes (linear addressing in both; identity for same-layout full views) and which 32-bit word of that pixel;
 	 * at render scale n both are n times the guest's size: the guest pixel's mapping, the same sub-pixel of the source's block */
-	/* u.scale/scale_y in half units (1x = 2, 1.5x = 3): guest p = P*2/sc, f the offset in its block (view_common.glsl's twin) */
-	"static uint2 srcpix(uint2 P, constant ViewU &u, thread uint &sub) { uint2 sc = uint2(u.scale, u.scale_y), p = P * 2u / sc, f = P - (p * sc + 1u) / 2u; uint b = u.off_bytes + (p.y * u.tex_stride + p.x) * u.tex_bpp; uint pix = b / u.tgt_bpp; sub = (b % u.tgt_bpp) / 4u;"
-	" uint2 q = min(uint2(pix % u.tgt_stride, pix / u.tgt_stride) / max(uint2(u.ms_x, u.ms_y), uint2(1u)), uint2(u.tgt_w - 1u, u.tgt_h - 1u)); return min((q * sc + 1u) / 2u + f, (uint2(u.tgt_w, u.tgt_h) * sc + 1u) / 2u - 1u); }\n"
+	/* u.scale/scale_y in quarter units (0.5x = 2, 0.75x = 3, 1x = 4, 1.5x = 6): guest p = P*4/sc, f the offset in its block (view_common.glsl's twin) */
+	"static uint2 srcpix(uint2 P, constant ViewU &u, thread uint &sub) { uint2 sc = uint2(u.scale, u.scale_y), p = P * 4u / sc, f = P - (p * sc + 2u) / 4u; uint b = u.off_bytes + (p.y * u.tex_stride + p.x) * u.tex_bpp; uint pix = b / u.tgt_bpp; sub = (b % u.tgt_bpp) / 4u;"
+	" uint2 q = min(uint2(pix % u.tgt_stride, pix / u.tgt_stride) / max(uint2(u.ms_x, u.ms_y), uint2(1u)), uint2(u.tgt_w - 1u, u.tgt_h - 1u)); return min((q * sc + 2u) / 4u + f, (uint2(u.tgt_w, u.tgt_h) * sc + 2u) / 4u - 1u); }\n"
 	"static float s8(uint bb) { int v = int(bb); if (v >= 128) v -= 256; return v <= -127 ? -1.0 : float(v) / 127.0; }\n"
 	/* the sRGB transfer function both ways (an sRGB texture's decoded values <-> the bytes it stores) */
 	"static float3 enc(float3 x) { return select(1.055 * pow(x, float3(1.0 / 2.4)) - 0.055, 12.92 * x, x <= 0.0031308); }\n"
 	"static float3 dec(float3 x) { return select(pow((x + 0.055) / 1.055, float3(2.4)), x / 12.92, x <= 0.04045); }\n"
 	"fragment float4 main0_view(VOut in [[stage_in]], texture2d<float> src [[texture(0)]], sampler s [[sampler(0)]], constant ViewU &u [[buffer(0)]]) {\n"
 	"  if (u.mode == 7u || u.mode == 8u) {\n"   /* a GXM transfer downscale (gfx_gpu_transfer_downscale): the 2x2 box of source guest pixels from off_bytes (rows of tgt_stride pixels) at the same sub-pixel, on the stored bytes (mode 8: an sRGB source and destination, whose bytes are its encoded values) */
-	"    uint2 sc = uint2(u.scale, u.scale_y), P = uint2(in.position.xy), p = P * 2u / sc, f = P - (p * sc + 1u) / 2u; uint o0 = u.off_bytes / 4u;\n"
+	"    uint2 sc = uint2(u.scale, u.scale_y), P = uint2(in.position.xy), p = P * 4u / sc, f = P - (p * sc + 2u) / 4u; uint o0 = u.off_bytes / 4u;\n"
 	"    uint2 org = uint2(o0 % u.tgt_stride, o0 / u.tgt_stride) + 2u * p, lim = uint2(u.tgt_w - 1u, u.tgt_h - 1u); uint4 s = uint4(0u);\n"
-	"    for (uint d = 0u; d < 4u; d++) { float4 c = src.read((min(org + uint2(d & 1u, d >> 1u), lim) * sc + 1u) / 2u + f); if (u.mode == 8u) c.rgb = enc(c.rgb); s += uint4(saturate(c) * 255.0 + 0.5); }\n"
+	"    for (uint d = 0u; d < 4u; d++) { float4 c = src.read((min(org + uint2(d & 1u, d >> 1u), lim) * sc + 2u) / 4u + f); if (u.mode == 8u) c.rgb = enc(c.rgb); s += uint4(saturate(c) * 255.0 + 0.5); }\n"
 	"    float4 r = float4((s + 2u) / 4u) / 255.0; if (u.mode == 8u) r.rgb = dec(r.rgb); return r; }\n"
 	"  uint sub; uint2 sp = srcpix(uint2(in.position.xy), u, sub); float4 c = src.read(sp);\n"
 	"  if (u.mode == 5u || u.mode == 6u) return swizzle(float4(c.r, 0.0, 0.0, 1.0), u.swz);\n"                   /* U8, F32 (one component) */
@@ -5806,6 +6079,7 @@ static TexEntry *view_entry(const GfxTexture *tex, SDL_GPUTextureFormat vfmt, in
 			SDL_GPUTextureCreateInfo tci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = vfmt, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
 				.width = TSX(v, tex->width), .height = TSY(v, tex->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 			v->tex = SDL_CreateGPUTexture(gpu(), &tci); v->vfmt = vfmt; v->bytes = view_bytes_of(v);
+			if (!v->tex) rscale_alloc_failed("target view", TSX(v, tex->width), TSY(v, tex->height));   /* view_render declines: guest-memory decode */
 		}
 		return v; } }
 	TexEntry *v;
@@ -5818,6 +6092,7 @@ static TexEntry *view_entry(const GfxTexture *tex, SDL_GPUTextureFormat vfmt, in
 	SDL_GPUTextureCreateInfo tci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = vfmt, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
 		.width = TSX(v, tex->width), .height = TSY(v, tex->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };   /* the target's scale: a view is the target's pixels */
 	v->tex = SDL_CreateGPUTexture(gpu(), &tci);
+	if (!v->tex) rscale_alloc_failed("target view", TSX(v, tex->width), TSY(v, tex->height));
 	v->bytes = view_bytes_of(v);
 	return v;
 }
@@ -5879,14 +6154,14 @@ static TexEntry *mip_view(const GfxTexture *tex, TargetEntry *best, SDL_GPUTextu
 		SDL_GPUTextureCreateInfo tci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = fmt, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
 			.width = TSX(v, tex->width), .height = TSY(v, tex->height), .layer_count_or_depth = 1, .num_levels = (Uint32)n, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 		v->tex = SDL_CreateGPUTexture(gpu(), &tci);
-		if (!v->tex) { memset(v, 0, sizeof *v); return 0; }   /* (an empty slot: never matched) */
+		if (!v->tex) { rscale_alloc_failed("mip view", TSX(v, tex->width), TSY(v, tex->height)); memset(v, 0, sizeof *v); return 0; }   /* (an empty slot: never matched) */
 		v->bytes = view_bytes_of(v);
 	}
 	if (!v->tex) {   /* v75: idle sweep released it -- recreate (identity/levels kept), content re-copied below via view_gen reset */
 		SDL_GPUTextureCreateInfo tci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = fmt, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
 			.width = TSX(v, tex->width), .height = TSY(v, tex->height), .layer_count_or_depth = 1, .num_levels = (Uint32)n, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 		v->tex = SDL_CreateGPUTexture(gpu(), &tci);
-		if (!v->tex) return 0;
+		if (!v->tex) { rscale_alloc_failed("mip view recreate", TSX(v, tex->width), TSY(v, tex->height)); return 0; }
 		v->bytes = view_bytes_of(v); v->view_src = 0; v->view_gen = 0;
 	}
 	v->used = ++tex_clock; v->view_frame = gpu_frame_no + 1; v->vfilt = tex->min_filter || tex->mag_filter; v->vlinear = best->kind == TK_U8S;
@@ -6014,7 +6289,7 @@ static TexEntry *target_view(const GfxTexture *tex, TargetEntry **exact) {
 				 * srcpix() is the identity for linear-linear AND tiled-tiled pairs
 				 * (v89 required linear + integer scale and rejected every Senran
 				 * shadowMap bind: ident 0, rej 201653 in Pintar, 148858 in the 1x
-				 * Native 60 session), at any half-unit scale. Anything else keeps
+				 * Native 60 session), at any quarter-unit scale. Anything else keeps
 				 * the general view. Reject reasons are non-exclusive bind counters. */
 				{ ShadowIdentIn si = { shadow_ident_on(), vfmt == SDL_GPU_TEXTUREFORMAT_R32_FLOAT,
 					{ u.swz[0], u.swz[1], u.swz[2], u.swz[3] }, u.off_bytes,
@@ -6221,7 +6496,8 @@ typedef struct {
 	int hud, hud_large, hud_native; float hud_b[4];   /* a HUD draw (hud_classify) and where it lands (NDC: min x, max x, min y, max y): hud_layout narrows its vp at the flush */
 	uint8_t mv;   /* drawn again in the motion pass (RECOMP_MV: an opaque, depth-writing draw of the main scene) */
 	uint8_t mix; SDL_Rect mix_box; float mix_area;
-	uint8_t sub3d, sub3d_why;   /* Senran v116/v117: SUB3D_UI / SUB3D_3D / SUB3D_BLOCK (sub3d.h), recorded at draw time */   /* Senran v13 mixed-resolution candidate and its extent in scene texels + area in screens (v14: the flush only runs a group whose saving beats seed+composite) */
+	uint8_t sub3d, sub3d_why;   /* Senran v116/v117: SUB3D_UI / SUB3D_3D / SUB3D_BLOCK (sub3d.h), recorded at draw time */
+	uint8_t half, fx_parity, mob_pct; uint16_t half_block;   /* vc217: HALF_MOB/HALF_FX tag, fx_parity dead since parity thinning was removed (always 0, kept for struct shape), mob_res_pct recorded at tag time (HALF_MOB only), HALF_B_* blockers */   /* Senran v13 mixed-resolution candidate and its extent in scene texels + area in screens (v14: the flush only runs a group whose saving beats seed+composite) */
 	UsseDrawUniforms pvu;   /* the motion pass's second uniform block: vu with the same draw's SA of the previous frame (mv_prev) */
 } BatchDraw;
 /* between draws pos-1 and pos: the FRAGCOLOR copy of src into dst (view 0; the region (x, y, w, h): the draw's
@@ -6231,10 +6507,10 @@ typedef struct { int pos, view, from_depth, hoisted, job, fetch, drop; SDL_GPUTe
 static struct {
 	BatchDraw *d; int n, cap;
 	BatchEvent *ev; int nev, evcap;
-	SDL_GPUTexture *color, *depth;
+	SDL_GPUTexture *color, *depth; uint32_t base; /* guest display-buffer address of color (scene_target.data at first draw) */
 	int clear_ds, debug_clear; float clear_z; uint8_t clear_s;
 	int nhud;   /* HUD draws in the batch (Senran v11 early flush must not split their layout group) */
-	uint32_t gw, gh, vw, vh; uint8_t gsx, gsy, gkind; uint8_t presented, movie;   /* v117 vw/vh: visible guest size (gw is the stride) */   /* v116: scene class at its first draw (sub3d gates) */   /* Senran v13: the scene target's guest size, texels a guest pixel and colour kind, for the flush's mix groups (batch.color alone doesn't carry them) */
+	uint32_t gw, gh, vw, vh; uint8_t gsx, gsy, gkind;   /* gsx/gsy quarter units */ uint8_t presented, movie;   /* v117 vw/vh: visible guest size (gw is the stride) */   /* v116: scene class at its first draw (sub3d gates) */   /* Senran v13: the scene target's guest size, texels a guest pixel and colour kind, for the flush's mix groups (batch.color alone doesn't carry them) */
 	int nq; uint32_t qaddr[256]; uint8_t qset[256];   /* the batch's visibility queries: slot k counts into guest word qaddr[k] */
 	SDL_GPUTexture *mv; int mv_clear;   /* the scene's motion target (RECOMP_MV) and whether its pass clears it first */
 } batch;
@@ -6263,6 +6539,7 @@ static pthread_mutex_t fn_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t fn_work = PTHREAD_COND_INITIALIZER, fn_fin = PTHREAD_COND_INITIALIZER;
 static void *fn_worker(void *arg) {
 	(void)arg;
+	thread_place_little_2big("fetch-bounds workers");   /* vc215: created by aq_worker, inherited its big core; bounds jobs run parallel on little cores instead (dynamic 2-big only) */
 	pthread_mutex_lock(&fn_m);
 	for (;;) {
 		while (fn_next >= fn_n) pthread_cond_wait(&fn_work, &fn_m);
@@ -6288,7 +6565,7 @@ static void fetch_apply(struct FetchJob *f, BatchEvent *e) {
 	if (!(fx0 < fx1 && fy0 < fy1)) return;   /* (a NaN) */
 	int x0 = fx0 > f->sx0 ? (int)fx0 : f->sx0, x1 = fx1 < f->sx1 ? (int)fx1 : f->sx1, y0 = fy0 > f->sy0 ? (int)fy0 : f->sy0, y1 = fy1 < f->sy1 ? (int)fy1 : f->sy1;
 	if (x1 <= x0 || y1 <= y0) { x0 = f->sx0; y0 = f->sy0; x1 = x0 + 1; y1 = y0 + 1; }   /* off screen: draws nothing, a token copy keeps the event */
-	e->x = (uint32_t)scaled_coord(x0, f->kx); e->y = (uint32_t)scaled_coord(y0, f->ky); e->w = (uint32_t)(scaled_coord(x1, f->kx) - (int)e->x); e->h = (uint32_t)(scaled_coord(y1, f->ky) - (int)e->y);   /* kx/ky half units, endpoints rounded alike */
+	e->x = (uint32_t)scaled_coord(x0, f->kx); e->y = (uint32_t)scaled_coord(y0, f->ky); e->w = (uint32_t)(scaled_coord(x1, f->kx) - (int)e->x); e->h = (uint32_t)(scaled_coord(y1, f->ky) - (int)e->y);   /* kx/ky quarter units, endpoints rounded alike */
 	n_fetch_narrowed++;
 }
 static void fetch_narrow(const GfxDraw *d, const ShaderEntry *vs, BatchEvent *e, uint32_t vw, int sx0, int sy0, int sx1, int sy1) {
@@ -6331,7 +6608,7 @@ static BatchDraw *batch_add(void) {
 		if (nd) { batch.d = nd; batch.cap = nc; }
 		else { oom_log("batch draws", (size_t)nc * sizeof *nd); if (batch.cap) batch_flush("out of memory"); else abort(); }
 	}
-	BatchDraw *b = &batch.d[batch.n++]; b->ibuf = 0; b->vbuf = 0; b->hud = 0; b->hud_native = 0; b->mix = 0; b->sub3d = SUB3D_UI; b->sub3d_why = SUB3D_B_NONE; b->mix_box = (SDL_Rect){0, 0, 0, 0}; b->mix_area = 0;   /* Senran v25: no stale scissor/mix extent from a reused slot */
+	BatchDraw *b = &batch.d[batch.n++]; b->ibuf = 0; b->vbuf = 0; b->hud = 0; b->hud_native = 0; b->mix = 0; b->sub3d = SUB3D_UI; b->sub3d_why = SUB3D_B_NONE; b->half = HALF_NONE; b->fx_parity = 0; b->mob_pct = 0; b->half_block = 0; b->mix_box = (SDL_Rect){0, 0, 0, 0}; b->mix_area = 0;   /* Senran v25: no stale scissor/mix extent from a reused slot */
 	return b;
 }
 static BatchEvent *batch_event(void) {
@@ -6625,8 +6902,9 @@ static SDL_GPUGraphicsPipeline *mix_variant(PipeEntry *p) {   /* p's pipeline wi
 	memset(&cache[i], 0, sizeof cache[i]); cache[i].src = p;
 	return mix_variant(p);
 }
+static SDL_GPUTexture *mix_tex[2];   /* file-static: transisi Free Battle membersihkan seed/drawn dari sisa UI Dojo (batch_flush_body) */
 static SDL_GPUTexture *mix_layer(int which) {   /* 0 seed, 1 drawn; guest size x effect_scale (v81), the scene's format, remade on a size/kind/scale change */
-	static SDL_GPUTexture *tex[2]; static uint32_t w, h; static int kind = -1;
+	SDL_GPUTexture **tex = mix_tex; static uint32_t w, h; static int kind = -1;
 	const float eff = effect_scale();
 	const uint32_t lw = (uint32_t)ceilf(batch.gw * eff), lh = (uint32_t)ceilf(batch.gh * eff);
 	if (tex[0] && (w != lw || h != lh || kind != batch.gkind)) {
@@ -6653,9 +6931,37 @@ static SDL_GPUTexture *mix_layer(int which) {   /* 0 seed, 1 drawn; guest size x
  * delta is. The scene-layer viewport/scissor dedup below predates v49 (it was
  * already in the safe v48) and stays; the 1x mix layer sets viewport+scissor
  * unconditionally again, and uniform dedup is the full memcmp again. */
+/* vc217 reduced layers: one colour+depth set for mobs (mob_res_pct
+ * of the scene texels) and one for particles (fixed 50%), so a mob
+ * pct other than 50 never resizes the fx layer mid-segment. 0 seed,
+ * 1 drawn, 2 depth. Allocated at the flush (half_layers_for). */
+enum { HALF_SLOT_MOB = 0, HALF_SLOT_FX = 1 };
+static struct { SDL_GPUTexture *tex[3]; uint32_t w, h; int kind, pct; }
+	half_layer[2] = { { {0,0,0}, 0, 0, -1, 0 }, { {0,0,0}, 0, 0, -1, 0 } };
+static int half_mob_pct_alloc;   /* pct the mob layer was sized for this flush */
+/* vc217 half-layer issue filters: which tagged draws a pass takes.
+ * Kedip 2026-12-23: no filter drops an fx draw any more. The old
+ * FX_THIN/ALL_FXTHIN parity filters are kept as names only and now
+ * issue whole (FX_ONLY / ALL), so no call site can reintroduce
+ * sequence-parity thinning by picking the old filter. */
+enum { ISSUE_ALL = 0, ISSUE_NON_HALF, ISSUE_MOB_ONLY, ISSUE_FX_ONLY,
+       ISSUE_FX_THIN_ONLY, ISSUE_NON_FX, ISSUE_NON_MOB, ISSUE_ALL_FXTHIN };
+static int issue_wants(int filter, const BatchDraw *b) {
+	switch (filter) {
+	case ISSUE_NON_HALF: return b->half == HALF_NONE;
+	case ISSUE_MOB_ONLY: return b->half == HALF_MOB;
+	case ISSUE_FX_ONLY: return b->half == HALF_FX;
+	case ISSUE_FX_THIN_ONLY: return b->half == HALF_FX;   /* was parity-thin; now whole */
+	case ISSUE_NON_FX: return b->half != HALF_FX;
+	case ISSUE_NON_MOB: return b->half != HALF_MOB;
+	case ISSUE_ALL_FXTHIN: return 1;   /* was parity-thin; now whole */
+	default: return 1;
+	}
+}
 /* the recorded draws [pos, end) into the open render pass rp; layer: the 1x mix layer (variant
- * pipelines, viewport/scissor divided by the render scale, scissor also clipped to box_lo) */
-static void issue_draws(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *rp, int pos, int end, int layer, const SDL_Rect *box_lo) {
+ * pipelines, viewport/scissor divided by the render scale, scissor also clipped to box_lo);
+ * layer 3 = sub3d, layer 4 = vc217 reduced layer (own pipeline, vp/sc scaled) */
+static void issue_draws_filtered(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *rp, int pos, int end, int layer, const SDL_Rect *box_lo, int filter) {
 	PipeEntry *lpipe = 0; SDL_GPUGraphicsPipeline *lvar = 0; const BatchDraw *last = 0; SDL_GPUBuffer *last_fbuf = 0; int ibound = 0; SDL_GPUBuffer *ibound_buf = 0;
 	SDL_GPUViewport last_vp; SDL_Rect last_sc; int have_vp = 0, have_sc = 0;   /* this pass's issued viewport/scissor (scene layer; pre-v49 dedup) */
 	const int pc_on = pass_count_on();
@@ -6666,10 +6972,18 @@ static void issue_draws(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *rp, int po
 	const float mix_fy = layer == 1 ? effect_scale() / scale_f(batch.gsy) : 1.0f;
 	const float sub_fx = layer == 3 ? sub3d_ratio(sub3d_mode(), batch.gsx) : 1.0f;   /* v117: scene texels -> absolute-factor layer texels */
 	const float sub_fy = layer == 3 ? sub3d_ratio(sub3d_mode(), batch.gsy) : 1.0f;
+	/* vc217 layer 4: scene texels -> layer texels = allocated dim/scene
+	 * per axis (mob pct or fx 50%), so geometry lands where the
+	 * composite's full-frame uv sample expects it at every pct. */
+	const int half_slot = filter == ISSUE_MOB_ONLY ? HALF_SLOT_MOB : HALF_SLOT_FX;
+	const uint32_t half_sw = sub3d_scene_dim(batch.vw, batch.gsx), half_sh = sub3d_scene_dim(batch.vh, batch.gsy);
+	const float half_fx = layer == 4 && half_layer[half_slot].w && half_sw ? (float)half_layer[half_slot].w / (float)half_sw : 0.5f;
+	const float half_fy = layer == 4 && half_layer[half_slot].h && half_sh ? (float)half_layer[half_slot].h / (float)half_sh : 0.5f;
 	for (int i = pos; i < end && !batch.debug_clear; i++) {
 		BatchDraw *b = &batch.d[i];
+		if (!issue_wants(filter, b)) continue;   /* vc217 half-layer routing */
 		if (!b->pipe->pipe) continue;   /* (gpu_overlap: its pipeline failed to build -- dropped, the state before it still current) */
-		SDL_GPUGraphicsPipeline *pipe = layer == 1 || layer == 2 ? mix_variant(b->pipe) : b->pipe->pipe;   /* v116 layer 3 (sub3d): the draw's own pipeline, depth/stencil attachment included */
+		SDL_GPUGraphicsPipeline *pipe = layer == 1 || layer == 2 ? mix_variant(b->pipe) : b->pipe->pipe;   /* layer 3 sub3d / layer 4 half: own pipeline, depth attachment included */
 		if (!pipe) continue;   /* (mix_group pre-made every variant; a failure there drew the group at scale instead) */
 		if (pc_on && layer != 1) { n_pipe_draws++; /* Senran v28: layer 2 = depthless scene segment */ if (lpipe && b->pipe != lpipe) n_pipe_switch++; }
 		if (pipe != lvar) { SDL_BindGPUGraphicsPipeline(rp, pipe); lvar = pipe; lpipe = b->pipe; if (rs_on) rec_stats.pipe_bind++; }
@@ -6677,7 +6991,20 @@ static void issue_draws(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *rp, int po
 		 * a pass that never sets a viewport rasterises nothing (a real bug here once: no errors, the
 		 * target left as Metal's magenta fill); a stencil reference never set stays 0 */
 		if (!last || last->stencil_ref != b->stencil_ref) { SDL_SetGPUStencilReference(rp, b->stencil_ref); if (rs_on) rec_stats.stencil_set++; }
-		if (layer == 3) {
+		if (layer == 4) {
+			/* vc217 reduced layer: viewport/scissor scaled into the
+			 * mob-pct / fx-50% layer; projection (incl. Hor+ widening)
+			 * untouched, so the composite is a plain full-frame upscale. */
+			SDL_GPUViewport vp = b->vp;
+			vp.x *= half_fx; vp.w *= half_fx; vp.y *= half_fy; vp.h *= half_fy;
+			if (!issue_state_memo_on() || !have_vp || memcmp(&last_vp, &vp, sizeof vp)) { SDL_SetGPUViewport(rp, &vp); last_vp = vp; have_vp = 1; if (rs_on) rec_stats.vp_set++; } else n_state_memo_saved++;
+			SDL_Rect sc = { (int)floorf(b->sc.x * half_fx), (int)floorf(b->sc.y * half_fy), 0, 0 };
+			sc.w = (int)ceilf((b->sc.x + b->sc.w) * half_fx) - sc.x;
+			sc.h = (int)ceilf((b->sc.y + b->sc.h) * half_fy) - sc.y;
+			if (sc.w < 0) sc.w = 0;
+			if (sc.h < 0) sc.h = 0;
+			if (!issue_state_memo_on() || !have_sc || memcmp(&last_sc, &sc, sizeof sc)) { SDL_SetGPUScissor(rp, &sc); last_sc = sc; have_sc = 1; if (rs_on) rec_stats.sc_set++; } else n_state_memo_saved++;
+		} else if (layer == 3) {
 			/* v116 sub3d: viewport/scissor scaled into the layer; the
 			 * projection (incl. Hor+ widening) is untouched, so the
 			 * composite is a plain full-frame upscale. No alpha-scissor
@@ -6685,20 +7012,23 @@ static void issue_draws(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *rp, int po
 			 * cuts the fragment rate. */
 			SDL_GPUViewport vp = b->vp;
 			vp.x *= sub_fx; vp.w *= sub_fx; vp.y *= sub_fy; vp.h *= sub_fy;
-			SDL_SetGPUViewport(rp, &vp); if (rs_on) rec_stats.vp_set++;
+			if (!issue_state_memo_on() || !have_vp || memcmp(&last_vp, &vp, sizeof vp)) { SDL_SetGPUViewport(rp, &vp); last_vp = vp; have_vp = 1; if (rs_on) rec_stats.vp_set++; } else n_state_memo_saved++;
 			SDL_Rect sc = { sub3d_scissor_lo_gs(b->sc.x, sub3d_mode(), batch.gsx), sub3d_scissor_lo_gs(b->sc.y, sub3d_mode(), batch.gsy), 0, 0 };
 			sc.w = sub3d_scissor_hi_gs(b->sc.x + b->sc.w, sub3d_mode(), batch.gsx) - sc.x;
 			sc.h = sub3d_scissor_hi_gs(b->sc.y + b->sc.h, sub3d_mode(), batch.gsy) - sc.y;
 			if (sc.w < 0) sc.w = 0;
 			if (sc.h < 0) sc.h = 0;
-			SDL_SetGPUScissor(rp, &sc); if (rs_on) rec_stats.sc_set++;
+			if (!issue_state_memo_on() || !have_sc || memcmp(&last_sc, &sc, sizeof sc)) { SDL_SetGPUScissor(rp, &sc); last_sc = sc; have_sc = 1; if (rs_on) rec_stats.sc_set++; } else n_state_memo_saved++;
 		} else if (layer == 1) {
 			/* v81: scene texels -> layer texels = effect_scale / scene scale
 			 * (1/scene at effect 1x, exactly the old Pintar mapping). */
 			const float fx = mix_fx, fy = mix_fy;   /* v96: hoisted above */
 			SDL_GPUViewport vp = b->vp;
 			vp.x *= fx; vp.w *= fx; vp.y *= fy; vp.h *= fy;
-			SDL_SetGPUViewport(rp, &vp); if (rs_on) rec_stats.vp_set++;   /* v55: mix layer unconditional again (pre-v49) */
+			/* state memo: exact-equal vp/sc within this pass is not re-set
+			 * (dynamic state persists in a pass; the scene layer already
+			 * deduped this way). RECOMP_ISSUE_STATE_MEMO=0 = unconditional. */
+			if (!issue_state_memo_on() || !have_vp || memcmp(&last_vp, &vp, sizeof vp)) { SDL_SetGPUViewport(rp, &vp); last_vp = vp; have_vp = 1; if (rs_on) rec_stats.vp_set++; } else n_state_memo_saved++;
 			/* guest scissor: endpoints mapped to the layer, rounded outward so the layer covers the scene scissor */
 			SDL_Rect sc = { (int)floorf(b->sc.x * fx), (int)floorf(b->sc.y * fy), 0, 0 };
 			sc.w = (int)ceilf((b->sc.x + b->sc.w) * fx) - sc.x;
@@ -6711,7 +7041,7 @@ static void issue_draws(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *rp, int po
 				if (sc.w < 0) sc.w = 0;
 				if (sc.h < 0) sc.h = 0;
 			}
-			SDL_SetGPUScissor(rp, &sc); if (rs_on) rec_stats.sc_set++;
+			if (!issue_state_memo_on() || !have_sc || memcmp(&last_sc, &sc, sizeof sc)) { SDL_SetGPUScissor(rp, &sc); last_sc = sc; have_sc = 1; if (rs_on) rec_stats.sc_set++; } else n_state_memo_saved++;
 		} else {
 			if (!have_vp || memcmp(&last_vp, &b->vp, sizeof b->vp)) { SDL_SetGPUViewport(rp, &b->vp); last_vp = b->vp; have_vp = 1; if (rs_on) rec_stats.vp_set++; }
 			/* Senran v17 choice 1+6: exact quad bbox scissor, deduped state set. */
@@ -6765,13 +7095,75 @@ static void issue_draws(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *rp, int po
 		  if (cand) { merge_cand_total++; if (rs_on) { rec_stats.merge_cand++; if (mp != last) rec_stats.merge_runs++; } mrun++; }
 		  else mrun = 0;
 		  mp = b; (void)mrun; }
-		if (rs_on) { rec_stats.issued++; rec_stats.draw_calls++; }
+		if (rs_on) { rec_stats.issued++; rec_stats.draw_calls++;
+		  if (layer != 1) { const ShaderEntry *vse = b->pipe->vse, *fse = b->pipe->fse;
+		    const int slim = uniform_slim_on();
+		    desc_census_note(&desc_census, desc_layout_key(vse ? vse->nsmp : 0, b->nsbuf,
+		      slim ? (vse && vse->motion ? 4 : 2) : (vse && vse->motion ? 2 : 1),
+		      b->pipe->fp_disabled ? 0 : (fse ? fse->nsmp : 0), (b->fwring || b->qslot >= 0) ? 1 : 0,
+		      slim ? (fse && fse->motion ? 4 : 2) : (fse && fse->motion ? 2 : 1),
+		      b->pipe->fetch, b->pipe->fp_disabled)); } }
 		last = b;
 	}
 }
+static void issue_draws(SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *rp, int pos, int end, int layer, const SDL_Rect *box_lo) {
+	/* Kedip 2026-12-23: normal routing issues every draw whole at
+	 * scene scale, tagged fx included, whenever the half layer did
+	 * not take their segment/batch (scene gate, Render 3D engaged,
+	 * kill-switch, partial flush). Visual-exact; the old parity
+	 * thinning here was the residual Reduced flicker. */
+	issue_draws_filtered(cmd, rp, pos, end, layer, box_lo, ISSUE_ALL);
+}
 /* the scene's draws [pos, end) in one render pass (the flush's normal run) */
 static uint64_t n_depthless_seg, n_depthless_draws;   /* Senran v28 */
+
+/* Census rame (2026-12-23): aggregate every normal scene segment into
+ * rame_acc when RECOMP_RAME_CENSUS=1.  Counter-only: reads recorded
+ * BatchDraw/PipeEntry state, changes nothing.  Half-layer and sub3d
+ * runs issue outside scene_pass_run, so their engage/fallback is read
+ * from half_stats/kedip-diag in the same 60-present window instead. */
+static RameCensus rame_acc;
+static void rame_census_scan(int pos, int end) {
+	if (!rame_census_on() || end <= pos || !batch.color) return;
+	static RameDrawInfo *buf; static int cap;
+	const int n = end - pos;
+	if (n > cap) { RameDrawInfo *nb = realloc(buf, sizeof *nb * (size_t)n); if (!nb) return; buf = nb; cap = n; }
+	const double guest_px = batch.gw && batch.gh ? (double)batch.gw * (double)batch.gh : 0;
+	for (int i = 0; i < n; i++) {
+		const BatchDraw *b = &batch.d[pos + i];
+		const PipeEntry *pp = b->pipe;
+		const ShaderEntry *fse = pp ? (const ShaderEntry *)pp->fse : 0;
+		RameDrawInfo *d = &buf[i];
+		memset(d, 0, sizeof *d);
+		d->query = b->qslot >= 0;
+		d->fetch = pp && pp->fetch;
+		d->frag_blend = fse && fse->fzero;
+		d->routed = b->half != HALF_NONE || b->mix || b->sub3d == SUB3D_3D;
+		d->fp_disabled = pp && pp->fp_disabled;
+		if (pp) {
+			d->blend_present = pp->blend.present;
+			d->blend_mask = pp->blend.mask;
+			d->color_func = pp->blend.color_func;
+			d->alpha_func = pp->blend.alpha_func;
+			d->kill = pp->killf;
+			d->nsmp = pp->nsmp;
+			d->depth_write = pp->depth_write;
+			d->depth_always = pp->depth_func == 7;
+		}
+		d->hud = b->hud;
+		d->half = b->half == HALF_MOB ? 1 : b->half == HALF_FX ? 2 : 0;
+		d->indices = b->nidx;
+		if (guest_px > 0 && b->sc.w > 0 && b->sc.h > 0)
+			d->scissor_screens = (double)b->sc.w * (double)b->sc.h / guest_px;
+	}
+	RameSegmentInfo seg;
+	seg.present = batch.presented;
+	seg.debug_clear = batch.debug_clear;
+	seg.attach_px = (uint64_t)scaled_dim(batch.gw, batch.gsx) * (uint64_t)scaled_dim(batch.gh, batch.gsy);
+	rame_census_segment(&rame_acc, &seg, buf, n);
+}
 static void scene_pass_run(SDL_GPUCommandBuffer *cmd, int pos, int end, int *first, const char **pc_inside) {
+	rame_census_scan(pos, end);
 	v88c[V88_SCENE_SEG]++;   /* v88 log-only: one scene render-pass segment issuing draws */
 	/* Senran v28: a segment whose draws all test depth ALWAYS, write no depth and
 	 * run no stencil op (title/menu/effect layers: 52 of 55 draws) does not need
@@ -6859,7 +7251,7 @@ static void scene_pass(SDL_GPUCommandBuffer *cmd, int pos, int end, int *first, 
  * the group in the scene pass instead (nothing was written). */
 static int mix_group(SDL_GPUCommandBuffer *cmd, int pos, int end, int *first, const char **pc_inside) {
 	if (!batch.gw || !batch.gh || batch.debug_clear) return 0;
-	const int sx = batch.gsx, sy = batch.gsy, sw = (int)scaled_dim(batch.gw, sx), sh = (int)scaled_dim(batch.gh, sy);   /* sx/sy half units */
+	const int sx = batch.gsx, sy = batch.gsy, sw = (int)scaled_dim(batch.gw, sx), sh = (int)scaled_dim(batch.gh, sy);   /* sx/sy quarter units */
 	SDL_Rect box = batch.d[pos].mix_box;
 	for (int i = pos + 1; i < end; i++) {
 		const SDL_Rect *r = &batch.d[i].mix_box;
@@ -6888,7 +7280,7 @@ static int mix_group(SDL_GPUCommandBuffer *cmd, int pos, int end, int *first, co
 		 * those at scale instead of paying seed+composite for nothing. */
 		double sum = 0; for (int i = pos; i < end; i++) sum += batch.d[i].mix_area;
 		const double box_area = (double)box.w * box.h / ((double)sw * sh);
-		const double area_scale = sx * sy * 0.25;   /* texels a guest pixel: 4 at 2x, 2.25 at 1.5x (Pintar's saving shrinks with it, so groups pass less often there) */
+		const double area_scale = sx * sy * 0.0625;   /* texels a guest pixel, quarter units: 4 at 2x, 2.25 at 1.5x, 0.25 at 0.5x (Pintar's saving shrinks with it, so groups pass less often there) */
 		double saving, cost;
 		if (effect_scale() >= 0.999f) {   /* Pintar 1x layer: the proven v14 formula, unchanged */
 			saving = sum * (area_scale - 1); cost = box_area * (1.0 + 2.0 / area_scale);
@@ -7019,10 +7411,13 @@ static SDL_GPUGraphicsPipeline *sub3d_depth_pipe(void) {
 /* the whole-batch decision, before anything is issued: SUB3D_OK only
  * when every gate in sub3d.h passes and the layers/pipelines exist */
 static int sub3d_decide(const char *why) {
+	if (sub3d_mode() == SUB3D_OFF) return SUB3D_R_OFF;   /* vc217: no batch scan when Render 3D is off (the common Full case); stats were only recorded when mode != OFF anyway */
 	Sub3dBatch b; memset(&b, 0, sizeof b);
 	b.mode = sub3d_mode(); b.presented = batch.presented; b.movie = batch.movie;
 	b.gw = batch.gw; b.gh = batch.gh; b.vw = batch.vw; b.vh = batch.vh; b.gsx = batch.gsx; b.gsy = batch.gsy;
 	b.has_depth = batch.depth != 0; b.depth_cleared = batch.clear_ds;
+	{ static int horplus_ok = -1; if (horplus_ok < 0) { const char *e = getenv("RECOMP_SUB3D_HORPLUS"); horplus_ok = e && *e == '1'; }
+	  b.widen = horplus_ok ? 1.0f : window_aspect_widen(); }   /* vc204 V-clipping guard (sub3d.h) */
 	b.whole_scene = why && !strcmp(why, "end of scene");
 	b.debug_clear = batch.debug_clear; b.draws = batch.n;
 	int prev3d = 0;
@@ -7122,6 +7517,413 @@ static void sub3d_group(SDL_GPUCommandBuffer *cmd, int pos, int end, int *first,
 		fprintf(stderr, "    gpu: sub3d ACTIVE first group: %d 3D draws into %ux%u layer, visible %ux%u stride %ux%u scene %.2fx, UI at scene scale\n",
 		        end - pos, sub_w, sub_h, batch.vw, batch.vh, batch.gw, batch.gh, (double)scale_f(batch.gsx)); } }
 }
+/* ---- Senran vc217 candidate: mob-pct / particle-0.5x layers
+ * (half_layer.h). Tagged draws (HALF_MOB: EN00 body + matched outline;
+ * HALF_FX: transparent effect draws under Effects=Reduced) are
+ * deferred inside one opaque segment, rendered into a colour+depth
+ * layer at mob_res_pct% / half the scene texels, then delta-
+ * composited. Mob
+ * composite carries its depth and strict-tests/writes scene depth
+ * (occlusion vs wall/main/boss/playable exact, outline kept);
+ * particle layer depth is a conservative 2x2 downsample of scene
+ * depth. Segment/batch gates fall back to the original draw order
+ * (fx: issued whole at scene scale), never a half-applied frame. Disabled while
+ * Render 3D (sub3d) engaged: that already lowers the whole 3D scene. */
+/* size one slot's layer for pct% of the scene texels (mob slider /
+ * fx 50); reallocates only when dims/kind change, so dragging the
+ * slider reallocates once per step, not per frame. */
+static int half_layers_for(int slot, int pct) {
+	const uint32_t sw = sub3d_scene_dim(batch.vw, batch.gsx), sh = sub3d_scene_dim(batch.vh, batch.gsy);
+	const uint32_t lw = half_dim_pct(sw, pct), lh = half_dim_pct(sh, pct);
+	if (half_layer[slot].tex[0] && (half_layer[slot].w != lw || half_layer[slot].h != lh || half_layer[slot].kind != batch.gkind)) {
+		for (int i = 0; i < 3; i++) { SDL_ReleaseGPUTexture(gpu(), half_layer[slot].tex[i]); half_layer[slot].tex[i] = 0; }
+	}
+	for (int i = 0; i < 3; i++) if (!half_layer[slot].tex[i]) {
+		SDL_GPUTextureCreateInfo tci = { .type = SDL_GPU_TEXTURETYPE_2D,
+			.format = i == 2 ? depth_format() : kind_format(batch.gkind),
+			.usage = i == 2 ? SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER
+			                : SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+			.width = lw, .height = lh, .layer_count_or_depth = 1, .num_levels = 1,
+			.sample_count = SDL_GPU_SAMPLECOUNT_1 };
+		half_layer[slot].tex[i] = SDL_CreateGPUTexture(gpu(), &tci);
+		if (!half_layer[slot].tex[i]) { fprintf(stderr, "    gpu: %s layer %ux%u (%d%%): %s (segment at scene scale)\n", slot == HALF_SLOT_MOB ? "mob" : "fx", lw, lh, pct, SDL_GetError()); return 0; }
+	}
+	if (half_layer[slot].w != lw || half_layer[slot].h != lh || half_layer[slot].pct != pct)
+		fprintf(stderr, "    gpu: %s layer %ux%u (%d%% of scene %ux%u, visible %ux%u scene %.2fx)\n",
+		        slot == HALF_SLOT_MOB ? "mob" : "fx", lw, lh, pct, sw, sh, batch.vw, batch.vh, (double)scale_f(batch.gsx));
+	half_layer[slot].w = lw; half_layer[slot].h = lh; half_layer[slot].kind = batch.gkind; half_layer[slot].pct = pct;
+	return 1;
+}
+static SDL_GPUGraphicsPipeline *mob_half_pipe(SDL_GPUTextureFormat fmt, int dir) {
+	static struct { SDL_GPUTextureFormat fmt; int dir; SDL_GPUGraphicsPipeline *pipe; } cache[8];
+	static int ncache;
+	for (int i = 0; i < ncache; i++) if (cache[i].fmt == fmt && cache[i].dir == dir) return cache[i].pipe;
+	if (ncache == 8) return 0;
+	static const char *msl =
+		"#include <metal_stdlib>\nusing namespace metal;\n"
+		"struct VOut { float4 position [[position]]; };\n"
+		"vertex VOut main0(uint vid [[vertex_id]]) { float2 p[3] = { float2(-1,1), float2(3,1), float2(-1,-3) }; VOut o; o.position = float4(p[vid], 0, 1); return o; }\n"
+		"struct MOut { float4 c [[color(0)]]; float d [[depth(any)]]; };\n"
+		"fragment MOut main0_mob_half(VOut in [[stage_in]], texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> t2 [[texture(2)]], sampler s0 [[sampler(0)]], sampler s1 [[sampler(1)]], sampler s2 [[sampler(2)]], constant float4 &q [[buffer(0)]]) { float2 uv = in.position.xy * q.xy; float z = t2.sample(s2, uv).r; if (z == q.z) discard_fragment(); MOut o; o.c = t0.sample(s0, uv) - t1.sample(s1, uv); o.d = z; return o; }\n";
+	SDL_GPUShader *vs = builtin_shader(msl, "main0", vk_fullscreen_vert, sizeof vk_fullscreen_vert, SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
+	SDL_GPUShader *fs = builtin_shader(msl, "main0_mob_half", vk_mob_half_composite_frag, sizeof vk_mob_half_composite_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 3, 1);
+	if (!vs || !fs) { fprintf(stderr, "    gpu: mob half composite shader: %s (segment at scene scale)\n", SDL_GetError()); return 0; }
+	SDL_GPUGraphicsPipelineCreateInfo ci = {0};
+	ci.vertex_shader = vs; ci.fragment_shader = fs;
+	ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+	ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL; ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+	ci.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+	ci.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	SDL_GPUColorTargetDescription ctd = { .format = fmt };
+	ctd.blend_state.enable_blend = true;
+	ctd.blend_state.src_color_blendfactor = ctd.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+	ctd.blend_state.src_alpha_blendfactor = ctd.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+	ctd.blend_state.color_blend_op = ctd.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+	ci.target_info.num_color_targets = 1; ci.target_info.color_target_descriptions = &ctd;
+	ci.target_info.has_depth_stencil_target = true;
+	ci.target_info.depth_stencil_format = depth_format();
+	SDL_GPUDepthStencilState dss = {0};
+	dss.enable_depth_test = true; dss.enable_depth_write = true;
+	dss.compare_op = dir < 0 ? SDL_GPU_COMPAREOP_LESS : SDL_GPU_COMPAREOP_GREATER;   /* strict: coplanar main/boss keeps colour */
+	ci.depth_stencil_state = dss;
+	SDL_GPUGraphicsPipeline *pipe = gfx_pipeline_create(gpu(), &ci);
+	if (!pipe) fprintf(stderr, "    gpu: mob half composite pipeline: %s (segment at scene scale)\n", SDL_GetError());
+	cache[ncache].fmt = fmt; cache[ncache].dir = dir; cache[ncache].pipe = pipe; ncache++;
+	return pipe;
+}
+static SDL_GPUGraphicsPipeline *fx_half_depth_pipe(void) {
+	static SDL_GPUGraphicsPipeline *pipe; static int tried;
+	if (pipe || tried) return pipe;
+	tried = 1;
+	static const char *msl =
+		"#include <metal_stdlib>\nusing namespace metal;\n"
+		"struct VOut { float4 position [[position]]; };\n"
+		"vertex VOut main0(uint vid [[vertex_id]]) { float2 p[3] = { float2(-1,1), float2(3,1), float2(-1,-3) }; VOut o; o.position = float4(p[vid], 0, 1); return o; }\n"
+		"struct DOut { float d [[depth(any)]]; };\n"
+		"fragment DOut main0_fx_half_depth(VOut in [[stage_in]], texture2d<float> z [[texture(0)]], sampler s [[sampler(0)]], constant float4 &q [[buffer(0)]]) { uint2 p = uint2(in.position.xy) * 2u; uint2 hi = uint2(q.xy) - 1u; float a = z.read(min(p, hi)).r; float b = z.read(min(p + uint2(1,0), hi)).r; float c = z.read(min(p + uint2(0,1), hi)).r; float d = z.read(min(p + uint2(1,1), hi)).r; DOut o; o.d = q.z < 0.0f ? min(min(a,b),min(c,d)) : max(max(a,b),max(c,d)); return o; }\n";
+	SDL_GPUShader *vs = builtin_shader(msl, "main0", vk_fullscreen_vert, sizeof vk_fullscreen_vert, SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
+	SDL_GPUShader *fs = builtin_shader(msl, "main0_fx_half_depth", vk_fx_half_depth_frag, sizeof vk_fx_half_depth_frag, SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
+	if (!vs || !fs) { fprintf(stderr, "    gpu: fx half depth shader: %s (segment issued whole at scene scale)\n", SDL_GetError()); return 0; }
+	SDL_GPUGraphicsPipelineCreateInfo ci = {0};
+	ci.vertex_shader = vs; ci.fragment_shader = fs;
+	ci.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+	ci.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL; ci.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+	ci.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+	ci.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+	SDL_GPUDepthStencilState dss = {0};
+	dss.enable_depth_test = true; dss.enable_depth_write = true; dss.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+	ci.depth_stencil_state = dss;
+	ci.target_info.num_color_targets = 0; ci.target_info.has_depth_stencil_target = true;
+	ci.target_info.depth_stencil_format = depth_format();
+	pipe = gfx_pipeline_create(gpu(), &ci);
+	if (!pipe) fprintf(stderr, "    gpu: fx half depth pipeline: %s (segment issued whole at scene scale)\n", SDL_GetError());
+	return pipe;
+}
+static void half_first_clear(SDL_GPUCommandBuffer *cmd, int *first, const char **pc_inside) {
+	if (*first && batch.clear_ds && batch.depth) {
+		SDL_GPUColorTargetInfo cti = { .texture = batch.color, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
+		SDL_GPUDepthStencilTargetInfo dti = { .texture = batch.depth, .clear_depth = batch.clear_z, .clear_stencil = batch.clear_s,
+			.load_op = SDL_GPU_LOADOP_CLEAR, .stencil_load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE, .stencil_store_op = SDL_GPU_STOREOP_STORE };
+		SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &cti, 1, &dti);
+		if (pass_count_on()) pc_scene_pass(&pass_count, 0);
+		*pc_inside = 0; n_batch_pass++; SDL_EndGPURenderPass(rp);
+	}
+	*first = 0;
+}
+static void half_seed(SDL_GPUCommandBuffer *cmd, int slot, uint32_t sw, uint32_t sh) {
+	SDL_GPUBlitInfo bl = { .source = { .texture = batch.color, .w = sw, .h = sh },
+		.destination = { .texture = half_layer[slot].tex[1], .w = half_layer[slot].w, .h = half_layer[slot].h },
+		.load_op = SDL_GPU_LOADOP_DONT_CARE, .filter = SDL_GPU_FILTER_LINEAR };
+	SDL_BlitGPUTexture(cmd, &bl);
+	SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
+	SDL_GPUTextureLocation src = { .texture = half_layer[slot].tex[1] }, dst = { .texture = half_layer[slot].tex[0] };
+	SDL_CopyGPUTextureToTexture(cp, &src, &dst, half_layer[slot].w, half_layer[slot].h, 1, false);
+	SDL_EndGPUCopyPass(cp);
+}
+static void half_scene_issue(SDL_GPUCommandBuffer *cmd, int pos, int end, int filter, int *first, const char **pc_inside) {
+	int any = 0;
+	for (int i = pos; i < end; i++) if (issue_wants(filter, &batch.d[i]) && batch.d[i].pipe->pipe) { any = 1; break; }
+	if (!any) return;
+	SDL_GPUColorTargetInfo cti = { .texture = batch.color, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
+	int clear = *first && batch.clear_ds;
+	SDL_GPUDepthStencilTargetInfo dti = { .texture = batch.depth, .clear_depth = batch.clear_z, .clear_stencil = batch.clear_s,
+		.load_op = clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+		.stencil_load_op = clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+		.store_op = SDL_GPU_STOREOP_STORE, .stencil_store_op = SDL_GPU_STOREOP_STORE };
+	SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &cti, 1, batch.depth ? &dti : 0);
+	if (pass_count_on()) pc_scene_pass(&pass_count, *first ? 0 : *pc_inside);
+	*pc_inside = 0; n_batch_pass++; *first = 0;
+	issue_draws_filtered(cmd, rp, pos, end, 0, 0, filter);
+	SDL_EndGPURenderPass(rp);
+}
+static void mob_half_group(SDL_GPUCommandBuffer *cmd, int pos, int end, int dir, int count, int *first, const char **pc_inside) {
+	const uint32_t sw = sub3d_scene_dim(batch.vw, batch.gsx), sh = sub3d_scene_dim(batch.vh, batch.gsy);
+	half_first_clear(cmd, first, pc_inside);
+	half_seed(cmd, HALF_SLOT_MOB, sw, sh);
+	{
+		SDL_GPUColorTargetInfo cti = { .texture = half_layer[HALF_SLOT_MOB].tex[1], .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
+		SDL_GPUDepthStencilTargetInfo dti = { .texture = half_layer[HALF_SLOT_MOB].tex[2], .clear_depth = batch.clear_z, .clear_stencil = batch.clear_s,
+			.load_op = SDL_GPU_LOADOP_CLEAR, .stencil_load_op = SDL_GPU_LOADOP_CLEAR,
+			.store_op = SDL_GPU_STOREOP_STORE, .stencil_store_op = SDL_GPU_STOREOP_STORE };
+		SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &cti, 1, &dti);
+		if (pass_count_on()) pc_other_pass(&pass_count);
+		n_batch_pass++;
+		issue_draws_filtered(cmd, rp, pos, end, 4, 0, ISSUE_MOB_ONLY);
+		SDL_EndGPURenderPass(rp);
+	}
+	{
+		SDL_GPUColorTargetInfo cti = { .texture = batch.color, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
+		SDL_GPUDepthStencilTargetInfo dti = { .texture = batch.depth,
+			.load_op = SDL_GPU_LOADOP_LOAD, .stencil_load_op = SDL_GPU_LOADOP_LOAD,
+			.store_op = SDL_GPU_STOREOP_STORE, .stencil_store_op = SDL_GPU_STOREOP_STORE };
+		SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &cti, 1, &dti);
+		if (pass_count_on()) pc_other_pass(&pass_count);
+		n_batch_pass++;
+		SDL_BindGPUGraphicsPipeline(rp, mob_half_pipe(kind_format(batch.gkind), dir));
+		SDL_GPUViewport vp = { 0, 0, (float)sw, (float)sh, 0.0f, 1.0f };
+		SDL_SetGPUViewport(rp, &vp);
+		SDL_Rect sc = { 0, 0, (int)sw, (int)sh };
+		SDL_SetGPUScissor(rp, &sc);
+		static SDL_GPUSampler *linear;
+		if (!linear) { SDL_GPUSamplerCreateInfo ci = {0}; ci.min_filter = ci.mag_filter = SDL_GPU_FILTER_LINEAR; ci.address_mode_u = ci.address_mode_v = ci.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE; linear = SDL_CreateGPUSampler(gpu(), &ci); }
+		SDL_GPUTextureSamplerBinding tb[3] = { { half_layer[HALF_SLOT_MOB].tex[1], linear }, { half_layer[HALF_SLOT_MOB].tex[0], linear }, { half_layer[HALF_SLOT_MOB].tex[2], nearest_sampler() } };
+		SDL_BindGPUFragmentSamplers(rp, 0, tb, 3);
+		float q[4] = { 1.0f / (float)sw, 1.0f / (float)sh, batch.clear_z, (float)dir };
+		SDL_PushGPUFragmentUniformData(cmd, 0, q, sizeof q);
+		SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+		SDL_EndGPURenderPass(rp);
+	}
+	half_stats.mob_groups++; half_stats.mob_draws += (uint64_t)count;
+	{ static int said_pct; if (said_pct != half_mob_pct_alloc) { said_pct = half_mob_pct_alloc;
+		fprintf(stderr, "    gpu: mob layer ACTIVE first group at %d%%: %d EN00 body+outline draws into %ux%u layer (%d%% of scene %ux%u), outline kept, main/boss/playable full\n",
+		        half_mob_pct_alloc, count, half_layer[HALF_SLOT_MOB].w, half_layer[HALF_SLOT_MOB].h, half_mob_pct_alloc, sw, sh); } }
+}
+static void fx_half_group(SDL_GPUCommandBuffer *cmd, int pos, int end, int dir, int count, int *first, const char **pc_inside) {
+	const uint32_t sw = sub3d_scene_dim(batch.vw, batch.gsx), sh = sub3d_scene_dim(batch.vh, batch.gsy);
+	half_first_clear(cmd, first, pc_inside);
+	half_seed(cmd, HALF_SLOT_FX, sw, sh);
+	{   /* conservative scene-depth downsample into the layer depth */
+		SDL_GPUDepthStencilTargetInfo dti = { .texture = half_layer[HALF_SLOT_FX].tex[2], .clear_depth = batch.clear_z, .clear_stencil = batch.clear_s,
+			.load_op = SDL_GPU_LOADOP_CLEAR, .stencil_load_op = SDL_GPU_LOADOP_CLEAR,
+			.store_op = SDL_GPU_STOREOP_STORE, .stencil_store_op = SDL_GPU_STOREOP_STORE };
+		SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, 0, 0, &dti);
+		if (pass_count_on()) pc_other_pass(&pass_count);
+		n_batch_pass++;
+		SDL_BindGPUGraphicsPipeline(rp, fx_half_depth_pipe());
+		SDL_GPUViewport vp = { 0, 0, (float)half_layer[HALF_SLOT_FX].w, (float)half_layer[HALF_SLOT_FX].h, 0.0f, 1.0f };
+		SDL_SetGPUViewport(rp, &vp);
+		SDL_Rect sc = { 0, 0, (int)half_layer[HALF_SLOT_FX].w, (int)half_layer[HALF_SLOT_FX].h };
+		SDL_SetGPUScissor(rp, &sc);
+		SDL_GPUTextureSamplerBinding tb = { batch.depth, nearest_sampler() };
+		SDL_BindGPUFragmentSamplers(rp, 0, &tb, 1);
+		float q[4] = { (float)sw, (float)sh, (float)dir, 0.0f };
+		SDL_PushGPUFragmentUniformData(cmd, 0, q, sizeof q);
+		SDL_DrawGPUPrimitives(rp, 3, 1, 0, 0);
+		SDL_EndGPURenderPass(rp);
+	}
+	{
+		SDL_GPUColorTargetInfo cti = { .texture = half_layer[HALF_SLOT_FX].tex[1], .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE };
+		SDL_GPUDepthStencilTargetInfo dti = { .texture = half_layer[HALF_SLOT_FX].tex[2],
+			.load_op = SDL_GPU_LOADOP_LOAD, .stencil_load_op = SDL_GPU_LOADOP_LOAD,
+			.store_op = SDL_GPU_STOREOP_STORE, .stencil_store_op = SDL_GPU_STOREOP_STORE };
+		SDL_GPURenderPass *rp = SDL_BeginGPURenderPass(cmd, &cti, 1, &dti);
+		if (pass_count_on()) pc_other_pass(&pass_count);
+		n_batch_pass++;
+		issue_draws_filtered(cmd, rp, pos, end, 4, 0, ISSUE_FX_ONLY);
+		SDL_EndGPURenderPass(rp);
+	}
+	{   /* delta composite over the whole frame (mix_group's aux pass) */
+		AuxU u = { { 1, 0, 0, 0 }, { 1.0f / (float)sw, 1.0f / (float)sh, 0, 0 } };
+		aux_pass(cmd, batch.color, sw, sh, half_layer[HALF_SLOT_FX].tex[1], half_layer[HALF_SLOT_FX].tex[0], dummy_texture(), &u, 0,
+		         SDL_GPU_LOADOP_LOAD, 1, kind_format(batch.gkind));
+		n_batch_pass++;
+	}
+	half_stats.fx_groups++; half_stats.fx_draws += (uint64_t)count;
+	{ static int said; if (!said) { said = 1;
+		fprintf(stderr, "    gpu: fx half ACTIVE first group: %d particle/effect draws into %ux%u layer (0.5x scene %ux%u), all draws kept, main/boss/playable full\n",
+		        count, half_layer[HALF_SLOT_FX].w, half_layer[HALF_SLOT_FX].h, sw, sh); } }
+}
+static int half_decide(const char *why, int sub3d_ok) {
+	static int kill = -1;
+	if (kill < 0) { const char *e = getenv("RECOMP_HALF_LAYER"); kill = e && *e && *e == '0'; }
+	const int want = !kill && (mob_res_on() || effects_mode() == FX_REDUCED);
+	if (want && batch.presented) {   /* census every 60 presented frames */
+		static uint64_t last_frame, l_mob_g, l_mob_d, l_fx_g, l_fx_d, l_thin, l_body, l_out, l_match, l_merged, l_coll, l_untag, l_whole;
+		static uint64_t l_mob_fb[HALF_R_N], l_fx_fb[HALF_R_N];
+		if (gpu_frame_no - last_frame >= 60) {
+			double fr = (double)(gpu_frame_no - last_frame);
+			fprintf(stderr, "    gpu: half census vc217: mob%d%% groups %.2f/fr draws %.1f/fr (body %.1f/fr outline-seen %.1f/fr matched %.1f/fr merged %.1f/fr coll %.1f/fr) fx0.5 groups %.2f/fr draws %.1f/fr thinned-fallback %.1f/fr fx-blocked-untagged %.1f/fr fx-whole-fallback %.1f/fr; mob fallback light %.2f block %.2f dir %.2f clear %.2f cap %.2f scene %.2f (blockbits %#llx), fx fallback light %.2f block %.2f dir %.2f cap %.2f scene %.2f (blockbits %#llx), last mob %d fx %d reason %s\n",
+			        mob_res_pct(), (half_stats.mob_groups - l_mob_g) / fr, (half_stats.mob_draws - l_mob_d) / fr,
+			        (mob_body_draws - l_body) / fr, (mob_outline_seen - l_out) / fr,
+			        (mob_matched - l_match) / fr, (mob_merged - l_merged) / fr, (mob_coll - l_coll) / fr,
+			        (half_stats.fx_groups - l_fx_g) / fr, (half_stats.fx_draws - l_fx_d) / fr,
+			        (half_stats.fx_thinned - l_thin) / fr,
+			        (half_stats.fx_blocked_untagged - l_untag) / fr,
+		        (half_stats.fx_whole_fallback - l_whole) / fr,
+			        (half_stats.mob_fallback[HALF_R_LIGHT] - l_mob_fb[HALF_R_LIGHT]) / fr,
+			        (half_stats.mob_fallback[HALF_R_BLOCK] - l_mob_fb[HALF_R_BLOCK]) / fr,
+			        (half_stats.mob_fallback[HALF_R_DIR] - l_mob_fb[HALF_R_DIR]) / fr,
+			        (half_stats.mob_fallback[HALF_R_CLEAR] - l_mob_fb[HALF_R_CLEAR]) / fr,
+			        (half_stats.mob_fallback[HALF_R_CAP] - l_mob_fb[HALF_R_CAP]) / fr,
+			        (half_stats.mob_fallback[HALF_R_SCENE] - l_mob_fb[HALF_R_SCENE]) / fr,
+			        (unsigned long long)half_stats.mob_block_bits,
+			        (half_stats.fx_fallback[HALF_R_LIGHT] - l_fx_fb[HALF_R_LIGHT]) / fr,
+			        (half_stats.fx_fallback[HALF_R_BLOCK] - l_fx_fb[HALF_R_BLOCK]) / fr,
+			        (half_stats.fx_fallback[HALF_R_DIR] - l_fx_fb[HALF_R_DIR]) / fr,
+			        (half_stats.fx_fallback[HALF_R_CAP] - l_fx_fb[HALF_R_CAP]) / fr,
+			        (half_stats.fx_fallback[HALF_R_SCENE] - l_fx_fb[HALF_R_SCENE]) / fr,
+			        (unsigned long long)half_stats.fx_block_bits,
+			        half_stats.last_mob_count, half_stats.last_fx_count,
+			        half_reason_name[half_stats.last_reason < HALF_R_N ? half_stats.last_reason : 0]);
+			fprintf(stderr, "    gpu: half census gate: mob floor %d at %d%%, largest mob segment %d, largest fx segment %d (floor 16); blockbits are this window only (0x80 blend, 0x100 depth, 0x1 stencil, 0x2 fetch, 0x8 hud, 0x20 binds)\n",
+			        half_mob_floor(mob_res_pct()), mob_res_pct(),
+			        half_stats.max_mob_count, half_stats.max_fx_count);
+			half_stats.mob_block_bits = half_stats.fx_block_bits = 0;
+			half_stats.max_mob_count = half_stats.max_fx_count = 0;
+			last_frame = gpu_frame_no;
+			l_mob_g = half_stats.mob_groups; l_mob_d = half_stats.mob_draws; l_untag = half_stats.fx_blocked_untagged; l_whole = half_stats.fx_whole_fallback;
+			l_fx_g = half_stats.fx_groups; l_fx_d = half_stats.fx_draws; l_thin = half_stats.fx_thinned;
+			l_body = mob_body_draws; l_out = mob_outline_seen; l_match = mob_matched; l_merged = mob_merged; l_coll = mob_coll;
+			memcpy(l_mob_fb, half_stats.mob_fallback, sizeof l_mob_fb);
+			memcpy(l_fx_fb, half_stats.fx_fallback, sizeof l_fx_fb);
+			mob_sample_left[0] = 6; mob_sample_left[1] = 6; mob_sample_left[2] = 2;
+		}
+	}
+	int tagged = 0, mob_tagged = 0, fx_tagged = 0;
+	half_mob_pct_alloc = 0;
+	for (int i = 0; i < batch.n; i++) {
+		tagged += batch.d[i].half != HALF_NONE;
+		if (batch.d[i].half == HALF_MOB) { mob_tagged++; if (!half_mob_pct_alloc) half_mob_pct_alloc = batch.d[i].mob_pct; }
+		if (batch.d[i].half == HALF_FX) fx_tagged++;
+	}
+	if (!half_mob_pct_alloc) half_mob_pct_alloc = mob_res_pct();
+	if (!tagged) return 0;
+	/* Kedip 2026-12-23: every batch the layer cannot take issues
+	 * its fx draws whole at scene scale (issue_draws ISSUE_ALL);
+	 * count them by reason instead of parity-thinning them. */
+	if (!want || sub3d_ok) {   /* Render 3D already lowers the scene / kill-switch / mode switched mid-batch */
+		if (half_fx_whole_fallback(HALF_R_OFF, fx_tagged)) {
+			half_stats.fx_whole_fallback += (uint64_t)fx_tagged;
+			half_stats.fx_whole_by_reason[HALF_R_OFF] += (uint64_t)fx_tagged;
+		}
+		return 0;
+	}
+	if (!batch.presented || batch.movie || batch.debug_clear || !batch.depth
+	    || batch.vw != 960 || batch.vh != 544
+	    || batch.gsx < 4 || batch.gsx > 8 || batch.gsy < 4 || batch.gsy > 8
+	    || !why || strcmp(why, "end of scene")) {
+		half_stats.mob_fallback[HALF_R_SCENE]++; half_stats.fx_fallback[HALF_R_SCENE]++;
+		half_stats.last_reason = HALF_R_SCENE;
+		if (half_fx_whole_fallback(HALF_R_SCENE, fx_tagged)) {
+			half_stats.fx_whole_fallback += (uint64_t)fx_tagged;
+			half_stats.fx_whole_by_reason[HALF_R_SCENE] += (uint64_t)fx_tagged;
+		}
+		return 0;
+	}
+	/* allocate only the slots this batch uses: at mob 100% no mob
+	 * layer exists at all (never a full-size one), fx-only batches
+	 * skip the mob pipes and vice versa. A segment whose recorded
+	 * pct differs from half_mob_pct_alloc (slider moved mid-batch)
+	 * falls back to scene scale in half_segment_process. */
+	if ((mob_tagged && (!half_layers_for(HALF_SLOT_MOB, half_mob_pct_alloc)
+	                    || !mob_half_pipe(kind_format(batch.gkind), -1)
+	                    || !mob_half_pipe(kind_format(batch.gkind), 1)))
+	    || (fx_tagged && (!half_layers_for(HALF_SLOT_FX, 50)
+	                      || !aux_pipeline(kind_format(batch.gkind), 1)
+	                      || !fx_half_depth_pipe()))) {
+		half_stats.mob_fallback[HALF_R_SCENE]++; half_stats.fx_fallback[HALF_R_SCENE]++;
+		half_stats.last_reason = HALF_R_SCENE;
+		if (half_fx_whole_fallback(HALF_R_SCENE, fx_tagged)) {
+			half_stats.fx_whole_fallback += (uint64_t)fx_tagged;
+			half_stats.fx_whole_by_reason[HALF_R_SCENE] += (uint64_t)fx_tagged;
+		}
+		return 0;
+	}
+	return 1;
+}
+static int half_segment_end(int pos, int end) {
+	for (int i = pos; i < end; i++) {
+		BatchDraw *b = &batch.d[i];
+		if (b->half != HALF_NONE) continue;
+		PipeEntry *pp = b->pipe;
+		int blended = pp && pp->blend.present && (pp->blend.color_func || pp->blend.alpha_func);
+		int points = pp && pp->vse && ((const ShaderEntry *)pp->vse)->points;
+		if (half_is_barrier(pp ? pp->depth_write : 0, pp ? pp->depth_func : 7,
+		                    blended, b->hud, b->mix, b->qslot,
+		                    pp ? pp->fetch : 0, points))
+			return i;
+	}
+	return end;
+}
+/* 1 = segment held tagged draws and was issued here (half or
+ * fallback order); 0 = no tagged draws, caller uses the normal runs */
+static int half_segment_process(SDL_GPUCommandBuffer *cmd, int pos, int end,
+                                int *first, const char **pc_inside,
+                                int *mob_used, int *fx_used) {
+	int mob_count = 0, fx_count = 0, mob_block = 0, fx_block = 0;
+	int mob_dir = 0, fx_dir = 0, stencil_block = 0, mob_pct_mixed = 0;
+	for (int i = pos; i < end; i++) {
+		BatchDraw *b = &batch.d[i];
+		PipeEntry *pp = b->pipe;
+		if (b->half == HALF_MOB) {
+			mob_count++; mob_block |= b->half_block;
+			if (b->mob_pct != half_mob_pct_alloc) mob_pct_mixed = 1;   /* slider moved mid-batch: this segment stays scene scale */
+			int dir = pp ? half_depth_dir(pp->depth_func) : 0;
+			if (!mob_dir) mob_dir = dir; else if (dir != mob_dir) mob_dir = 0;
+		} else if (b->half == HALF_FX) {
+			fx_count++; fx_block |= b->half_block;
+			int dir = pp ? half_depth_dir(pp->depth_func) : 0;
+			if (!fx_dir) fx_dir = dir; else if (dir != fx_dir) fx_dir = 0;
+		} else if (pp && (pp->stencil_func != 7 || pp->stencil_fail || pp->depth_fail || pp->depth_pass
+		           || (pp->two_sided_stencil && (pp->back_stencil_func != 7 || pp->back_stencil_fail || pp->back_depth_fail || pp->back_depth_pass))))
+			stencil_block = 1;   /* a stencil mask in the segment: composite cannot honour it */
+	}
+	if (!mob_count && !fx_count) return 0;
+	int mob_reason = mob_count ? half_mob_segment_ok(mob_count, mob_block, mob_dir, batch.clear_z, *mob_used, half_mob_pct_alloc) : HALF_R_OK;
+	int fx_reason = fx_count ? half_fx_segment_ok(fx_count, fx_block, fx_dir, *fx_used) : HALF_R_OK;
+	if (mob_pct_mixed && mob_reason == HALF_R_OK) mob_reason = HALF_R_BLOCK;
+	if (stencil_block) {
+		if (mob_count && mob_reason == HALF_R_OK) mob_reason = HALF_R_BLOCK;
+		if (fx_count && fx_reason == HALF_R_OK) fx_reason = HALF_R_BLOCK;
+	}
+	const int mob_ok = mob_count && mob_reason == HALF_R_OK;
+	const int fx_ok = fx_count && fx_reason == HALF_R_OK;
+	half_stats.last_mob_count = mob_count; half_stats.last_fx_count = fx_count;
+	if (mob_count > half_stats.max_mob_count) half_stats.max_mob_count = mob_count;
+	if (fx_count > half_stats.max_fx_count) half_stats.max_fx_count = fx_count;
+	half_stats.last_reason = mob_count && !mob_ok ? mob_reason : fx_reason;
+	if (mob_count && !mob_ok) { half_stats.mob_fallback[mob_reason]++; half_stats.mob_block_bits |= (uint64_t)mob_block; }
+	if (fx_count && !fx_ok) { half_stats.fx_fallback[fx_reason]++; half_stats.fx_block_bits |= (uint64_t)fx_block; }
+	if (mob_ok && fx_ok) {
+		half_scene_issue(cmd, pos, end, ISSUE_NON_HALF, first, pc_inside);
+		mob_half_group(cmd, pos, end, mob_dir, mob_count, first, pc_inside); (*mob_used)++;
+		fx_half_group(cmd, pos, end, fx_dir, fx_count, first, pc_inside); (*fx_used)++;
+	} else if (mob_ok) {
+		half_scene_issue(cmd, pos, end, ISSUE_NON_HALF, first, pc_inside);
+		mob_half_group(cmd, pos, end, mob_dir, mob_count, first, pc_inside); (*mob_used)++;
+		if (fx_count) {   /* particles after the mob composite: depth vs mob exact; whole at scene scale, never parity-thinned (kedip) */
+			half_scene_issue(cmd, pos, end, ISSUE_FX_ONLY, first, pc_inside);
+			if (half_fx_whole_fallback(fx_reason, fx_count)) {
+				half_stats.fx_whole_fallback += (uint64_t)fx_count;
+				half_stats.fx_whole_by_reason[fx_reason] += (uint64_t)fx_count;
+			}
+		}
+	} else if (fx_ok) {
+		half_scene_issue(cmd, pos, end, ISSUE_NON_FX, first, pc_inside);
+		fx_half_group(cmd, pos, end, fx_dir, fx_count, first, pc_inside); (*fx_used)++;
+	} else {
+		/* Kedip: every fx segment the layer cannot take issues
+		 * whole at scene scale in original order -- light, large
+		 * structurally-blocked (dir/cap/stencil), any count. No
+		 * sequence-parity thinning remains in Reduced. */
+		half_scene_issue(cmd, pos, end, ISSUE_ALL, first, pc_inside);
+		if (half_fx_whole_fallback(fx_reason, fx_count)) {
+			half_stats.fx_whole_fallback += (uint64_t)fx_count;
+			half_stats.fx_whole_by_reason[fx_reason] += (uint64_t)fx_count;
+		}
+	}
+	return 1;
+}
 static void batch_flush_body(const char *why) {
 	ring_dedup_reset(&ring_dedup_tab);   /* v103: reuse never crosses a submit */
 	fetch_join();
@@ -7163,11 +7965,17 @@ static void batch_flush_body(const char *why) {
 	uint64_t tp0 = us_now(); uint32_t pass0 = n_batch_pass;
 	int pos = 0, first = 1;   /* (the hoisted view passes, pos 0, come out of the loop before the scene's first render pass; a batch of events alone begins no render pass and leaves batch.color/depth unread) */
 	const int sub3d_ok = batch.n && sub3d_decide(why) == SUB3D_OK;   /* v116: all-or-nothing per batch */
+	const int half_ok = batch.n && half_decide(why, sub3d_ok);   /* vc217 mob-pct/particle-0.5x, never stacked on Render 3D */
+	int half_mob_used = 0, half_fx_used = 0;
 	int sub3d_depth_started = 0;
 	for (int e = 0; e <= batch.nev; e++) {
 		if (e < batch.nev && batch.ev[e].drop) continue;   /* merged into an earlier FRAGCOLOR copy: no pass split */
 		int end = e < batch.nev ? batch.ev[e].pos : batch.n;
 		while (pos < end) {   /* the scene's draws [pos, end): normal runs in the scene pass, mix groups through the 1x delta layer */
+			if (half_ok) {   /* vc217: opaque segment up to the first barrier; composite before it/event */
+				int seg = half_segment_end(pos, end);
+				if (seg > pos && half_segment_process(cmd, pos, seg, &first, &pc_inside, &half_mob_used, &half_fx_used)) { pos = seg; continue; }
+			}
 			if (sub3d_ok && batch.d[pos].sub3d == SUB3D_3D) {
 				int g = pos; while (g < end && batch.d[g].sub3d == SUB3D_3D) g++;
 				sub3d_group(cmd, pos, g, &first, &pc_inside, &sub3d_depth_started);
@@ -7177,7 +7985,7 @@ static void batch_flush_body(const char *why) {
 				if (!mix_group(cmd, pos, g, &first, &pc_inside)) scene_pass(cmd, pos, g, &first, &pc_inside);
 				pos = g;
 			} else {
-				int r = pos; while (r < end && (batch.debug_clear || !batch.d[r].mix) && !(sub3d_ok && batch.d[r].sub3d == SUB3D_3D)) r++;
+				int r = pos; while (r < end && (batch.debug_clear || !batch.d[r].mix) && !(sub3d_ok && batch.d[r].sub3d == SUB3D_3D) && !(half_ok && batch.d[r].half != HALF_NONE)) r++;   /* vc217: never swallow a tagged draw into a scene run */
 				if (sub3d_ok) sub3d_stats.ui_draws += (uint64_t)(r - pos);
 				scene_pass(cmd, pos, r, &first, &pc_inside);
 				pos = r;
@@ -7238,6 +8046,7 @@ static void batch_flush_body(const char *why) {
 		}
 	}
 	{ uint64_t tp1 = us_now(); t_pass += tp1 - tp0; if (record_stats_on()) rec_stats.t_issue += tp1 - tp0; }
+	if (serial_gap_on()) sg_submit(&serial_gap, plat_now_us(), (uint32_t)batch.n, n_batch_pass - pass0);
 	{ uint64_t ts0 = us_now(); SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd); t_submit += us_now() - ts0; ring_fence_add(f, vlo / 4, vhi / 4, ilo == ~0u ? 0 : ilo / 4, ilo == ~0u ? 0 : ihi / 4, bwr_lo == ~0u ? 0 : bwr_lo, bwr_hi); }
 	bw_lo = bwr_lo = ~0u; bw_hi = bwr_hi = 0;
 	vis_download();
@@ -7601,7 +8410,7 @@ static void ldst_window_placed(uint32_t addr, uint32_t off, uint32_t *dst, uint3
  * it is, Vulkan with fragmentStoresAndAtomics (gfx_gpu_create_device asks for it); without, the counters stay as the
  * game left them. */
 #define QSLOTS 256
-typedef struct { SDL_GPUFence *f; SDL_GPUTransferBuffer *xb; int n; uint32_t addr[QSLOTS]; float div; int set;   /* div: texels a guest pixel (sx*sy in half units / 4; 2.25 at 1.5x) */   /* set: a SET test among them (vis_sync) */
+typedef struct { SDL_GPUFence *f; SDL_GPUTransferBuffer *xb; int n; uint32_t addr[QSLOTS]; float div; int set;   /* div: texels a guest pixel (sx*sy in quarter units / 16; 2.25 at 1.5x, 0.25 at 0.5x) */   /* set: a SET test among them (vis_sync) */
 	uint64_t seq; int ndef; uint32_t daddr[4], dval[4]; } VisPending;   /* ndef: the scene's fragment-phase writes, held back until the counts land (gfx_gpu_vis_defer) */
 #define NVISP 8
 static VisPending visp[NVISP]; static int visp_r, visp_n;
@@ -7747,7 +8556,7 @@ static void vis_download(void) {
 	SDL_DownloadFromGPUBuffer(cp, &r, &l);
 	SDL_EndGPUCopyPass(cp);
 	p->f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-	p->n = batch.nq; memcpy(p->addr, batch.qaddr, sizeof(uint32_t) * (size_t)batch.nq); p->div = scene_sx * scene_sy * 0.25f; if (!(p->div > 0)) p->div = 1;
+	p->n = batch.nq; memcpy(p->addr, batch.qaddr, sizeof(uint32_t) * (size_t)batch.nq); p->div = scene_sx * scene_sy * 0.0625f; if (!(p->div > 0)) p->div = 1;
 	p->set = 0; for (int k = 0; k < batch.nq; k++) p->set |= batch.qset[k];
 	p->ndef = 0; p->seq = ++vis_seq;
 	if (p->f) { visp_n++; vis_kick_seq = p->seq; }
@@ -7872,6 +8681,7 @@ static char *rc_read(const char *path, size_t *len) {
 	fclose(f); return b;
 }
 static const char *shader_cache_dir(void); static void warm_open(const char *dir);   /* (the warm-up, below) */
+static void prep_maybe_first_all(void);   /* vc217: first-play all-shader card (below) */
 static void recipes_load(void) {   /* once, on the render thread: the shipped recipes and this machine's, and the file open for this session's */
 	if (rc.state) return;
 	rc.state = -1;
@@ -7955,6 +8765,7 @@ static void recipes_load(void) {   /* once, on the render thread: the shipped re
 		warm_open(cache);
 		gxp_index_start(app0, cache, predict_on() ? 0 : want, nwant);   /* (predicting: every program in the files) */
 		rc.warm_phase = 1;
+		prep_maybe_first_all();   /* vc217: pause under the card until every shader is compiled, first time only */
 	}
 	free(want);
 }
@@ -8053,6 +8864,14 @@ static void warm_open(const char *dir) {   /* warm.txt: what earlier starts buil
 		while (same && fgets(line, sizeof line, f)) if (sscanf(line, "%c %16llx", &t, &k) == 2 && (t == 's' || t == 'p')) n++;
 		fclose(f);
 	}
+	snprintf(rc.all_fp, sizeof rc.all_fp, "%s vc217-all1 %s", fp, vk_device_name[0] ? vk_device_name : "?");
+	{ char mp[1100]; snprintf(mp, sizeof mp, "%s/all_shaders_vc217.done", dir);
+	  FILE *mf = fopen(mp, "r"); rc.all_marker_ok = 0; rc.all_marker_count = 0;
+	  if (mf) { char ml[600]; int mc = 0;
+		if (fgets(ml, sizeof ml, mf) && !strncmp(ml, rc.all_fp, strlen(rc.all_fp)) && ml[strlen(rc.all_fp)] == '\n'
+		    && fgets(ml, sizeof ml, mf) && sscanf(ml, "programs %d", &mc) == 1 && mc > 0) {
+			rc.all_marker_ok = 1; rc.all_marker_count = mc; }
+		fclose(mf); } }
 	rc.warm_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);   /* (this start's builds, written afresh) */
 	if (rc.warm_fd >= 0) { char h[200]; const int k = snprintf(h, sizeof h, "%s\n", fp); if (write(rc.warm_fd, h, (size_t)k) != k) { close(rc.warm_fd); rc.warm_fd = -1; } }
 	if (rc.warm_fd >= 0) __atomic_store_n(&warm_record, 1, __ATOMIC_RELAXED);
@@ -8120,8 +8939,9 @@ static void warm_pipe(PipeRecipe *q) {   /* a pipeline of two warm-up shaders, b
 	if (b != a && --b->wleft == 0) warm_hold_done(b);
 }
 static void recipes_warm_slice(uint64_t t0, uint64_t budget);
+static void prep_first_all_confirm(void);   /* vc217: index ready, marker vs program count (below) */
 static void recipes_warm(uint64_t t0, uint64_t budget) {   /* (recipes_step, when no registration is being handled) a slice of the warm-up */
-	if (rc.warm_phase == 1) { if (!gxp_index_ready()) return; rc.warm_phase = 2; rc.warm_at = 0; rc.warm_t0 = rc_us(); }
+	if (rc.warm_phase == 1) { if (!gxp_index_ready()) return; rc.warm_phase = 2; rc.warm_at = 0; rc.warm_t0 = rc_us(); prep_first_all_confirm(); }
 	recipes_warm_slice(t0, budget);
 	rc.t_warm += rc_us() - t0;
 }
@@ -8131,9 +8951,18 @@ static int pst_group(const int32_t *v, const int32_t *w) {   /* the same (blend,
 	for (int k = 16; k <= 23; k++) if (v[k] != w[k]) return 0;
 	return 1;
 }
+static int pred_states_want(void) {
+#ifdef __ANDROID__
+	int want = shader_predict_states_default(1);   /* vc217: 3 states on Android, workers shared with the game */
+#else
+	int want = shader_predict_states_default(0);
+#endif
+	const char *n = getenv("RECOMP_PIPE_PREDICT_N"); if (n && atoi(n) > 0) want = atoi(n) < 8 ? atoi(n) : 8;
+	return want;
+}
 static void pred_states(void) {   /* predicted pipelines' states: RECOMP_PIPE_PREDICT_STATES=<file> (a pipe_state record a line, or whole P lines), else the recipes' most common (blend, depth/stencil) states */
 	rc.npst = 0;
-	int want = 5; { const char *n = getenv("RECOMP_PIPE_PREDICT_N"); if (n && atoi(n) > 0) want = atoi(n) < 8 ? atoi(n) : 8; }
+	int want = pred_states_want();
 	const char *path = getenv("RECOMP_PIPE_PREDICT_STATES");
 	FILE *f = path && *path ? fopen(path, "r") : 0;
 	if (f) {
@@ -8154,6 +8983,15 @@ static void pred_states(void) {   /* predicted pipelines' states: RECOMP_PIPE_PR
 		int k = 0; while (k < ng && !pst_group(g[k].v, v)) k++;
 		if (k == ng) { if (ng == G) continue; memcpy(g[ng].v, v, sizeof g[ng].v); g[ng].n = 0; ng++; }
 		g[k].n++;
+	}
+	if (!ng) {   /* vc217 first install: no recipes yet, so synthesize the common states or predicted pipelines never compile */
+		static const int32_t fb[3][26] = {
+			{ 0,0,1,TK_U8,1,1,0, 1,1, 7,0,0,0, 255,255,0, 0,15,0,0,1,0,1,0, 0,0 },          /* opaque, depth write, LESS */
+			{ 0,0,1,TK_U8,1,1,0, 0,3, 7,0,0,0, 255,255,0, 1,15,1,1,4,5,1,5, 0,0 },          /* alpha blend, no depth write, LEQUAL */
+			{ 0,0,0,TK_U8,0,0,0, 0,7, 7,0,0,0, 255,255,0, 0,15,0,0,1,0,1,0, 0,0 } };        /* no depth (UI) */
+		for (int n = 0; n < want && n < 3; n++) memcpy(rc.pst[rc.npst++], fb[n], sizeof fb[n]);
+		fprintf(stderr, "    gpu: shader predict vc217: no recipes yet: %d synthesized pipeline states\n", rc.npst);
+		return;
 	}
 	for (int n = 0; n < want && n < ng; n++) {   /* (the largest groups, in order) */
 		int best = -1; for (int k = 0; k < ng; k++) if (g[k].n > 0 && (best < 0 || g[k].n > g[best].n)) best = k;
@@ -8182,9 +9020,33 @@ static ShaderEntry *stand_in_vs(void) {   /* a vertex shader for predicted pipel
 	}
 	return 0;
 }
+static ShaderEntry *stand_in_fs(void) {   /* vc217: a fragment shader for predicted vertex pipelines (stand_in_vs's mirror) */
+	for (int i = 0; i < gxp_index_count(); i++) {
+		uint32_t h = gxp_index_hash_at(i), sz; const uint8_t *b = gxp_index_program(h, &sz);
+		if (!b || sz > WARM_SCRATCH || !warm_scratch()) continue;
+		memcpy(G(rc.scratch[1]), b, sz < 128 ? 128 : sz);
+		UsseProgram *prog = usse_decode_uncached(rc.scratch[1]);
+		if (!prog || usse_program_hash(prog) != h || !usse_is_fragment(prog)) { usse_program_free(prog); continue; }
+		const UsseFragLayout *fl = usse_fragment_layout(prog);
+		UsseDraw d; memset(&d, 0, sizeof d); usse_setup_registers(prog, &d, 0, 0);
+		uint32_t sa[256]; for (int k = 0; k < 256; k++) sa[k] = d.sa_unit[k] ? d.sa_unit[k] - 1u : d.sa[k].u;
+		int kind = TK_U8; uint32_t cube = usse_spirv_predict_cube(prog, fl, sa); usse_spirv_key(prog, fl, sa, &kind, &cube, 0);
+		ShaderEntry *e = calloc(1, sizeof *e); ShaderJob sj;
+		if (!e) { usse_program_free(prog); return 0; }
+		e->addr = rc.scratch[1]; e->hash = h; e->kind = kind; e->cube_mask = cube; e->prebuilt = 1;
+		e->pcf_unit = shadow_unit(rc.scratch[1], h); e->pcf = e->pcf_unit >= 0 && shadow_filter_want() ? 16 : 0;
+		const int ok = shader_translate(e, prog, 0, fl, sa, 0, &sj);
+		usse_program_free(prog);
+		if (!ok) { free(e); continue; }
+		e->warm = 1; e->wrefs = 2; e->pred = 1;
+		shader_enqueue(&sj, 2);
+		return e;
+	}
+	return 0;
+}
 static void predict_pipe(ShaderEntry *vs, ShaderEntry *fs, const int32_t v[NPV]) {   /* a predicted pipeline built and released (warm_pipe's), unless warm already */
 	const uint64_t key = pipe_warm_key(vs->wkey, fs->wkey, v);
-	if (*rc_slot(key ^ WTAG_P)) { rc.p_pp_warm++; return; }
+	if (*rc_slot(key ^ WTAG_P)) { rc.p_pp_warm++; prep_account(1); return; }
 	GfxDraw d; draw_of_state(v, &d);
 	int null_fs = 0; SDL_GPUGraphicsPipelineCreateInfo ci; SDL_GPUColorTargetDescription ctd;
 	PipeEntry *p = calloc(1, sizeof *p); if (!p) return;
@@ -8195,13 +9057,34 @@ static void predict_pipe(ShaderEntry *vs, ShaderEntry *fs, const int32_t v[NPV])
 	if (!build_enqueue(&bj)) pipeline_build(&bj.pj);
 	rc.p_pp++;
 }
-static void predict_warm(uint32_t hash) {   /* a program in the game's files: its predicted fragment shader (predict_on) built and released, unless warm already */
-	if (rc_prog(hash, 0)) { rc.p_recorded++; return; }   /* (a recipe names it: the warm-up built it as recorded) */
+static void predict_warm(uint32_t hash) {   /* a program in the game's files: predicted shader+pipelines built and released, unless warm already */
 	uint32_t sz; const uint8_t *b = gxp_index_program(hash, &sz);
-	if (!b || sz > WARM_SCRATCH || !warm_scratch()) return;
+	if (!b || sz > WARM_SCRATCH || !warm_scratch()) { rc.p_fail++; prep_account(1 + rc.npst); return; }
 	memcpy(G(rc.scratch[0]), b, sz < 128 ? 128 : sz);
 	UsseProgram *prog = usse_decode_uncached(rc.scratch[0]);
-	if (!prog || usse_program_hash(prog) != hash || !usse_is_fragment(prog)) { usse_program_free(prog); return; }
+	if (!prog || usse_program_hash(prog) != hash) { usse_program_free(prog); rc.p_fail++; prep_account(1 + rc.npst); return; }
+	if (!usse_is_fragment(prog)) {   /* vc217 vertex: PA-record variant + 1 predicted pipeline (fetch-plan variants stay the draw's) */
+		UsseDraw vd; memset(&vd, 0, sizeof vd); usse_setup_registers(prog, &vd, 0, 0);
+		uint32_t vsa[256]; for (int k = 0; k < 256; k++) vsa[k] = vd.sa_unit[k] ? vd.sa_unit[k] - 1u : vd.sa[k].u;
+		ShaderEntry *e = calloc(1, sizeof *e); ShaderJob sj;
+		if (!e) { usse_program_free(prog); prep_account(1 + rc.npst); return; }
+		e->addr = rc.scratch[0]; e->hash = hash; e->kind = -1; e->pcf_unit = -1; e->prebuilt = 1;
+		const int ok = shader_translate(e, prog, usse_vertex_layout(prog), 0, vsa, 0, &sj);
+		usse_program_free(prog);
+		if (!ok) { free(e); rc.p_fail++; prep_account(1 + rc.npst); return; }
+		const int warm = *rc_slot(e->wkey ^ WTAG_S) != 0;
+		const int pipe_need = rc.stand_fs && rc.npst && !*rc_slot(pipe_warm_key(e->wkey, rc.stand_fs->wkey, rc.pst[0]) ^ WTAG_P);
+		if (warm && !pipe_need) { usse_spirv_free(&sj.m); free(e); rc.p_vert_warm++; prep_account(1 + rc.npst); return; }
+		e->warm = 1; e->wrefs = 2; e->pred = 1;
+		if (warm) { rc.p_vert_warm++; prep_account(1); } else rc.p_vert++;
+		prep_account(rc.npst > 0 ? rc.npst - 1 : 0);   /* one pipeline state only: the rest of the card's slots are accounted */
+		if (!rc.stand_fs || !rc.npst) prep_account(1);
+		shader_enqueue(&sj, 2);
+		if (rc.stand_fs && rc.npst) predict_pipe(e, rc.stand_fs, rc.pst[0]);
+		warm_unref(e);
+		return;
+	}
+	if (rc_prog(hash, 0)) { rc.p_recorded++; prep_account(1 + rc.npst); usse_program_free(prog); return; }   /* fragment recipe: built as recorded */
 	rc.p_frag++;
 	const UsseFragLayout *fl = usse_fragment_layout(prog);
 	UsseDraw d; memset(&d, 0, sizeof d); usse_setup_registers(prog, &d, 0, 0);   /* (its literals and dependent-sampler table: no uniform buffers) */
@@ -8215,13 +9098,14 @@ static void predict_warm(uint32_t hash) {   /* a program in the game's files: it
 		if (!e) break;
 		e->addr = rc.scratch[0]; e->hash = hash; e->kind = kind; e->cube_mask = c; e->prebuilt = 1;   /* (prebuilt: no hitch log) */
 		e->pcf_unit = shadow_unit(rc.scratch[0], hash); e->pcf = e->pcf_unit >= 0 && shadow_filter_want() ? 16 : 0;
-		if (!shader_translate(e, prog, 0, fl, sa, 0, &sj)) { free(e); rc.p_fail++; continue; }
+		if (!shader_translate(e, prog, 0, fl, sa, 0, &sj)) { free(e); rc.p_fail++; prep_account(1 + rc.npst); continue; }
 		const int warm = *rc_slot(e->wkey ^ WTAG_S) != 0;
 		int need = !warm;   /* (or one of its predicted pipelines isn't warm) */
 		for (int st = 0; !need && rc.stand_vs && st < rc.npst; st++) need = !*rc_slot(pipe_warm_key(rc.stand_vs->wkey, e->wkey, rc.pst[st]) ^ WTAG_P);
-		if (!need) { usse_spirv_free(&sj.m); free(e); rc.p_warm++; rc.p_pp_warm += rc.stand_vs ? rc.npst : 0; continue; }
+		if (!need) { usse_spirv_free(&sj.m); free(e); rc.p_warm++; rc.p_pp_warm += rc.stand_vs ? rc.npst : 0; prep_account(1 + rc.npst); continue; }
 		e->warm = 1; e->wrefs = 2; e->pred = 1;   /* (references: its build's, and this pass's while it queues pipelines; pred: no MSL file) */
-		if (warm) rc.p_warm++; else rc.p_sh++;
+		if (warm) { rc.p_warm++; prep_account(1); } else rc.p_sh++;
+		if (!rc.stand_vs) prep_account(rc.npst);   /* no stand-in vertex: no predicted pipelines to build */
 		shader_enqueue(&sj, 2);   /* (warm already but with pipelines to make: the module again -- on Vulkan it costs nothing) */
 		for (int st = 0; rc.stand_vs && st < rc.npst; st++) predict_pipe(rc.stand_vs, e, rc.pst[st]);
 		warm_unref(e);
@@ -8283,10 +9167,11 @@ void gfx_gpu_quit(void) {   /* the window closes (window.c: _exit, no atexit han
  * paused game doesn't present, so the window's loop steps the warm-up instead (gfx_gpu_shader_prep_tick: any pause,
  * the menu's too). Later starts find the OS's shader cache warm and finish under the limit: no card. An update's new
  * recipes, or an OS update that cleared the cache, bring it back for what's missing. Settings "shader_prep" 0: never;
- * RECOMP_SHADER_PREP=0 never, =1 always (the card's own test). The predicted shaders that follow the recipes aren't
- * waited for: they build behind the game as before. */
-enum { PREP_OFF, PREP_MEASURE, PREP_QUIET, PREP_CARD, PREP_BACKGROUND, PREP_FINISHED };
-static int prep_state;   /* (under the renderer lock; read by the overlay without it) */
+ * RECOMP_SHADER_PREP=0 never, =1 always (the card's own test). vc217 first play (Nelliel): the card goes up at once and
+ * stays through the recipes AND the predicted pass over every program in the game files (fragment predicted variants,
+ * vertex PA variants, their pipelines), so all shaders compile before play; a marker in the shader cache
+ * (all_shaders_vc217.done, fingerprint + program count) makes it first-time only. Skip still finishes behind the game
+ * and only then writes the marker. Later starts: predicted builds behind the game as before. */
 static int prep_total, prep_reserve = -1, prep_said; static uint64_t prep_t0, prep_first, prep_rate_t; static uint32_t prep_rate_n; static double prep_rate;
 static int prep_force(void) { static int v = -2; if (v == -2) { const char *e = getenv("RECOMP_SHADER_PREP"); v = e && *e ? atoi(e) : -1; } return v; }
 static void prep_workers(int all) {   /* the card up: every worker on the warm-up; down: the reserve for draws back */
@@ -8294,6 +9179,41 @@ static void prep_workers(int all) {   /* the card up: every worker on the warm-u
 	if (all && prep_reserve < 0) { prep_reserve = bq_low_cap; bq_low_cap = bq_workers; pthread_cond_broadcast(&bq_c); }
 	else if (!all && prep_reserve >= 0) { bq_low_cap = prep_reserve; prep_reserve = -1; }
 	pthread_mutex_unlock(&bq_m);
+}
+static void prep_maybe_first_all(void) {   /* recipes_load: provisional card before the index scan finishes */
+	extern int window_active(void); extern int settings_int(const char *, int);
+	const int f = prep_force();
+	const int prep_on = f == 1 || (f >= 0 && settings_int("shader_prep", 1));
+	if (!shader_first_all_needed(prep_on, predict_on(), 1, rc.all_marker_ok) || !window_active() || !gpu_async()) return;
+	prep_first_all = 1;
+	prep_total = shader_first_all_total(rc.nr, rc.np, 325, pred_states_want());   /* provisional until the index is ready */
+	prep_t0 = prep_rate_t = rc_us(); prep_first = 0; prep_rate_n = 0; prep_rate = 0;
+	__atomic_store_n(&prep_built, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&prep_state, PREP_CARD, __ATOMIC_RELEASE);
+	fprintf(stderr, "    gpu: shader prep vc217: first play: compiling all shaders before play (recipes %d/%d + every program in the game files), Skip builds behind the game\n", rc.nr, rc.np);
+}
+static void prep_first_all_confirm(void) {   /* index ready: the marker covers these programs, or the card stays */
+	if (!prep_first_all) return;
+	const int count = gxp_index_count();
+	if (rc.all_marker_ok && rc.all_marker_count >= count) {
+		prep_first_all = 0;
+		__atomic_store_n(&prep_state, PREP_OFF, __ATOMIC_RELEASE);
+		fprintf(stderr, "    gpu: shader prep vc217: marker covers %d programs: no first-all card\n", count);
+		return;
+	}
+	prep_total = shader_first_all_total(rc.nr, rc.np, count, pred_states_want());
+	fprintf(stderr, "    gpu: shader prep vc217: %d programs in the game files: card total %d\n", count, prep_total);
+}
+static void prep_first_all_marker(void) {   /* predicted pass fully done: first-time is over (atomic tmp+rename) */
+	const char *dir = shader_cache_dir(); if (!dir) return;
+	char tmp[1100], dst[1100];
+	snprintf(tmp, sizeof tmp, "%s/all_shaders_vc217.done.tmp", dir);
+	snprintf(dst, sizeof dst, "%s/all_shaders_vc217.done", dir);
+	FILE *f = fopen(tmp, "w"); if (!f) return;
+	fprintf(f, "%s\nprograms %d\nfragment %d vertex %d pipelines %d fail %d\n", rc.all_fp, gxp_index_count(), rc.p_frag, rc.p_vert, rc.p_pp, rc.p_fail);
+	if (!fclose(f) && !rename(tmp, dst))
+		fprintf(stderr, "    gpu: shader prep vc217: all shaders compiled, marker written (%d programs)\n", gxp_index_count());
+	else remove(tmp);
 }
 /* Senran v109 shader prewarm cap: on <=4.5 GB devices (T612/G85 class) the
  * warm-up queue is capped harder so entry prewarm cannot spike RAM beside
@@ -8318,6 +9238,12 @@ static int prewarm_queue_cap(void) {
 }
 static void prep_start(void) {   /* the warm-up's builds begin: rc.w_need_sh shaders and rc.w_need_pp pipelines */
 	extern int window_active(void); extern int settings_int(const char *, int);
+	if (prep_first_all) {   /* card already up: exact total, progress kept */
+		prep_total = (int)__atomic_load_n(&prep_built, __ATOMIC_RELAXED)
+			+ shader_first_all_total(rc.w_need_sh, rc.w_need_pp, gxp_index_count(), pred_states_want());
+		if (__atomic_load_n(&prep_state, __ATOMIC_ACQUIRE) == PREP_CARD) prep_workers(1);
+		return;
+	}
 	prep_total = rc.w_need_sh + rc.w_need_pp; prep_t0 = prep_rate_t = rc_us(); prep_first = 0; prep_rate_n = 0; prep_rate = 0;
 	__atomic_store_n(&prep_built, 0, __ATOMIC_RELAXED);
 	const int f = prep_force();
@@ -8360,20 +9286,31 @@ int gfx_gpu_shader_prep(int *done, int *total, double *eta_s) {
 }
 void gfx_gpu_shader_prep_skip(void) {   /* the card's Skip (any thread): the game goes on, the builds behind it */
 	int c = PREP_CARD;
-	if (__atomic_compare_exchange_n(&prep_state, &c, PREP_BACKGROUND, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { fprintf(stderr, "    gpu: shader prep: skipped at %u of %d\n", __atomic_load_n(&prep_built, __ATOMIC_RELAXED), prep_total); prep_workers(0); }
+	if (__atomic_compare_exchange_n(&prep_state, &c, PREP_BACKGROUND, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { fprintf(stderr, "    gpu: shader prep: skipped at %u of %d\n", __atomic_load_n(&prep_built, __ATOMIC_RELAXED), prep_total); prep_workers(0); if (rc.warm_phase == 6) pred_throttle(1); }
 }
 static void recipes_step(void);   /* (below) */
 void gfx_gpu_shader_prep_tick(void) {   /* the window's loop, while the game is paused (under the lock): the warm-up goes on without presents */
 	if (gpu() && rc.warm_phase && rc.warm_phase != 5) recipes_step();
 }
 static void warm_recipes_done(void) {   /* the recipes' warm-up is queued: the predicted shaders next, or done */
-	prep_finish();
+	if (!prep_first_all) prep_finish();   /* vc217 first play: the card stays through the predicted pass */
 	warm_archive();
 	if (predict_on() && gxp_index_count()) {
-		rc.warm_phase = 6; rc.pred_at = 0; rc.pred_t0 = rc_us(); pred_throttle(1);
-		if (pipe_predict_on()) { pred_states(); if (rc.npst) rc.stand_vs = stand_in_vs(); }
+		rc.warm_phase = 6; rc.pred_at = 0; rc.pred_t0 = rc_us();
+		if (!prep_first_all || __atomic_load_n(&prep_state, __ATOMIC_ACQUIRE) != PREP_CARD) pred_throttle(1);
+		if (pipe_predict_on()) { pred_states(); if (rc.npst) { rc.stand_vs = stand_in_vs(); rc.stand_fs = stand_in_fs(); } }
+		if (prep_first_all) {   /* exact states now known; stand-in builds count too */
+			if (!rc.w_need_sh) prep_total = (int)__atomic_load_n(&prep_built, __ATOMIC_RELAXED)
+				+ gxp_index_count() * (1 + pred_states_want());   /* recipes all warm: no prep_start ran */
+			const int want = pred_states_want();
+			if (rc.npst < want) prep_total -= gxp_index_count() * (want - rc.npst);
+			prep_total += (rc.stand_vs != 0) + (rc.stand_fs != 0);
+			if (__atomic_load_n(&prep_state, __ATOMIC_ACQUIRE) == PREP_CARD) prep_workers(1);
+			fprintf(stderr, "    gpu: shader prep vc217: recipes done, predicted pass over %d programs (%d states, stand-vs %d stand-fs %d)\n",
+			        gxp_index_count(), rc.npst, rc.stand_vs != 0, rc.stand_fs != 0);
+		}
 	}
-	else rc.warm_phase = 5;
+	else { rc.warm_phase = 5; if (prep_first_all) { prep_first_all = 0; prep_finish(); } }
 }
 static void recipes_warm_slice(uint64_t t0, uint64_t budget) {
 	while (rc.warm_phase == 2 && rc_us() - t0 < budget) {   /* each recipe's keys */
@@ -8429,7 +9366,7 @@ static void recipes_warm_slice(uint64_t t0, uint64_t budget) {
 	}
 	while (rc.warm_phase == 6 && rc_us() - t0 < budget) {   /* every other fragment program in the game's files, in its predicted variant */
 		pthread_mutex_lock(&bq_m); const int queued = bq_low, game = bq_inflight - bq_low; pthread_mutex_unlock(&bq_m);
-		if (queued > 16 || game > 0) break;   /* (a few modules waiting at a time; none added while the game's own builds are in flight) */
+		if (queued > 16 || (game > 0 && __atomic_load_n(&prep_state, __ATOMIC_ACQUIRE) != PREP_CARD)) break;   /* (behind the game: none added while its builds fly; under the first-all card the game is paused) */
 		if (rc.pred_at >= gxp_index_count()) { rc.warm_phase = 7; break; }
 		predict_warm(gxp_index_hash_at(rc.pred_at++));
 	}
@@ -8437,19 +9374,23 @@ static void recipes_warm_slice(uint64_t t0, uint64_t budget) {
 		pthread_mutex_lock(&bq_m); const int left = bq_low; pthread_mutex_unlock(&bq_m);
 		if (!left) {
 			rc.warm_phase = 5;
-			fprintf(stderr, "    gpu: shader recipes: predicted shaders: %d fragment programs in the game's files without a recipe -- %d shaders built and released, %d warm already, %d not translated (%d programs had recipes); %d pipelines in %d states built, %d warm already; %.1f s\n",
-			        rc.p_frag, rc.p_sh, rc.p_warm, rc.p_fail, rc.p_recorded, rc.p_pp, rc.npst, rc.p_pp_warm, (rc_us() - rc.pred_t0) / 1e6);
+			fprintf(stderr, "    gpu: shader recipes: predicted shaders: %d fragment programs in the game's files without a recipe -- %d shaders built and released, %d warm already, %d not translated (%d programs had recipes); %d vertex PA shaders built, %d warm; %d pipelines in %d states built, %d warm already; %.1f s\n",
+			        rc.p_frag, rc.p_sh, rc.p_warm, rc.p_fail, rc.p_recorded, rc.p_vert, rc.p_vert_warm, rc.p_pp, rc.npst, rc.p_pp_warm, (rc_us() - rc.pred_t0) / 1e6);
 			if (rc.stand_vs) { warm_unref(rc.stand_vs); rc.stand_vs = 0; }
+			if (rc.stand_fs) { warm_unref(rc.stand_fs); rc.stand_fs = 0; }
 			pred_throttle(0);
+			if (prep_first_all) { warm_drain(); prep_first_all_marker(); prep_first_all = 0; prep_finish(); }
 		}
 	}
 }
 static int cmp_int(const void *a, const void *b) { const int x = *(const int *)a, y = *(const int *)b; return (x > y) - (x < y); }
 static void recipes_step(void) {   /* each present: the programs registered since, and a slice of the builds they allow */
 	if (!recipes_on() || (recipes_load(), rc.state <= 0) || bq_workers < 0) { pthread_mutex_lock(&reg_m); reg_qn = 0; pthread_mutex_unlock(&reg_m); return; }   /* (no build workers: it would all be built on the render thread) */
-	if (recipes_verify() && gpu_frame_no % 300 == 0)
-		fprintf(stderr, "    gpu: recipes: frame %llu: draws waited %.0f ms for builds so far; %d prebuilt shaders and %d pipelines used; %d records new this session; %d fragment shaders the prediction missed\n",
-		        (unsigned long long)gpu_frame_no, __atomic_load_n(&build_wait_total, __ATOMIC_RELAXED) / 1e6, rc.used_sh, rc.used_pp, rc.recorded, rc.p_missed);
+	if ((recipes_verify() && gpu_frame_no % 300 == 0) || gpu_frame_no % 1800 == 0)
+		/* vc217 census: prove whether warm/predict actually covers draws (build_wait = hitch time) */
+		fprintf(stderr, "    gpu: recipes census vc217: frame %llu: draws waited %.0f ms for builds so far; %d prebuilt shaders and %d pipelines used; %d records new this session; %d fragment shaders the prediction missed; table %d shaders %d pipelines; predicted %d shaders %d pipelines (%d warm)\n",
+		        (unsigned long long)gpu_frame_no, __atomic_load_n(&build_wait_total, __ATOMIC_RELAXED) / 1e6, rc.used_sh, rc.used_pp, rc.recorded, rc.p_missed,
+		        nshaders, npipelines, rc.p_sh + rc.p_vert, rc.p_pp, rc.p_warm + rc.p_vert_warm);
 	warm_drain();
 	prep_update();
 	static uint64_t budget; if (!budget) { const char *e = getenv("RECOMP_SHADER_PREBUILD_MS"); budget = (uint64_t)((e && atof(e) > 0 ? atof(e) : 2.0) * 1000); }
@@ -8458,6 +9399,7 @@ static void recipes_step(void) {   /* each present: the programs registered sinc
 	if (reg_qn && rc.nreg + reg_qn <= rc.reg_cap) { memcpy(rc.reg + rc.nreg, reg_q, reg_qn * sizeof *reg_q); rc.nreg += reg_qn; }
 	reg_qn = 0;
 	pthread_mutex_unlock(&reg_m);
+	const uint64_t slice = __atomic_load_n(&prep_state, __ATOMIC_ACQUIRE) == PREP_CARD ? 50000 : budget;   /* vc217: under the card, scan fast */
 	if (rc.reg_at == rc.nreg && rc.work_at == rc.nwork && rc.preg_at == rc.npreg) {   /* nothing to do: once its builds are done, the burst's summary */
 		rc.nreg = rc.reg_at = rc.nwork = rc.work_at = rc.npreg = rc.preg_at = 0;
 		if (rc.burst) {
@@ -8468,7 +9410,7 @@ static void recipes_step(void) {   /* each present: the programs registered sinc
 				        rc.regs, rc.built_sh, rc.built_pp, rc.built_pred, (rc_us() - rc.burst_t0) / 1e6, rc.t_render / 1e3, rc.have, rc.skipped, rc.stale, rc.used_sh, rc.used_pp);
 			}
 		}
-		if (rc.warm_phase && rc.warm_phase != 5) recipes_warm(rc_us(), budget);   /* (between levels' registrations: the warm-up) */
+		if (rc.warm_phase && rc.warm_phase != 5) recipes_warm(rc_us(), slice);   /* (between levels' registrations: the warm-up) */
 		return;
 	}
 	if (!rc.burst) { rc.burst_t0 = rc_us(); rc.t_render = 0; rc.regs = rc.built_sh = rc.built_pp = rc.have = rc.skipped = rc.stale = rc.built_pred = 0; }
@@ -8500,10 +9442,23 @@ void gfx_gpu_draw(const GfxDraw *d) {
 	   * Match is strict (depth surface + size + non-presented); Off also
 	   * white-binds receivers, so an unlearned pass still shows no shadow. */
 		int sm = shadow_mode();
-		if (sm && shadow_pass_skip(sm, shadow_scene_match(shadow_learned, shadow_nlearned,
-		        scene_target.ds_data, scene_target.width, scene_target.height, scene_hud), gpu_frame_no)) {
-			fx_stats.shadow_pass_skipped_draws++;
-			return;
+		if (sm && shadow_scene_match(shadow_learned, shadow_nlearned,
+		        scene_target.ds_data, scene_target.width, scene_target.height, scene_hud)) {
+			/* kedip diag: distinct frames skipped vs ran, so a
+			 * Shadow Half alternate-frame pattern reads ~30/30
+			 * per 60 presents instead of only a draw total */
+			if (shadow_pass_skip(sm, 1, gpu_frame_no)) {
+				fx_stats.shadow_pass_skipped_draws++;
+				if (kedip_stats.shadow_skip_last != gpu_frame_no) {
+					kedip_stats.shadow_skip_last = gpu_frame_no;
+					kedip_stats.shadow_skip_frames++;
+				}
+				return;
+			}
+			if (kedip_stats.shadow_run_last != gpu_frame_no) {
+				kedip_stats.shadow_run_last = gpu_frame_no;
+				kedip_stats.shadow_run_frames++;
+			}
 		}
 	}
 	if (scene_trace_addr) fprintf(stderr, "gpu trace addr:   target draw %d v=%#x f=%#x prim=%#x count=%u\n",
@@ -8519,7 +9474,12 @@ void gfx_gpu_draw(const GfxDraw *d) {
 		g_points_draw = 1;   /* on the GPU: six vertices a point, the corner offsets in the vertex shader (usse_spirv_set_points) */
 	}
 	uint64_t td0 = us_now(), tf0 = t_flush;
+	{ static int memo_hooks; if (!memo_hooks) { memo_hooks = 1;   /* usse_get lookup memo (usse_memo.h) */
+	    const UsseWatchHooks hooks = { gwatch_on, gwatch_protect, gwatch_unchanged };
+	    usse_set_watch_hooks(&hooks); } }
 	const UsseProgram *vp = usse_get(d->vprog), *fp = usse_get(d->fprog);
+	int mob_kind = mob_low_classify(d, vp, fp);   /* vc217: tag EN00 body/matched outline at mob_res_pct, never skip */
+	int fx_candidate = 0, fx_parity = 0;   /* fx_parity: always 0 since parity thinning was removed (kedip) */
 	const UsseVertexLayout *vl = usse_vertex_layout(vp);
 	const UsseFragLayout *fl = usse_fragment_layout(fp);
 	const int raw_color = usse_fragment_raw_color(fl);
@@ -8533,7 +9493,12 @@ void gfx_gpu_draw(const GfxDraw *d) {
 	   * tested, no stencil writes/query). 2D/UI/dialogue/HUD (depth
 	   * ALWAYS), opaque world/characters and offscreen scenes are kept. */
 		int em = effects_mode();
-		if (em) {
+		{ /* vc217: census also in Full (fx_skip(FX_FULL) is always 0, so
+		   * nothing is skipped and visuals are exact) -- before
+		   * this fx_effect_draws_s was 0 in every Full log, blinding
+		   * particle-drop diagnosis on T612 (pass_ms 8.5->22.3 ms at
+		   * equal/lower draws, fx counter 0). Classification is a few
+		   * field reads per draw. */
 			FxDrawInfo fi = { scene_hud,
 				d->blend.present && (d->blend.color_func || d->blend.alpha_func),
 				fl && fl->frag_color_used && !(d->blend.present && (d->blend.color_func || d->blend.alpha_func)),
@@ -8542,14 +9507,22 @@ void gfx_gpu_draw(const GfxDraw *d) {
 				 || (d->two_sided_stencil && (d->back_stencil_fail || d->back_depth_fail || d->back_depth_pass))) != 0,
 				d->vis_addr != 0, d->fp_disabled, d->count };
 			fx_rej[fx_reject(&fi)]++;
+			/* kedip diag aggregate: depth-ALWAYS blended presented
+			 * draws (UI/cutin/transformation-lettering candidates)
+			 * by blend bucket; counting only, behaviour unchanged */
+			if (kedip_ui_always_blend(&fi))
+				kedip_stats.ui_always[kedip_ui_blend_bucket(fi.blended,
+					d->blend.present ? d->blend.color_func : 0,
+					d->blend.present ? d->blend.color_src : 0,
+					d->blend.present ? d->blend.color_dst : 0,
+					fl && fl->frag_color_used)]++;
 			if (fx_is_effect(&fi)) {
 				if (fx_seq_frame != gpu_frame_no) { fx_seq_frame = gpu_frame_no; fx_seq = 0; }
-				uint32_t seq = fx_seq++;
+				fx_seq++;   /* per-frame effect sequence, diag only now */
 				fx_stats.fx_effect_draws++;
-				if (fx_skip(em, &fi, seq)) {
-					if (em == FX_OFF) fx_stats.fx_skipped++; else fx_stats.fx_thinned++;
-					return;
-				}
+				if (em == FX_OFF) { fx_stats.fx_skipped++; return; }
+				if (em == FX_REDUCED) fx_candidate = 1;   /* vc217: 0.5x layer; fallback whole at scene scale, never parity-thinned (kedip) */
+				/* FX_FULL: untagged, exact */
 			}
 		}
 	}
@@ -8632,6 +9605,10 @@ void gfx_gpu_draw(const GfxDraw *d) {
 	if (g_fzero_draw == USSE_FB_LERP_ALL && (d->stencil_fail || d->depth_fail || d->depth_pass)) g_fzero_draw = 0;   /* (its alpha's second draw re-tests depth EQUAL and must find the stencil unchanged) */
 	if (fl && fl->frag_color_used) {   /* v88 log-only: first matching reason, in the order the gates above apply */
 		if (g_fzero_draw) v88c[V88_FB_ACC]++;
+		/* kedip diag: alpha-squared fb-blend classes in the
+		 * presented scene (suspect for skill/lettering flicker) */
+		if (scene_hud && (g_fzero_draw == USSE_FB_ADD_ASQ || g_fzero_draw == USSE_FB_LERP_ASQ))
+			kedip_stats.fb_asq++;
 		else if (fetch_mode() != 1) v88c[V88_FB_REJ_MODE]++;
 		else if (no_additive) v88c[V88_FB_REJ_OFF]++;
 		else if (d->blend.present && (d->blend.color_func || d->blend.alpha_func)) v88c[V88_FB_REJ_OWNBLEND]++;
@@ -9027,6 +10004,10 @@ void gfx_gpu_draw(const GfxDraw *d) {
 		SDL_GPUTextureCreateInfo fci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = kind_format(scene_entry->kind), .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | (fetch_blit() ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0),
 			.width = TSX(scene_entry, scene_entry->width), .height = TSY(scene_entry, scene_entry->height), .layer_count_or_depth = 1, .num_levels = 1, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 		scene_entry->fetch_copy = SDL_CreateGPUTexture(gpu(), &fci);
+		if (!scene_entry->fetch_copy) {   /* no framebuffer copy to bind: this draw on the software path (guest memory), scale steps down next scene */
+			rscale_alloc_failed("FRAGCOLOR copy", TSX(scene_entry, scene_entry->width), TSY(scene_entry, scene_entry->height));
+			free(check_pre); soft_fallback(d, "FRAGCOLOR copy allocation failed"); return;
+		}
 	}
 	t_setup += us_now() - tr0;
 	uint32_t srgb_dec = 0, srgb_enc = 0, rrep_units = 0;   /* tex_srgb masks; rrep_units: R32 RRR1 views (Senran v25) */
@@ -9091,16 +10072,19 @@ void gfx_gpu_draw(const GfxDraw *d) {
 	  } }
 	BatchDraw *b = batch_add();
 	if (batch.n == 1) {
-		batch.color = scene_entry->color; batch.depth = scene_target.depth ? scene_entry->depth : 0; batch.debug_clear = debug_clear;
+		batch.color = scene_entry->color; batch.base = scene_target.data; batch.depth = scene_target.depth ? scene_entry->depth : 0; batch.debug_clear = debug_clear;
 		batch.gw = scene_entry->width; batch.gh = scene_entry->height; batch.vw = scene_target.width; batch.vh = scene_target.height;   /* v117 gw=stride (1024), vw=visible (960) */ batch.gsx = (uint8_t)scene_sx; batch.gsy = (uint8_t)scene_sy; batch.gkind = (uint8_t)scene_entry->kind;   /* (the flush's mix groups) */
 		batch.presented = scene_hud; batch.movie = hud_movie_native;   /* v116 sub3d gates, at the batch's first draw */
 		/* an old capture (ds_data 0) clears to 1.0/0, as before */
 		batch.clear_ds = ds_clear; batch.clear_z = scene_target.ds_data ? scene_target.ds_background_depth : 1.0f; batch.clear_s = scene_target.ds_data ? scene_target.ds_background_stencil : 0;
 	}
 	b->pipe = pipe; b->stencil_ref = d->stencil_ref; b->indexed = indexed; b->nsbuf = vs->nldst || vs_layout_uniform() ? 2 : 1; b->ntsb = ntsb; b->qslot = -1;
-	b->hud = scene_hud && d->viewport_set && !d->viewport_disabled && vp2.w > 0 && hud_classify(d, b->hud_b, &b->hud_large);   /* the HUD at its native shape (hud_layout, at the flush) */
+	{ uint64_t th0 = record_stats_on() ? us_now() : 0;   /* vc203: hud_classify was the unattributed record tail */
+	  b->hud = scene_hud && d->viewport_set && !d->viewport_disabled && vp2.w > 0 && hud_classify(d, b->hud_b, &b->hud_large);   /* the HUD at its native shape (hud_layout, at the flush) */
+	  if (th0) rec_stats.t_hud += us_now() - th0; }
 	b->hud_native = b->hud && hud_native_decide(d, b->hud_b, b->hud_large);   /* v79: only HP/compass (gameplay) / all 2D (title) narrow */
-	{   /* v116 sub3d classification (sub3d.h), recorded once here where
+	if (sub3d_mode() != SUB3D_OFF) {   /* vc217: classification only when Render 3D is on; batch_add defaults the slot to SUB3D_UI. Toggling on mid-batch leaves stale UI classes -> draws_3d < 60 -> whole-batch fallback, visual exact, feature starts next batch. Toggling off: decide reads the live mode and returns OFF at once. */
+	     /* v116 sub3d classification (sub3d.h), recorded once here where
 	     * every input is at hand; the flush only counts and routes */
 		Sub3dDraw sd; memset(&sd, 0, sizeof sd);
 		sd.depth_write = d->depth_write; sd.depth_func = d->depth_func;
@@ -9120,6 +10104,68 @@ void gfx_gpu_draw(const GfxDraw *d) {
 		for (int i = 0; i < vs->nsmp && i < 16 && !sd.binds_scene; i++)
 			sd.binds_scene = vtsb[i].texture == scene_entry->color || vtsb[i].texture == scene_entry->depth;
 		b->sub3d = (uint8_t)sub3d_classify(&sd); b->sub3d_why = (uint8_t)sub3d_block_reason(&sd);
+	}
+	/* UI gate at the tag site: HUD-classified or depth-ALWAYS
+	 * draws (menu pantai panel/portrait, pause panel, dialogue)
+	 * are never mob/fx and must not poison a segment into
+	 * fallback via HALF_B_HUD. They render in place at
+	 * full resolution, exactly as without the half layers. */
+	if (half_ui_excluded(b->hud, d->depth_func)) {
+		mob_kind = 0; fx_candidate = 0;
+	}
+	if (mob_kind || fx_candidate) {   /* vc217 reduced-layer tag + blockers (half_layer.h) */
+		b->half = mob_kind ? HALF_MOB : HALF_FX;
+		b->fx_parity = (uint8_t)fx_parity;
+		b->mob_pct = mob_kind ? (uint8_t)mob_res_pct() : 0;   /* recorded pct: flush sizes/scales by this, not a later slider move */
+		int block = 0;
+		if (pipe->stencil_func != 7 || pipe->stencil_fail || pipe->depth_fail || pipe->depth_pass
+		    || (pipe->two_sided_stencil && (pipe->back_stencil_func != 7 || pipe->back_stencil_fail || pipe->back_depth_fail || pipe->back_depth_pass))) block |= HALF_B_STENCIL;
+		if (fetch_ev >= 0 || pipe->fetch) block |= HALF_B_FETCH;
+		if (d->vis_addr) block |= HALF_B_VIS;
+		if (b->hud) block |= HALF_B_HUD;
+		if (d->viewport_set && d->viewport_disabled) block |= HALF_B_VP;
+		if (d->fp_disabled || pipe->fp_disabled) block |= HALF_B_FP;
+		for (int i = 0; i < ntsb; i++)
+			if (tsb[i].texture == scene_entry->color || tsb[i].texture == scene_entry->depth
+			    || (scene_entry->fetch_copy && tsb[i].texture == scene_entry->fetch_copy)) block |= HALF_B_BINDS;
+		for (int i = 0; i < vs->nsmp && i < 16; i++)
+			if (vtsb[i].texture == scene_entry->color || vtsb[i].texture == scene_entry->depth) block |= HALF_B_BINDS;
+		if (b->half == HALF_MOB) {
+			if (g_points_draw) block |= HALF_B_POINTS;
+			if (!d->depth_write || !half_depth_dir(d->depth_func)) block |= HALF_B_DEPTH;
+			if (fs->fzero) block |= HALF_B_BLEND;
+			/* alpha-over accepted (half_layer.h): the EN00 outline is
+			 * SRC_ALPHA/ONE_MINUS_SRC_ALPHA, identity-only blocked
+			 * every mob segment in vc217 (census blockbits 0x80) */
+			else if (!half_mob_blend_ok(d->blend.present, d->blend.color_func,
+			                            d->blend.alpha_func, d->blend.color_src,
+			                            d->blend.color_dst, d->blend.alpha_src,
+			                            d->blend.alpha_dst))
+				block |= HALF_B_BLEND;
+		} else {
+			if (fs->fzero == USSE_FB_LERP_ALL) block |= HALF_B_BLEND;   /* second alpha draw, depth EQUAL */
+			else if (!fs->fzero && d->blend.present) {
+				if ((d->blend.mask & 0xf) != 0xf) block |= HALF_B_BLEND;
+				if (d->blend.color_func > 1 || d->blend.alpha_func > 1) block |= HALF_B_BLEND;
+				if (d->blend.color_func == 1 && (d->blend.color_src > 5 || d->blend.color_dst >= 6)) block |= HALF_B_BLEND;
+				if (d->blend.alpha_func == 1 && (d->blend.alpha_src > 5 || d->blend.alpha_dst >= 6)) block |= HALF_B_BLEND;
+			}
+		}
+		b->half_block = (uint16_t)block;
+		/* Vc231 flicker: a blocked fx draw is not tagged.
+		 * Tagged, it poisoned its whole segment into
+		 * sequence-parity thinning (skill/cutin flicker,
+		 * log kedip: blockbits 0x80, thinned 24.5/fr,
+		 * layer 0.12 groups/fr). Untagged it renders in
+		 * place at scene scale in original order, never
+		 * thinned; the eligible remainder of the segment
+		 * can still use the 0.5x layer. Mob tags keep
+		 * their blockers (segment gate + census). */
+		if (b->half == HALF_FX && !half_fx_tag_ok(block)) {
+			b->half = HALF_NONE;
+			b->fx_parity = 0;
+			half_stats.fx_blocked_untagged++;
+		}
 	}
 	hud_frame_note(d, b->hud);
 	if (b->hud) { disp_note(DISP_HUD); batch.nhud++; }
@@ -9167,7 +10213,7 @@ void gfx_gpu_draw(const GfxDraw *d) {
 		const int layer_wanted = effect_layer_on() && eff_scale < scene_max_scale - 0.001f;
 		/* Senran v20: alpha-scissor measurement also runs on non-presented (offscreen
 		 * effect) scenes; mixed-resolution candidacy below stays presented-scene only. */
-		if (blended && (scene_hud || alpha_scissor_on()) && d->viewport_set && !d->viewport_disabled && (layer_wanted || overdraw_on() || alpha_scissor_on()) && (alpha_scissor_on() || layer_wanted || (rscale > 2 && (scene_sx > 2 || scene_sy > 2)))) {
+		if (blended && (scene_hud || alpha_scissor_on()) && d->viewport_set && !d->viewport_disabled && (layer_wanted || overdraw_on() || alpha_scissor_on()) && (alpha_scissor_on() || layer_wanted || (rscale > RSCALE_Q_1 && (scene_sx > RSCALE_Q_1 || scene_sy > RSCALE_Q_1)))) {
 			/* Senran v69: in Penuh (mixed layer and overdraw counter both off)
 			 * the bounds below can only set the alpha-scissor box, and only for
 			 * a strict candidate passing scissor_ok. v68 record stats showed
@@ -9206,7 +10252,7 @@ void gfx_gpu_draw(const GfxDraw *d) {
 			 * draws (count<=6, the fullscreen-stack case that could pass) are measured;
 			 * the rest draw in-scene exactly as before (visual unchanged, counter proves
 			 * the skipped bounds). Depth-tested battle effects were never candidates
-			 * (no depth attachment in the delta layer); Reduced thinning is their path,
+			 * (no depth attachment in the delta layer); Reduced whole-fallback is their path,
 			 * sub3d is the depth-attached sub-1x layer. Pintar only engages render>1x. */
 			if (bounds_wanted && layer_wanted && !overdraw_on() && !alpha_scissor_on()
 			    && scene_max_scale <= 1.001f && eff_scale < 0.999f && d->count > 6) {
@@ -9373,7 +10419,7 @@ void gfx_gpu_draw(const GfxDraw *d) {
 			if (p2 && pipeline_pending(p2) && !gpu_overlap()) build_wait(&p2->pending);
 			if (p2 && (pipeline_pending(p2) || p2->pipe)) {
 				int bi = (int)(b - batch.d); BatchDraw *b2 = batch_add(); b = &batch.d[bi];
-				*b2 = *b; b2->pipe = p2; b2->mv = 0; b2->qslot = -1; if (b2->hud) batch.nhud++;
+				*b2 = *b; b2->pipe = p2; b2->mv = 0; b2->qslot = -1; b2->half_block |= HALF_B_BLEND; if (b2->half == HALF_FX) { b2->half = HALF_NONE; b2->fx_parity = 0; } if (b2->hud) batch.nhud++;   /* vc217/vc231: alpha second draw never enters half layer and never poisons/thins with its segment */
 			}
 		}
 	}
@@ -9450,13 +10496,13 @@ void gfx_gpu_fence_set_wanted(int on) {
 	int was = __atomic_exchange_n(&fence_wanted, on ? 1 : 0, __ATOMIC_RELAXED);
 	if (was != (on ? 1 : 0)) fprintf(stderr, "    gpu fence stats %s (HUD GPU row %s)\n", on ? "on" : "off", on ? "shown" : "hidden");
 }
-static int fence_stats_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_GPU_FENCE_STATS"); v = e && *e && *e != '0'; } return v && __atomic_load_n(&fence_wanted, __ATOMIC_RELAXED); }
+static int fence_stats_on(void) { static int v = -1; if (v < 0) v = recomp_fence_stats_env_on(getenv("RECOMP_GPU_FENCE_STATS")); return v && __atomic_load_n(&fence_wanted, __ATOMIC_RELAXED); }
 static void *fm_poll(void *arg) {
 	(void)arg; thread_place_little("fence poll");
 	for (;;) {
 		pthread_mutex_lock(&fm_m);
 		int pending = 0;
-		for (int i = fm_r; i != fm_w; i = (i + 1) % NFM) if (fm[i].state == 1 && fm[i].f) { pending = 1; if (SDL_QueryGPUFence(gpu(), fm[i].f)) { fm[i].done = us_now(); fm[i].state = 2; } }
+		for (int i = fm_r; i != fm_w; i = (i + 1) % NFM) if (fm[i].state == 1 && fm[i].f) { pending = 1; if (SDL_QueryGPUFence(gpu(), fm[i].f)) { fm[i].done = recomp_fence_now_us(plat_now_us); fm[i].state = 2; } }
 		pthread_mutex_unlock(&fm_m);
 		usleep(pending ? 100 : 5000);   /* idle (HUD off / between frames): don't wake a little core 10k times a second */
 	}
@@ -9504,7 +10550,7 @@ static void fence_mark(int kind) {
 		FenceMark *e = &fm[fm_w];
 		SDL_GPUCommandBuffer *cmd = SDL_AcquireGPUCommandBuffer(gpu());
 		if (cmd) {
-			e->f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd); e->submit = us_now(); e->kind = kind; e->state = e->f ? 1 : 0; e->frame = gpu_frame_no;
+			e->f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd); e->submit = recomp_fence_now_us(plat_now_us); e->kind = kind; e->state = e->f ? 1 : 0; e->frame = gpu_frame_no;
 			memcpy(e->tag, kind == FM_PRESENT ? "present" : kind == FM_WINDOW ? "window post+overlay" : fm_tag, sizeof e->tag);
 			if (e->f) {
 				fm_w = (fm_w + 1) % NFM;
@@ -9533,7 +10579,7 @@ static void fence_mark(int kind) {
  * include present pacing -- the present mode is in the log beside it. */
 void gfx_gpu_fence_window_mark(void) { if (fence_stats_on() && gpu()) fence_mark(FM_WINDOW); }
 static void fence_stats_report(const char *why) {
-	uint64_t now = us_now(); if (!fmst.last_report) fmst.last_report = now;
+	uint64_t now = recomp_fence_now_us(plat_now_us); if (!fmst.last_report) fmst.last_report = now;
 	const uint64_t busy_all = fmst.acc_busy[0] + fmst.acc_busy[1] + fmst.acc_busy[2];
 	const double per_frame = fmst.nframes ? 1.0 / fmst.nframes : 0;
 	fprintf(stderr, "    gpu fence (%s): %u frames done, gpu busy %.1f ms/frame (scene %.1f + present %.1f + window %.1f/mark %.1f/frame, max frame %.1f), %.0f%% of %.2f s busy (%u marks: %u scene %u present %u window), present submit->done latency avg %.1f ms (max %.1f), frames in flight at present avg %.2f (max %llu), marks in flight avg %.2f, scene submit spread avg %.1f ms (max %.1f), first-submit lag avg %.1f ms, view dst R32 %u RGBA32F %u\n",
@@ -9559,7 +10605,7 @@ static void fence_stats_report(const char *why) {
 }
 static void fence_stats_present(void) {
 	fence_mark(FM_PRESENT);
-	uint64_t now = us_now(); if (!fmst.last_report) fmst.last_report = now;
+	uint64_t now = recomp_fence_now_us(plat_now_us); if (!fmst.last_report) fmst.last_report = now;
 	if (now - fmst.last_report >= 1000000) fence_stats_report("1 s");
 }
 /* a replay (gfxreplay.c): wait for every mark, then report what the GPU took for the frame(s) drawn */
@@ -9575,6 +10621,7 @@ void gfx_gpu_fence_stats_finish(void) {
  * surfaces start over (a scene that force-loads one this frame preloads it from guest memory, which
  * the GPU never wrote: one frame's depth may be wrong) */
 static void apply_render_scale(int n) {
+	bind_serial++;   /* vc215-fix: tabel target/depth dibuang total di bawah */
 	batch_flush("render scale change"); readbacks_complete(0, ~0u);
 	for (int i = 0; i < ntargets; i++) { TargetEntry *e = &targets[i]; if (e->gpu_dirty) { sync_why = "(render scale change)"; target_download_to_guest(e); } target_release(e); }
 	ntargets = 0;
@@ -9731,7 +10778,7 @@ static void target_aux_sweep(uint32_t base) {
 		if (!e->addr || e == scene_entry || e->addr == base || !e->drawn_frame) continue;
 		const uint64_t age = now > e->drawn_frame ? now - e->drawn_frame : 0;
 		if (age <= (uint64_t)idle) continue;
-		const uint64_t px = (uint64_t)e->width * e->height * e->sx * e->sy / 4;
+		const uint64_t px = (uint64_t)e->width * e->height * e->sx * e->sy / 16;
 		SDL_GPUTexture **aux[4] = { &e->fetch_copy, &e->snap, &e->lo, &e->mv };
 		const uint64_t aux_b[4] = { px * kind_bytes(e->kind), px * kind_bytes(e->kind),
 			(uint64_t)e->width * e->height * kind_bytes(e->kind), px * 4 };   /* mv is R16G16 */
@@ -9763,7 +10810,7 @@ static void target_aux_sweep(uint32_t base) {
 		if (!d->pre_z || !d->used_frame) continue;
 		const uint64_t age = now > d->used_frame ? now - d->used_frame : 0;
 		if (age <= (uint64_t)idle) continue;
-		const uint64_t px = (uint64_t)d->w * d->h * d->sx * d->sy / 4;
+		const uint64_t px = (uint64_t)d->w * d->h * d->sx * d->sy / 16;
 		batch_retire(d->pre_z, "idle depth preload released");
 		SDL_ReleaseGPUTexture(gpu(), d->pre_z); d->pre_z = 0; aux_freed_bytes += px * 4;
 		if (d->pre_s) { batch_retire(d->pre_s, "idle depth preload released"); SDL_ReleaseGPUTexture(gpu(), d->pre_s); d->pre_s = 0; aux_freed_bytes += px; }
@@ -9780,6 +10827,16 @@ static void target_aux_sweep(uint32_t base) {
 	}
 }
 void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pitch, uint32_t format) {
+	if (serial_gap_on()) {   /* frame boundary + the 5 s proof line (serial_gap.h) */
+		sg_present(&serial_gap, plat_now_us());
+		static uint64_t sg_last; const uint64_t sg_now = SDL_GetTicksNS();
+		if (!sg_last) sg_last = sg_now;
+		else if (sg_now - sg_last >= 5000000000ull) { char line[256];
+			if (sg_format(&serial_gap, line, sizeof line))
+				fprintf(stderr, "    gpu %s | state-memo saved %llu vp/sc sets (RECOMP_ISSUE_STATE_MEMO=%s)\n",
+				        line, (unsigned long long)n_state_memo_saved, issue_state_memo_on() ? "on" : "0");
+			sg_last = sg_now; }
+	}
 	fsr_update();   /* (FSR's setting, once a frame) */
 	static int stats = -1; if (stats < 0) stats = getenv("RECOMP_GPU_STATS") != 0;
 	render_scale_init();
@@ -9788,6 +10845,84 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 	const uint64_t readback_prewait_us = prewait_us;
 	if (gpu()) { batch_flush("present"); readbacks_complete_at_present(); vis_complete(0); target_aux_sweep(base); }   /* normally empty: the scene's end flushed; the CPU reads its readbacks from the next frame on. v75: idle aux/view/target release at this quiescent point */
 	if (gpu() && fence_stats_on()) fence_stats_present();
+	{	/* Kedip diagnostic (2026-12-23): one aggregate line per 60
+		 * presents (the half-census cadence) putting every Full-mode
+		 * flicker suspect in the SAME window, so a skill/
+		 * transformation burst can be read against them at once:
+		 * present supersede/bunching (window dropped/repeat/fast +
+		 * post presents vs 60 guest presents), Shadow Half
+		 * alternate-frame skip (skip/run frames), post FXAA/CAS/
+		 * framegen-blend passes, fb-blend accepted/rejected and its
+		 * alpha-squared subset, and the fx routing (half-layer /
+		 * blocked-untagged / whole-fallback by reason / thinned,
+		 * which must stay 0). ui-always-* are the depth-ALWAYS
+		 * blended presented draws (UI/cutin/lettering candidates)
+		 * by blend bucket. Counters only; no behaviour change, no
+		 * present/mailbox/grid/margin touched. */
+		static unsigned kedip_presents;
+		static struct { uint64_t fx_draws, fx_thinned, fx_skipped, shadow_skip_draws;
+			uint64_t half_draws, blocked, whole, whole_reason[HALF_R_N];
+			uint64_t ui[KEDIP_UI_N], fb_asq, fb_acc, fb_rej;
+			uint64_t shadow_skip_fr, shadow_run_fr;
+			unsigned long long post[9], dropped, repeat, fast; } kp;
+		if (++kedip_presents >= 60) {
+			extern void post_window_stats(unsigned long long out[9]);
+			extern void window_pacing_info(unsigned long long *, unsigned long long *,
+			                               unsigned long long *, float *, float *)
+				__attribute__((weak));
+			unsigned long long pw[9] = {0}, dropped = 0, repeat = 0, fast = 0;
+			post_window_stats(pw);
+			if (window_pacing_info) window_pacing_info(&dropped, &repeat, &fast, 0, 0);
+			const uint64_t fb_acc = v88c[V88_FB_ACC];
+			const uint64_t fb_rej = v88c[V88_FB_REJ_UNCLASS] + v88c[V88_FB_REJ_OWNBLEND]
+				+ v88c[V88_FB_REJ_KIND] + v88c[V88_FB_REJ_KEEPF16]
+				+ v88c[V88_FB_REJ_STENCIL] + v88c[V88_FB_REJ_OFF] + v88c[V88_FB_REJ_MODE];
+			const double f = 60.0;
+			fprintf(stderr, "    gpu kedip-diag: win60 fx-mode %d shadow-mode %d fx-draws %.1f/fr skipped %.1f thinned %.1f fx-half %.1f blocked-untagged %.1f whole-fallback %.1f (light %.1f block %.1f dir %.1f cap %.1f scene %.1f off %.1f) ui-always-blend %.1f/fr (add %.1f alpha-over %.1f frag %.1f other %.1f) fb-acc %.1f/fr fb-asq %.1f fb-rej %.1f shadow-skip %.1f draws/fr skip-frames %llu/60 run-frames %llu/60 present dropped+%llu repeat+%llu fast+%llu post presents+%llu fxaa+%llu cas+%llu blend+%llu\n",
+			        effects_mode(), shadow_mode(),
+			        (fx_stats.fx_effect_draws - kp.fx_draws) / f,
+			        (fx_stats.fx_skipped - kp.fx_skipped) / f,
+			        (fx_stats.fx_thinned - kp.fx_thinned) / f,
+			        (half_stats.fx_draws - kp.half_draws) / f,
+			        (half_stats.fx_blocked_untagged - kp.blocked) / f,
+			        (half_stats.fx_whole_fallback - kp.whole) / f,
+			        (half_stats.fx_whole_by_reason[HALF_R_LIGHT] - kp.whole_reason[HALF_R_LIGHT]) / f,
+			        (half_stats.fx_whole_by_reason[HALF_R_BLOCK] - kp.whole_reason[HALF_R_BLOCK]) / f,
+			        (half_stats.fx_whole_by_reason[HALF_R_DIR] - kp.whole_reason[HALF_R_DIR]) / f,
+			        (half_stats.fx_whole_by_reason[HALF_R_CAP] - kp.whole_reason[HALF_R_CAP]) / f,
+			        (half_stats.fx_whole_by_reason[HALF_R_SCENE] - kp.whole_reason[HALF_R_SCENE]) / f,
+			        (half_stats.fx_whole_by_reason[HALF_R_OFF] - kp.whole_reason[HALF_R_OFF]) / f,
+			        (kedip_stats.ui_always[KEDIP_UI_ADD] + kedip_stats.ui_always[KEDIP_UI_ALPHA_OVER]
+			         + kedip_stats.ui_always[KEDIP_UI_FRAG] + kedip_stats.ui_always[KEDIP_UI_OTHER]
+			         - kp.ui[KEDIP_UI_ADD] - kp.ui[KEDIP_UI_ALPHA_OVER]
+			         - kp.ui[KEDIP_UI_FRAG] - kp.ui[KEDIP_UI_OTHER]) / f,
+			        (kedip_stats.ui_always[KEDIP_UI_ADD] - kp.ui[KEDIP_UI_ADD]) / f,
+			        (kedip_stats.ui_always[KEDIP_UI_ALPHA_OVER] - kp.ui[KEDIP_UI_ALPHA_OVER]) / f,
+			        (kedip_stats.ui_always[KEDIP_UI_FRAG] - kp.ui[KEDIP_UI_FRAG]) / f,
+			        (kedip_stats.ui_always[KEDIP_UI_OTHER] - kp.ui[KEDIP_UI_OTHER]) / f,
+			        (fb_acc - kp.fb_acc) / f,
+			        (kedip_stats.fb_asq - kp.fb_asq) / f,
+			        (fb_rej - kp.fb_rej) / f,
+			        (fx_stats.shadow_pass_skipped_draws - kp.shadow_skip_draws) / f,
+			        (unsigned long long)(kedip_stats.shadow_skip_frames - kp.shadow_skip_fr),
+			        (unsigned long long)(kedip_stats.shadow_run_frames - kp.shadow_run_fr),
+			        dropped - kp.dropped, repeat - kp.repeat, fast - kp.fast,
+			        pw[0] - kp.post[0], pw[1] - kp.post[1], pw[4] - kp.post[4], pw[8] - kp.post[8]);
+			kp.fx_draws = fx_stats.fx_effect_draws; kp.fx_thinned = fx_stats.fx_thinned;
+			kp.fx_skipped = fx_stats.fx_skipped;
+			kp.shadow_skip_draws = fx_stats.shadow_pass_skipped_draws;
+			kp.half_draws = half_stats.fx_draws; kp.blocked = half_stats.fx_blocked_untagged;
+			kp.whole = half_stats.fx_whole_fallback;
+			memcpy(kp.whole_reason, half_stats.fx_whole_by_reason, sizeof kp.whole_reason);
+			memcpy(kp.ui, kedip_stats.ui_always, sizeof kp.ui);
+			kp.fb_asq = kedip_stats.fb_asq; kp.fb_acc = fb_acc; kp.fb_rej = fb_rej;
+			kp.shadow_skip_fr = kedip_stats.shadow_skip_frames;
+			kp.shadow_run_fr = kedip_stats.shadow_run_frames;
+			memcpy(kp.post, pw, sizeof kp.post);
+			kp.dropped = dropped; kp.repeat = repeat; kp.fast = fast;
+			kedip_presents = 0;
+		}
+	}
 	if (pass_count_on()) { char line[1024]; if (pc_frame(&pass_count, 60, line, sizeof line)) {
 		fprintf(stderr, "    %s\n", line);
 		fprintf(stderr, "    pipe-switch: %.1f switches/frame of %.1f draws/frame (%.0f%% switch) over 60 presents\n",
@@ -9795,6 +10930,47 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 		fprintf(stderr, "    depthless-seg: %.2f segments/frame, %.1f draws/frame over 60 presents\n", n_depthless_seg / 60.0, n_depthless_draws / 60.0);
 		n_pipe_switch = n_pipe_draws = 0; n_depthless_seg = n_depthless_draws = 0;
 	} }
+
+	if (rame_census_on()) {   /* census rame: satu baris per 60 present, jendela sama kedip/pass-count */
+		static unsigned rame_presents;
+		static uint64_t rp_v88[V88_N];
+		static uint64_t rp_mob_g, rp_mob_d, rp_fx_g, rp_fx_d, rp_whole, rp_untag;
+		if (++rame_presents >= 60) {
+			const double f = 60.0;
+			const RameCensus *c = &rame_acc;
+			fprintf(stderr, "    gpu rame-census: win60 seg %.2f/fr seg-draws %.1f/fr presented-seg %.2f presented-draws %.1f max-seg-draws %u indices %.0f/fr | colorless seg %.2f/fr draws %.1f/fr attach %.3f Mpx/fr (presented %.2f seg %.3f Mpx, offscreen %.2f seg %.3f Mpx) mixed-seg %.2f/fr long-run>=8 %.2f/fr draws %.1f/fr split-attach %.3f Mpx/fr | blended %.1f/fr scissor<=%.2f screens/fr kill %.1f/fr kill-blended %.1f/fr kill-smp %.1f/fr kill-scissor<=%.2f fetch %.1f/fr fp-disabled %.1f/fr mask0 %.1f/fr depth-write %.1f/fr depth-always %.1f/fr hud %.1f/fr mob-tag %.1f/fr fx-tag %.1f/fr | fetch-copy %.3f Mpx/fr req %.1f/fr coal %.1f/fr view %.2f MB/fr shadow %.2f MB/fr shadow-reuse %.1f/fr %.2f MB/fr fb-acc %.1f/fr | half mob groups %.2f/fr draws %.1f/fr fx groups %.2f/fr draws %.1f/fr fx-whole-fallback %.1f/fr fx-blocked-untagged %.1f/fr\n",
+			        c->segments / f, c->draws / f, c->presented_segments / f, c->presented_draws / f,
+			        c->max_segment_draws, c->indices / f,
+			        c->colorless_segments / f, c->colorless_draws / f, c->colorless_mpx / f,
+			        c->colorless_presented_segments / f, c->colorless_presented_mpx / f,
+			        c->colorless_offscreen_segments / f, c->colorless_offscreen_mpx / f,
+			        c->mixed_segments / f, c->mixed_long_runs / f, c->mixed_long_run_draws / f,
+			        c->mixed_long_run_mpx / f,
+			        c->blended_draws / f, c->blended_scissor_screens / f,
+			        c->kill_draws / f, c->kill_blended_draws / f, c->kill_smp / f,
+			        c->kill_scissor_screens / f, c->fetch_draws / f, c->fp_disabled_draws / f,
+			        c->mask0_draws / f, c->depth_write_draws / f, c->depth_always_draws / f,
+			        c->hud_draws / f, c->mob_tag_draws / f, c->fx_tag_draws / f,
+			        (v88c[V88_FETCH_PX] - rp_v88[V88_FETCH_PX]) / 1000000.0 / f,
+			        (v88c[V88_FETCH_REQ] - rp_v88[V88_FETCH_REQ]) / f,
+			        (v88c[V88_FETCH_COAL] - rp_v88[V88_FETCH_COAL]) / f,
+			        (v88c[V88_VIEW_BYTES] - rp_v88[V88_VIEW_BYTES]) / 1048576.0 / f,
+			        (v88c[V88_SHADOW_BYTES] - rp_v88[V88_SHADOW_BYTES]) / 1048576.0 / f,
+			        (v88c[V88_SHADOW_REUSE] - rp_v88[V88_SHADOW_REUSE]) / f,
+			        (v88c[V88_SHADOW_REUSE_BYTES] - rp_v88[V88_SHADOW_REUSE_BYTES]) / 1048576.0 / f,
+			        (v88c[V88_FB_ACC] - rp_v88[V88_FB_ACC]) / f,
+			        (half_stats.mob_groups - rp_mob_g) / f, (half_stats.mob_draws - rp_mob_d) / f,
+			        (half_stats.fx_groups - rp_fx_g) / f, (half_stats.fx_draws - rp_fx_d) / f,
+			        (half_stats.fx_whole_fallback - rp_whole) / f,
+			        (half_stats.fx_blocked_untagged - rp_untag) / f);
+			memcpy(rp_v88, v88c, sizeof rp_v88);
+			rp_mob_g = half_stats.mob_groups; rp_mob_d = half_stats.mob_draws;
+			rp_fx_g = half_stats.fx_groups; rp_fx_d = half_stats.fx_draws;
+			rp_whole = half_stats.fx_whole_fallback; rp_untag = half_stats.fx_blocked_untagged;
+			memset(&rame_acc, 0, sizeof rame_acc);
+			rame_presents = 0;
+		}
+	}
 	{	/* Senran v99 mapped counters in session log, one line/5 s (perf CSV has per-second deltas) */
 		static uint64_t mapped_last; static MappedBufferStats mapped_prev; static uint32_t mapped_frames;
 		mapped_frames++;
@@ -9836,12 +11012,37 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 		if (!rs_last) rs_last = rs_now;
 		else if (rs_now - rs_last >= 1000000000ull) {
 			const double f = rs_frames ? rs_frames : 1;
-			fprintf(stderr, "    gpu record: %.1f draws/frame record %.2f ms (bounds %.2f uniform %.2f) issue %.2f ms | issued %.1f pipe %.1f vp %.1f sc %.1f stencil %.1f storage %.1f vu push %.1f same %.1f fu push %.1f same %.1f fsamp bind %.1f same %.1f vsamp bind %.1f same %.1f index %.1f draw %.1f (per frame)\n",
-				rec_stats.draws / f, rec_stats.t_record / 1e3 / f, rec_stats.t_bounds / 1e3 / f, rec_stats.t_uniform / 1e3 / f, rec_stats.t_issue / 1e3 / f,
+			fprintf(stderr, "    gpu record: %.1f draws/frame record %.2f ms (hud %.2f bounds %.2f uniform %.2f) issue %.2f ms | issued %.1f pipe %.1f vp %.1f sc %.1f stencil %.1f storage %.1f vu push %.1f same %.1f fu push %.1f same %.1f fsamp bind %.1f same %.1f vsamp bind %.1f same %.1f index %.1f draw %.1f (per frame)\n",
+				rec_stats.draws / f, rec_stats.t_record / 1e3 / f, rec_stats.t_hud / 1e3 / f, rec_stats.t_bounds / 1e3 / f, rec_stats.t_uniform / 1e3 / f, rec_stats.t_issue / 1e3 / f,
 				rec_stats.issued / f, rec_stats.pipe_bind / f, rec_stats.vp_set / f, rec_stats.sc_set / f, rec_stats.stencil_set / f, rec_stats.storage_bind / f,
 				rec_stats.vu_push / f, rec_stats.vu_same / f, rec_stats.fu_push / f, rec_stats.fu_same / f,
 				rec_stats.fsamp_bind / f, rec_stats.fsamp_same / f, rec_stats.vsamp_bind / f, rec_stats.vsamp_same / f,
 				rec_stats.index_bind / f, rec_stats.draw_calls / f);
+			{ DescCensusSnap dc; desc_census_snapshot(&desc_census, &dc);
+			  static UssePerfStats memo_prev; UssePerfStats up; usse_perf_stats(&up);
+			  fprintf(stderr, "    gpu desc-census: %.1f draws/frame distinct %d layout-switch %.1f/frame same-layout %.1f%% top1 %.1f%% top3 %.1f%% overflow %llu | usse-memo hit %.1f/frame dirty %.2f false-dirty %.2f protect %.2f disarm %llu hash-avoided %.0f KiB/frame verify-fail %llu\n",
+			    dc.draws / f, dc.distinct, dc.switches / f,
+			    dc.draws ? 100.0 * (double)dc.same_prev / (double)dc.draws : 0,
+			    dc.draws ? 100.0 * (double)dc.top_count[0] / (double)dc.draws : 0,
+			    dc.draws ? 100.0 * (double)(dc.top_count[0] + dc.top_count[1] + dc.top_count[2]) / (double)dc.draws : 0,
+			    (unsigned long long)dc.overflow,
+			    (up.memo_hit - memo_prev.memo_hit) / f, (up.memo_dirty - memo_prev.memo_dirty) / f,
+			    (up.memo_false_dirty - memo_prev.memo_false_dirty) / f, (up.memo_protect - memo_prev.memo_protect) / f,
+			    (unsigned long long)(up.memo_disarm - memo_prev.memo_disarm),
+			    (up.memo_avoided_bytes - memo_prev.memo_avoided_bytes) / 1024.0 / f,
+			    (unsigned long long)up.memo_verify_fail);
+			  memo_prev = up; desc_census_reset(&desc_census); }
+			{ /* vc215 perf activation: hud bounds cache + tex hint index +
+			     texture re-checks (texhash_ms attribution), per frame */
+			  static uint64_t bh, bm, be, bf, th, ts, tse, tp;
+			  static uint32_t tb, tc;   /* reset by the gpu-stats block: delta in u32 */
+			  uint64_t h, m, e2, fe; gfx_bounds_stats(&h, &m, &e2, &fe);
+			  fprintf(stderr, "    gpu hudcache: hit %.1f miss %.1f early %.1f fetch %.1f/frame | texidx hit %.1f scan %.1f scan-entries %.1f/frame | tex binds %.1f recheck %.1f pages-hashed %.1f/frame\n",
+			    (h - bh) / f, (m - bm) / f, (e2 - be) / f, (fe - bf) / f,
+			    (n_texidx_hit - th) / f, (n_texidx_scan - ts) / f, (n_texidx_scan_entries - tse) / f,
+			    (uint32_t)(n_tex_binds - tb) / f, (uint32_t)(n_tex_checked - tc) / f, (n_pages_hashed - tp) / f);
+			  bh = h; bm = m; be = e2; bf = fe; th = n_texidx_hit; ts = n_texidx_scan; tse = n_texidx_scan_entries;
+			  tb = n_tex_binds; tc = n_tex_checked; tp = n_pages_hashed; }
 			memset(&rec_stats, 0, sizeof rec_stats); rs_last = rs_now; rs_frames = 0;
 		}
 	}
@@ -9854,7 +11055,7 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 		const uint64_t now = SDL_GetTicksNS();
 		if ((effect_layer_on() || overdraw_on() || od_stats.yuv_uploads || effects_mode() || shadow_mode() || sub3d_mode()) && now - last_log >= 1000000000ull) {
 			const double f = frames ? frames : 1;
-			fprintf(stderr, "    gpu overdraw: effect cfg %.2fx layer-created %ux%u%s, blended-2d %.2f draws %.2f screen/frame, candidate-2d %.2f draws %.2f screen/frame (hud %.2f), moved groups %.2f composites %.2f moved-draws %.2f/frame (%.2f screen/frame), max sum/box %.2f (1x+0.5x needs >=4), bounds-skipped-1x %.2f/frame, yuv gpu uploads %.2f/frame (v156 Pintar engages render>1x; 1x battle effects via Reduced thinning/sub3d)\n",
+			fprintf(stderr, "    gpu overdraw: effect cfg %.2fx layer-created %ux%u%s, blended-2d %.2f draws %.2f screen/frame, candidate-2d %.2f draws %.2f screen/frame (hud %.2f), moved groups %.2f composites %.2f moved-draws %.2f/frame (%.2f screen/frame), max sum/box %.2f (1x+0.5x needs >=4), bounds-skipped-1x %.2f/frame, yuv gpu uploads %.2f/frame (v156 Pintar engages render>1x; 1x battle effects via Reduced half/whole-fallback/sub3d)\n",
 			        effect_scale(), last_mix_w, last_mix_h, last_mix_w ? "" : " (never)",
 			        od_stats.blended_draws / f, od_stats.blended_area / f, od_stats.cand_draws / f, od_stats.cand_area / f, od_stats.cand_hud / f,
 			        od_stats.groups / f, od_stats.composites / f, od_stats.moved_draws / f, od_stats.composite_area / f, od_stats.max_sum_box, od_stats.bounds_skipped_1x / f, od_stats.yuv_uploads / f);
@@ -9879,7 +11080,7 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 			  fx_prev = fx_stats; memcpy(fx_rej_prev, fx_rej, sizeof fx_rej); }
 			if (sub3d_mode()) {
 				static struct { uint64_t groups, draws, ui, fb[SUB3D_R_N], seen, ok, cand, blk[SUB3D_B_N]; } sp;
-				fprintf(stderr, "    gpu sub3d: mode %d (3D %.2fx %ux%u, UI scene-scale) groups %.2f/frame 3d-draws %.1f/frame ui-draws %.1f/frame seen %.2f ok %.2f cand3d %.1f fallback/frame scene %.2f movie %.2f scale %.2f depth %.2f split %.2f light %.2f runs %.2f block %.2f blk/frame vis %.1f stUI %.1f hud %.1f stW %.1f pts %.1f vp %.1f fetch %.1f binds %.1f blend %.1f q %.1f view %.1f last vis %ux%u stride %ux%u gs %d/%d draws %d 3d %d runs %d blk %d why %s movie %d\n",
+				fprintf(stderr, "    gpu sub3d: mode %d (3D %.2fx %ux%u, UI scene-scale) groups %.2f/frame 3d-draws %.1f/frame ui-draws %.1f/frame seen %.2f ok %.2f cand3d %.1f fallback/frame scene %.2f movie %.2f scale %.2f depth %.2f split %.2f light %.2f runs %.2f block %.2f widen %.2f blk/frame vis %.1f stUI %.1f hud %.1f stW %.1f pts %.1f vp %.1f fetch %.1f binds %.1f blend %.1f q %.1f view %.1f last vis %ux%u stride %ux%u gs %d/%d draws %d 3d %d runs %d blk %d why %s movie %d\n",
 				        sub3d_mode(), (double)sub3d_factor(sub3d_mode()), sub_w, sub_h,
 				        (sub3d_stats.groups - sp.groups) / f, (sub3d_stats.draws - sp.draws) / f,
 				        (sub3d_stats.ui_draws - sp.ui) / f,
@@ -9893,6 +11094,7 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 				        (sub3d_stats.fallback[SUB3D_R_LIGHT] - sp.fb[SUB3D_R_LIGHT]) / f,
 				        (sub3d_stats.fallback[SUB3D_R_RUNS] - sp.fb[SUB3D_R_RUNS]) / f,
 				        (sub3d_stats.fallback[SUB3D_R_BLOCK] - sp.fb[SUB3D_R_BLOCK]) / f,
+				        (sub3d_stats.fallback[SUB3D_R_WIDEN] - sp.fb[SUB3D_R_WIDEN]) / f,
 				        (sub3d_stats.blk[SUB3D_B_VIS] - sp.blk[SUB3D_B_VIS]) / f,
 				        (sub3d_stats.blk[SUB3D_B_STENCIL_UI] - sp.blk[SUB3D_B_STENCIL_UI]) / f,
 				        (sub3d_stats.blk[SUB3D_B_HUD] - sp.blk[SUB3D_B_HUD]) / f,
@@ -9983,10 +11185,10 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 				 * Estimates from guest size x scale x kind bytes. */
 				uint64_t tgt_b = 0, view_b = 0, dep_b = 0;
 				for (int i = 0; i < ntargets; i++) { TargetEntry *x = &targets[i]; if (!x->color) continue;
-					uint64_t px = (uint64_t)x->width * x->height * x->sx * x->sy / 4;
+					uint64_t px = (uint64_t)x->width * x->height * x->sx * x->sy / 16;
 					tgt_b += px * kind_bytes(x->kind) * (1 + !!x->fetch_copy + !!x->snap + !!x->mv) + (x->own_depth ? px * 4 : 0) + (x->lo ? (uint64_t)x->width * x->height * kind_bytes(x->kind) : 0); }
 				for (int i = 0; i < nviews; i++) view_b += views[i].bytes;
-				for (int i = 0; i < MAXDEPTHG; i++) { DepthEntry *d = &depthsg[i]; const uint64_t px = (uint64_t)d->w * d->h * d->sx * d->sy / 4; if (d->tex) dep_b += px * 4; if (d->pre_z) dep_b += px * 4; if (d->pre_s) dep_b += px; }   /* v76: depths accounting includes preload scratch */
+				for (int i = 0; i < MAXDEPTHG; i++) { DepthEntry *d = &depthsg[i]; const uint64_t px = (uint64_t)d->w * d->h * d->sx * d->sy / 16; if (d->tex) dep_b += px * 4; if (d->pre_z) dep_b += px * 4; if (d->pre_s) dep_b += px; }   /* v76: depths accounting includes preload scratch */
 				{ /* v44: guest heap slope next to RSS -- heap_top (bump), malloc live/free (bins),
 				   * kernel objects ever made: separates a guest leak from cache/GPU growth. */
 				  extern uint32_t guest_heap_top(void);
@@ -10137,7 +11339,7 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 		} else if (!window_active() && !gfx_soft_shot_due() && format == 0 && present_nosync()) { /* headless default (2026-11-07): the frame stays on the GPU, as it does with a window; RECOMP_GPU_PRESENT_NOSYNC=0 presents through guest memory (a download and a wait per frame) */ }
 		else { sync_why = "(present)"; target_sync_for_cpu(e); }   /* guest memory must hold what the GPU rendered before anything reads it below */
 	}
-	if (hitch_log() || metrics_costs_wanted()) {   /* this frame's first-use work and waits, for display.c's hitch line and the full overlay; then the counters start the next frame (RECOMP_GPU_STATS, if also on, zeroed them above already: run one or the other) */
+	if (hitch_log() || metrics_costs_wanted()) {   /* this frame's first-use work and waits, for display.c's hitch line, the full overlay and the perflog counts; then the counters start the next frame (RECOMP_GPU_STATS, if also on, zeroed them above already: run one or the other). timers_collected records whether the t_* buckets were timed at all: perflog alone snapshots counts with timers off */
 		GfxGpuFrameCosts c = { .draws = __atomic_load_n(&n_gpu_draws, __ATOMIC_RELAXED), .fallback = __atomic_load_n(&n_fallback, __ATOMIC_RELAXED), .shaders = n_shader_builds, .pipes = n_pipe_builds, .tex_uploads = n_tex_uploads, .tex_new = n_tex_new,
 			.tgt_downloads = n_tgt_downloads, .readback_waits = n_readback_waits, .ring_waits = n_ring_waits, .flushes = n_batch_cmd,
 			.t_total = t_total, .t_shader = t_shader, .t_xlate = t_shader_xlate, .t_msl = t_shader_msl, .t_compile = t_shader_compile, .t_pipe = t_pipe_build, .t_texup = t_texup, .t_tgt_download = t_tgt_download,
@@ -10145,6 +11347,7 @@ void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pi
 			.t_setup = t_setup, .t_pipe_get = t_pipe, .t_vbuf = t_vbuf, .t_bind = t_bind, .t_texhash = t_texhash, .t_pass = t_pass, .t_submit = t_submit };
 		for (int i = 0; i < n_fallback_why && i < 4; i++) { c.fb_why[i] = fallback_why[i].why; c.fb_n[i] = fallback_why[i].n; }
 		c.nshaders = (uint32_t)nshaders; c.npipes = (uint32_t)npipelines;
+		c.timers_collected = timing_on() != 0;
 		last_costs = c;
 		__atomic_store_n(&n_gpu_draws, 0, __ATOMIC_RELAXED); __atomic_store_n(&n_fallback, 0, __ATOMIC_RELAXED); n_fallback_why = 0; n_shader_builds = n_vring_wraps = 0; n_tex_uploads = n_tex_bc = 0; n_tex_new = 0; n_batch_cmd = 0;
 		n_pipe_builds = n_tgt_downloads = n_readback_waits = n_ring_waits = 0; n_async_skips = 0;

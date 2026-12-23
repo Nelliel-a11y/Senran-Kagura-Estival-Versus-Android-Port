@@ -237,10 +237,12 @@ typedef struct { uint32_t draws, fallback, shaders, pipes, tex_uploads, tex_new,
 	uint64_t t_total, t_shader, t_xlate, t_msl, t_compile, t_pipe, t_texup, t_tgt_download, t_readback_wait, t_ring_wait, t_vfetch, t_tsync, t_scene_sync, t_vfetch_max, t_map;
 	uint64_t t_setup, t_pipe_get, t_vbuf, t_bind, t_texhash, t_pass, t_submit;   /* (DECKPERF-01) the rest of RECOMP_GPU_STATS' "gpu time" buckets: setup, pipeline lookups, vertex upload, texture binding (its hash), pass, submit */
 	const char *fb_why[4]; uint32_t fb_n[4];   /* why the software-path draws went there (the first four reasons) */
-	uint32_t nshaders, npipes; } GfxGpuFrameCosts;   /* the shader and pipeline tables' sizes so far (each has a fixed capacity) */
+	uint32_t nshaders, npipes;   /* the shader and pipeline tables' sizes so far (each has a fixed capacity) */
+	uint32_t timers_collected; } GfxGpuFrameCosts;   /* the t_* buckets were actually timed this frame; 0: they are zero because per-draw timers were off (perflog alone), not measured zeros */
 void gfx_gpu_last_frame_costs(GfxGpuFrameCosts *out);
 /* the performance log's renderer columns (metrics.c): the frame just presented's draw-path time by step, microseconds, in
- * GFX_PERF_STEP order; 0 on the software backend or while nothing collects the costs. Returns the count filled. */
+ * GFX_PERF_STEP order; 0 on the software backend, while nothing collects the costs, or when that frame's per-draw timers
+ * did not run (perflog alone: the step columns are -1, not collected). Returns the count filled. */
 enum { GFX_PERF_TOTAL, GFX_PERF_SETUP, GFX_PERF_VFETCH, GFX_PERF_SHADER, GFX_PERF_PIPE, GFX_PERF_VBUF, GFX_PERF_BIND, GFX_PERF_TEXHASH, GFX_PERF_TEXUP,
        GFX_PERF_SCENE_SYNC, GFX_PERF_PASS, GFX_PERF_SUBMIT, GFX_PERF_STEPS };
 int gfx_gpu_perf_steps(uint64_t *us, int n);
@@ -261,6 +263,13 @@ void gfx_soft_use_interp(void);   /* the software path on the shader interpreter
 /* gfx_soft.c's vertex-attribute-fetch/pack (§1.11), shared with gfx_gpu.c: see its definition */
 void gfx_fetch_vertex_pa(const GfxDraw *d, const UsseVertexLayout *vl, uint32_t ix, UsseInst *inst);
 int gfx_draw_clip_bounds(const GfxDraw *d, int samples, float out[6]);
+/* HUD verdict variant: 1 full bounds, 0 no bounds, 2 proven not-HUD early
+ * (a sampled w outside [0.999,1.001] when w_early, or y extent >= 2.2);
+ * partial bounds are never served to full-bounds callers. */
+int gfx_draw_clip_bounds_hud(const GfxDraw *d, int samples, float out[6], int w_early);
+/* clip-bounds cache counters (cumulative): hit / miss / early-exit miss /
+ * sampled vertices actually fetched into PA (raw-key: 0 on a hit) */
+void gfx_bounds_stats(uint64_t *hit, uint64_t *miss, uint64_t *early, uint64_t *fetch);
 /* the same extent over EVERY vertex of a draw of up to GFX_BOUNDS_MAX indices, in three steps so the vertex program runs can
  * go to another thread: prepare (render thread: the program, its secondary, each distinct vertex's PA words copied; 0 can't,
  * 1 run it, 2 the cached result is ready), run (any thread, the job's own copies only), result (render thread: caches it;

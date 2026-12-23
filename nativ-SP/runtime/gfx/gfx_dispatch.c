@@ -10,6 +10,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <sys/prctl.h>
+#endif
 #include "rt.h"
 #include "gfx.h"
 #include "gfx_coverage.h"
@@ -17,6 +20,7 @@
 #include "metrics.h"
 #include "platform.h"
 #include "thread_place.h" /* Senran v10: aq_worker on its own big core */
+#include "chain_stats.h" /* vc215-fix2: drain/batch waits, GPU-vs-CPU evidence */
 
 static uint64_t now_us(void) { return plat_now_us(); }   /* metrics.c: each entry point's own wall-clock cost */
 
@@ -277,8 +281,25 @@ static int aq_on(void) {
 		on = (e && *e ? *e != '0' : !(h && *h && *h != '0')) && gpu_backend(); if (on) fprintf(stderr, "    gfx: draws translated on a worker thread (RECOMP_GFX_ASYNC)\n"); }
 	return on;
 }
+/* vc215-fix2 chain stats (chain_stats.h): collected only while metrics
+ * collect (perf-log/HUD session), reported every 300 presents below. */
+static ChainStats chain_st; static pthread_mutex_t chain_m = PTHREAD_MUTEX_INITIALIZER;
+static void chain_note_drain(uint64_t depth, int waited, uint64_t wait_us) {
+	pthread_mutex_lock(&chain_m); chain_drain(&chain_st, depth, waited, wait_us); pthread_mutex_unlock(&chain_m);
+}
+static void chain_note_batch(uint64_t ops, uint64_t hold_us) {
+	pthread_mutex_lock(&chain_m); chain_batch(&chain_st, ops, hold_us); pthread_mutex_unlock(&chain_m);
+}
+static void chain_report(uint64_t frames) {
+	char line[256]; ChainStats s;
+	pthread_mutex_lock(&chain_m); s = chain_st; memset(&chain_st, 0, sizeof chain_st); pthread_mutex_unlock(&chain_m);
+	if (chain_format(&s, frames, line, sizeof line)) fprintf(stderr, "    %s\n", line);
+}
 static void *aq_worker(void *arg) {
 	(void)arg; aq_is_worker = 1; thread_place_aq();
+#ifdef __ANDROID__
+	prctl(PR_SET_NAME, "aq_worker", 0, 0, 0);   /* ADPF: PerfHint.java finds it by this /proc comm name */
+#endif
 	{ extern void waitstats_name(const char *n); waitstats_name("gfx_draw_worker"); }
 	for (;;) {
 		pthread_mutex_lock(&aq_m);
@@ -287,10 +308,12 @@ static void *aq_worker(void *arg) {
 		const uint64_t h = aq_head;
 		pthread_mutex_unlock(&aq_m);
 		const int m = metrics_on(); const uint64_t t0 = m ? now_us() : 0;
+		const uint64_t t_start = t;
 		gfx_lock_take_raw(); gfx_host_depth++;
+		const uint64_t hold0 = m ? now_us() : 0;   /* chain: lock-held span only, not the wait for it */
 		for (; t < h; t++) { const AqItem *it = &aq[t % AQ_N]; switch (it->op) { case 0: draw_body(&it->u.d); if (m) metrics_add_draw(); break; case 1: begin_body(&it->u.t); if (m) metrics_add_scene(); break; case 2: end_body(); break; default: kick_body(&it->u.k); } __atomic_store_n(&aq_tail, t + 1, __ATOMIC_RELEASE); }
 		gfx_host_depth--; gfx_lock_give();
-		if (m) metrics_add_render(now_us() - t0);
+		if (m) { uint64_t now = now_us(); metrics_add_render(now - t0); chain_note_batch(h - t_start, now - hold0); }
 		pthread_mutex_lock(&aq_m); pthread_cond_broadcast(&aq_done); pthread_mutex_unlock(&aq_m);
 	}
 	return 0;
@@ -327,12 +350,17 @@ static void aq_stats_report(uint64_t frames) {
 }
 static void aq_drain(void) {   /* the draws queued so far (by any thread) done; not from the worker, not under the lock */
 	if (!__atomic_load_n(&aq_started, __ATOMIC_ACQUIRE) || aq_is_worker) return;
-	const int st = aq_stats_on(); const uint64_t t0 = st ? now_us() : 0; int waited = 0;
+	const int st = aq_stats_on(), cm = metrics_on();
+	uint64_t t0 = 0; int waited = 0;
 	pthread_mutex_lock(&aq_m);
 	const uint64_t want = aq_head;
+	const uint64_t depth = want - __atomic_load_n(&aq_tail, __ATOMIC_ACQUIRE);
+	if (depth && (st || cm)) t0 = now_us();
 	while (__atomic_load_n(&aq_tail, __ATOMIC_ACQUIRE) < want) { waited = 1; if (aq_sleeping) pthread_cond_signal(&aq_work); pthread_cond_wait(&aq_done, &aq_m); }
 	pthread_mutex_unlock(&aq_m);
-	if (st) aq_stat(aq_why, waited, waited ? now_us() - t0 : 0);
+	const uint64_t wait_us = waited && t0 ? now_us() - t0 : 0;
+	if (st) aq_stat(aq_why, waited, wait_us);
+	if (cm) chain_note_drain(depth, waited, wait_us);
 }
 static pthread_once_t aq_once = PTHREAD_ONCE_INIT;   /* the worker, started by the first queued op */
 static int aq_scenes_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("RECOMP_GFX_ASYNC_SCENES"); on = !(e && *e == '0'); } return on; }
@@ -371,6 +399,7 @@ void (*gfx_kick_done_hook)(void);   /* gpu.c's completion counter bump, after he
 int gfx_gpu_vis_defer(const uint32_t *addr, const uint32_t *val, int n); int gfx_gpu_vis_deferred(void); void gfx_gpu_vis_flush(int wait);
 static void *vis_poller(void *arg) {
 	(void)arg;
+	thread_place_little_2big("vis poller");   /* vc215: created by aq_worker, inherited its big core; 250 us poll loop belongs on little cores (dynamic 2-big only) */
 	for (;;) { plat_sleep_ns(250000); if (gfx_gpu_vis_deferred()) LOCKED(gfx_gpu_vis_flush(0)); }
 	return 0;
 }
@@ -447,6 +476,7 @@ void gfx_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pitch,
 	int m = metrics_on(); uint64_t t0 = m ? now_us() : 0;
 	presented++;
 	if (aq_stats_on() && presented % 300 == 0) aq_stats_report(300);
+	if (metrics_on() && presented % 300 == 0) chain_report(300);   /* vc215-fix2 */
 	if (null_backend()) {
 		static uint64_t wall0; if (!wall0) wall0 = now_us();
 		if (presented % 300 == 0)
