@@ -38,6 +38,7 @@ static int dialog_open[DLG_N];
 DIALOG(DLG_TROPHY, trophy_dlg)
 DIALOG(DLG_NETCHECK, net_dlg_base)
 extern void repatch_wireless_cpu_signal(void);   /* v148 repatch.h */
+__attribute__((weak)) extern int repatch_dlc_evd_alias(const char *fs_root, const char *id);   /* v191 repatch.h DLC tahap B */
 static void h_net_dlg_init(Cpu *c) {
 	fprintf(stderr, "    freebattle wireless cpu: sceNetCheckDialogInit param words %u %u %u %u (v148)\n",
 	        A0 ? RD32(A0 + 76) : 0, A0 ? RD32(A0 + 80) : 0,
@@ -213,6 +214,8 @@ static void h_drm_open(Cpu *c) {   /* (SceAppUtilDrmAddcontId *, mount point): l
 	pthread_mutex_unlock(&said_lock);
 	if (owned < 0) {
 		owned = !none && addcont_installed_as(getenv("RECOMP_FS") ? getenv("RECOMP_FS") : "fs", id, strlen(id), folder, sizeof folder);
+		if (!owned && !none && repatch_dlc_evd_alias)
+			owned = repatch_dlc_evd_alias(getenv("RECOMP_FS") ? getenv("RECOMP_FS") : "fs", id);
 		pthread_mutex_lock(&said_lock);
 		if (slot < 0 && ncache < 2048) { slot = ncache++; memcpy(cache[slot].id, id, 18); cache[slot].said = 0; }
 		if (slot >= 0) { cache[slot].owned = owned; cache[slot].at = now; memcpy(cache[slot].folder, folder, sizeof folder); seen = cache[slot].said; cache[slot].said = 1; }

@@ -92,6 +92,8 @@ public class SetupActivity extends Activity {
     private static final int PICK_MOD = 15;      // v117: mod .zip milik pemain (MODS)
     private static final int PICK_ADDON_ZIP = 16; // v119: update/DLC .zip (app/patch/addcont)
     private static final int PICK_ADDON_ZIP_WORK = 17; // v164: work.bin untuk zip PFS terenkripsi
+    private static final int SAVE_SETTINGS_BACKUP = 18; // save setting APK (tanpa mod)
+    private static final int PICK_SETTINGS_BACKUP = 19; // restore setting APK (tanpa mod)
     private PkgImporter.Kind pendingAddonKind;
     private Uri pendingAddonPkg;
     private Uri pendingAddonZip;   // v164: zip PFS menunggu work.bin
@@ -181,19 +183,22 @@ public class SetupActivity extends Activity {
                 t("3. Import dan dekripsi", "3. Import and decrypt"));
     }
     /* Judul kartu/panel mengikuti bahasa UI (dulu selalu Inggris). */
-    /* Urutan menu launcher v185 (Nelliel 2026-12-20 16:26): MAIN,
-     * lalu GRAFIK..SISTEM. Shortcut FREE BATTLE di tampilan awal
-     * DIHAPUS; Free Battle cukup dari Nirkabel di dalam game, jadi
-     * skip logo/preload/cover shortcut tidak dipakai lagi. */
+    /* Urutan menu launcher v197 (UI saja, key/nilai/preset tidak berubah):
+     * MAIN, GRAFIK, PERFORMA, TAMPILAN, MODS, KONTROL, BAHASA, DRIVER,
+     * SISTEM. DRIVER kembali jadi menu utama (v194-v196 sempat jadi satu
+     * baris di SISTEM); panel/fungsi driver sama persis, baris SISTEM-nya
+     * dihapus supaya tidak dobel. Shortcut FREE BATTLE tetap tidak ada;
+     * Free Battle cukup dari Nirkabel di dalam game. */
     private String menuTitle(int i) {
         switch (i) {
             case 0: return t("MAIN", "PLAY");
             case 1: return t("GRAFIK", "GRAPHICS");
             case 2: return t("PERFORMA", "PERFORMANCE");
             case 3: return t("TAMPILAN", "DISPLAY");
-            case 4: return t("KONTROL", "CONTROLS");
-            case 5: return t("BAHASA", "LANGUAGE");
-            case 6: return "DRIVER";
+            case 4: return "MODS";
+            case 5: return t("KONTROL", "CONTROLS");
+            case 6: return t("BAHASA", "LANGUAGE");
+            case 7: return "DRIVER";
             default: return t("SISTEM", "SYSTEM");
         }
     }
@@ -322,10 +327,20 @@ public class SetupActivity extends Activity {
      * saved values and preset writes; only the row is gone. */
     private static final java.util.Set<String> HIDDEN_SETTINGS = new java.util.HashSet<>(java.util.Arrays.asList(
             "fullscreen", "osd", "effect_scale", "shadow_filter", "lean_present", "post_fast", "present_pacing",
+            "aspect",   /* v189: Baris Pas/Regang/Isi dobel dengan Hor+; baris dihapus, nilai dipaksa Pas (migrateAspectFit), pilihan layar tunggal = aspect_ratio Hor+ */
             "hud_layout", "present_mode",   /* v110: 4 Smart Enhance sliders visible again */
             "hud_scale_w", "hud_scale_h", "hud_opacity", "hud_background", "hud_bg_opacity", "hud_x", "hud_y",
             "osb_layout_preset", "osb_edit", "pad_device", "shoulder_buttons", "touch_cursor_speed",
-            "gyro", "gyro_pose", "gyro_sens", "camera", "camera_device", "controller_layout"));
+            "gyro", "gyro_pose", "gyro_sens", "camera", "camera_device", "controller_layout",
+            /* v194 baris katalog duplikat pintu launcher lain (nilai/key
+             * tetap, hanya barisnya disembunyikan): Efek/Bayangan/Render 3D
+             * = baris GRAFIK, cheat_* = dialog Cheat di TAMPILAN,
+             * dlc_patch_costume = toggle di SISTEM dekat Update/DLC,
+             * miyabi_body_* = pilihan badan di MODS > Karakter > Ikaruga
+             * (dulu label mentah miyabi_body_* di tab Game). */
+            "effects_mode", "shadow_mode", "sub3d_scale", "mob_low", "mob_low_pct",   /* vc217: mob_low legacy sinkron slider Resolusi mob + persen outline lama, keduanya tidak ditampilkan */
+            "cheat_hp", "cheat_sp", "cheat_zeni", "dlc_patch_costume",
+            "miyabi_body_normal", "miyabi_body_transform", "yoruichi_body"));
     /* v120: tema launcher sakura emas/merah dari tekstur kiriman Nelliel
      * (assets/launcher/plate_*.png, mockup Miyabi kanan): panel arang
      * hangat, tepi emas, pill terpilih emas, aksen merah crimson.
@@ -356,7 +371,7 @@ public class SetupActivity extends Activity {
                 GradientDrawable.Orientation.TL_BR,
                 selected ? new int[] {Color.rgb(240, 210, 122), Color.rgb(196, 148, 58)}
                          : new int[] {Color.rgb(62, 55, 51), Color.rgb(44, 39, 37)});
-        bg.setCornerRadius(999 * density);
+        bg.setCornerRadius(8 * density);   /* v195 segmented kotak seperti gambar, warna Senran */
         bg.setStroke(Math.max(1, Math.round(density)),
                 selected ? Color.rgb(255, 236, 180) : PLATE_EDGE);
         return bg;
@@ -421,8 +436,20 @@ public class SetupActivity extends Activity {
         h.setTextSize(12);
         h.setLetterSpacing(0.12f);
         h.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-        h.setTextColor(GOLD);
-        h.setPadding(Math.round(4 * density), Math.round(12 * density), 0, Math.round(4 * density));
+        h.setTextColor(INK);
+        /* v195: pill grup merah Senran seperti "Picture & screen" */
+        GradientDrawable pill = new GradientDrawable();
+        pill.setColor(CRIMSON);
+        pill.setCornerRadius(8 * density);
+        pill.setStroke(Math.max(1, Math.round(density)), PLATE_EDGE);
+        h.setBackground(pill);
+        h.setPadding(Math.round(12 * density), Math.round(6 * density),
+                Math.round(12 * density), Math.round(6 * density));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, Math.round(14 * density), 0, Math.round(6 * density));
+        h.setLayoutParams(lp);
         return h;
     }
 
@@ -502,7 +529,8 @@ public class SetupActivity extends Activity {
         fs = new File(ext != null ? ext : getFilesDir(), "fs");
         drivers = new DriverStore(this);
         settingsStore = new SettingsStore(this);
-        settingsStore.migrateTextureBudgetV156(this);   /* v156 baseline texture 512 (Lowest tetap 256) */
+        settingsStore.migrateTextureBudgetV156(this);   /* migrasi v156 pensiun: default texture 256 semua perangkat, nilai tersimpan dihormati */
+        settingsStore.migrateAspectFit();   /* v189: gambar selalu Pas, pilihan layar tunggal Hor+ */
         refreshFpsLabelCache();
         idPatch = new IdPatch(fs,
                 () -> getAssets().open("id-patch/manifest.json"),
@@ -950,7 +978,7 @@ public class SetupActivity extends Activity {
             java.util.List<PanelRow> rows = new ArrayList<>();
             /* Preset hanya di PERFORMA (tidak diduplikasi di Grafik). */
             boolean forcing = "maksimal".equals(presetValue()) || "vita3k".equals(presetValue());
-            rows.add(new PanelRow("Render", renderLabel()
+            rows.add(new PanelRow(t("Resolusi", "Resolution"), renderLabel()
                     + (forcing ? t(" (ditimpa preset)", " (overridden by preset)") : ""),
                     this::showRenderSettings));
             rows.add(new PanelRow(t("Efek", "Effects"), effectsLabel()
@@ -959,18 +987,15 @@ public class SetupActivity extends Activity {
             rows.add(new PanelRow(t("Bayangan", "Shadow"), shadowLabel()
                     + (forcing ? t(" (ditimpa preset)", " (overridden by preset)") : ""),
                     this::showShadowSettings));
-            rows.add(new PanelRow(t("Render 3D", "3D render"), sub3dLabel()
+            rows.add(new PanelRow(t("Render 3D (menu tetap)", "Render 3D (menus unchanged)"), sub3dLabel()
                     + (forcing ? t(" (ditimpa preset)", " (overridden by preset)") : ""),
                     this::showSub3dSettings));
-            rows.add(new PanelRow(t("Semua setting Display", "All Display settings"), t("Smart Enhance dll.", "Smart Enhance etc."),
-                    () -> showTabSettings("Display")));
-            return new Panel("02", menuTitle(1),
-                    t("Render, efek, dan bayangan. Preset ada di PERFORMA; Maksimal/Vita3K-like menimpa Render, Efek, dan Bayangan; "
-                            + "Lowest hanya menulis default sekali lalu tiap item bisa diubah satu-satu. "
-                            + "Perubahan berlaku mulai Main berikutnya.",
-                      "Render, effects, and shadow. The preset lives in PERFORMANCE; Maximum/Vita3K-like override Render, Effects, and Shadow; "
-                            + "Lowest only writes defaults once, then each item is individually adjustable. "
-                            + "Changes apply from the next Play."), 2, rows);
+            /* v194: pintu "Semua setting Tampilan" (tab Display) dihapus
+             * dari sini -- tab yang sama satu-satunya dari TAMPILAN, tidak
+             * diduplikasi di GRAFIK. */
+            return new Panel(menuTitle(1),
+                    t("Preset ada di PERFORMA. Maksimal memakai resolusi 2x dan menimpa pilihan ini. Berlaku Main berikutnya.",
+                      "The preset is in PERFORMANCE. Maximum uses 2x resolution and overrides these choices. Applies next Play."), 1, rows);
         });
     }
 
@@ -979,14 +1004,12 @@ public class SetupActivity extends Activity {
         menu.openPanel(() -> {
             java.util.List<PanelRow> rows = new ArrayList<>();
             rows.add(new PanelRow("Preset", presetLabel(), this::showPresetSettings));
-            rows.add(new PanelRow(t("HUD performa", "Performance HUD"), hudLabel(), this::showHudSettings));
-            rows.add(new PanelRow(t("Semua setting Performance", "All Performance settings"), t("Sama seperti dalam game", "Same as in game"),
+            rows.add(new PanelRow(t("Tampilkan info performa", "Show performance info"), hudLabel(), this::showHudSettings));
+            rows.add(new PanelRow(t("Semua setting performa", "All performance settings"), t("Sama seperti dalam game", "Same as in game"),
                     () -> showTabSettings("Performance")));
-            return new Panel("03", menuTitle(2),
-                    t("Preset performa dan HUD. Pilihan HUD di dalam game tetap menang "
-                            + "atas default launcher.",
-                      "Performance preset and HUD. The in-game HUD choice still wins "
-                            + "over the launcher default."), 3, rows);
+            return new Panel(menuTitle(2),
+                    t("Pilihan info performa dalam game menang atas launcher.",
+                      "The in-game performance info choice wins over the launcher."), 2, rows);
         });
     }
 
@@ -994,19 +1017,16 @@ public class SetupActivity extends Activity {
         if (busy) return;
         menu.openPanel(() -> {
             java.util.List<PanelRow> rows = new ArrayList<>();
-            rows.add(new PanelRow(t("Layar", "Screen"), aspectLabel(), this::showAspectSettings));
-            rows.add(new PanelRow("Smart Enhance + Display", t("Sama seperti dalam game", "Same as in game"),
+            rows.add(new PanelRow(t("Lebar layar", "Screen width"), aspectLabel(), this::showAspectSettings));
+            rows.add(new PanelRow(t("Semua setting tampilan", "All display settings"), t("Filter layar dll.", "Screen filter etc."),
                     () -> showTabSettings("Display")));
-            rows.add(new PanelRow(t("Setting Game", "Game settings"), t("Frame rate, bahasa, volume", "Frame rate, language, volume"),
-                    () -> showTabSettings("Game")));
             rows.add(new PanelRow("Cheat", cheatsLabel(), this::showCheatsSettings));
-            rows.add(new PanelRow("MODS", modsLabel(), this::showModsSettings));   /* v117: tepat sesudah Cheat */
-            /* v185: FREE BATTLE launcher dihapus, cukup Nirkabel in-game */
-            return new Panel("04", menuTitle(3),
-                    t("Rasio layar (Asli 16:9 atau Fullscreen Hor+) dan Smart Enhance "
-                            + "filter layar.",
-                      "Screen ratio (Original 16:9 or Fullscreen Hor+) and the Smart Enhance "
-                            + "screen filter."), 4, rows);
+            /* v194: "Setting game" (tab Game) hanya dari SISTEM dan MODS
+             * jadi menu utama, jadi dua pintu duplikat itu dihapus dari
+             * TAMPILAN. FREE BATTLE launcher tetap tidak ada (Nirkabel). */
+            return new Panel(menuTitle(3),
+                    t("Gambar selalu Pas: tidak diregang, tidak dipotong.",
+                      "Picture always Fit: never stretched, never cropped."), 3, rows);
         });
     }
 
@@ -1022,7 +1042,7 @@ public class SetupActivity extends Activity {
                 + "Tenshin = L\nAerial = R, lalu Circle (delay macro)\nFrantic = R, lalu Triangle (delay macro)\nBlock = R\n"
                 + "Lock = D-pad atas\nLimit = D-pad bawah\nD-pad = arah Vita\n\n"
                 + "Joystick kiri melayang: sentuh dan geser sisi kiri untuk bergerak. "
-                + "Kamera: geser di mana pun yang bebas di layar penuh (tombol dan joystick kiri tetap prioritas; setting Area kamera). Ketukan singkat di layar = sentuhan "
+                + "Kamera: geser di mana pun yang bebas di layar penuh (tombol dan joystick kiri tetap prioritas; setting Area geser kamera). Ketukan singkat di layar = sentuhan "
                 + "layar Vita untuk menu. Select/Start di bawah tengah, tombol menu di antara "
                 + "keduanya.\n\n"
                 + "Daftar ini bisa dibuka lagi kapan saja di KONTROL -> Tombol Mobile.",
@@ -1032,7 +1052,7 @@ public class SetupActivity extends Activity {
                 + "Tenshin = L\nAerial = R, then Circle (macro delay)\nFrantic = R, then Triangle (macro delay)\nBlock = R\n"
                 + "Lock = D-pad up\nLimit = D-pad down\nD-pad = Vita directions\n\n"
                 + "Floating left joystick: touch and drag on the left to move. "
-                + "Camera: swipe anywhere free on the full screen (buttons and the left joystick keep priority; Camera area setting). A short tap is a Vita touchscreen "
+                + "Camera: swipe anywhere free on the full screen (buttons and the left joystick keep priority; Camera swipe area setting). A short tap is a Vita touchscreen "
                 + "tap for menus. Select/Start are bottom-centre, menu button between them.\n\n"
                 + "Reopen this any time in CONTROLS -> Control mobile.");
         return base + macroLegendText();
@@ -1045,10 +1065,10 @@ public class SetupActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         sb.append(t("\n\nMacro: satu tombol menekan beberapa tombol Vita sekaligus. "
                 + "Macro bawaan: Skill 1 = L+Square, Skill 2 = L+Triangle, "
-                + "Secret = L+Circle, Tenshin = L, Aerial = R lalu Circle, Frantic = R lalu Triangle (jeda langkahnya setting Delay langkah macro, bawaan 0,3 dtk).",
+                + "Secret = L+Circle, Tenshin = L, Aerial = R lalu Circle, Frantic = R lalu Triangle (jeda langkahnya setting Jeda macro, bawaan 0,3 dtk).",
                 "\n\nMacros: one button presses several Vita buttons at once. "
                 + "Built-in macros: Skill 1 = L+Square, Skill 2 = L+Triangle, "
-                + "Secret = L+Circle, Tenshin = L, Aerial = R then Circle, Frantic = R then Triangle (step gap is the Macro step delay setting, default 0.3 s)."));
+                + "Secret = L+Circle, Tenshin = L, Aerial = R then Circle, Frantic = R then Triangle (step gap is the Macro delay setting, default 0.3 s)."));
         boolean any = false;
         if (settingsStore != null) {
             for (String mode : new String[] {"mobile", "macro"}) {
@@ -1064,11 +1084,11 @@ public class SetupActivity extends Activity {
             }
         }
         if (!any) sb.append(t("\nBelum ada macro kustom. Buat/ubah di KONTROL -> "
-                + "Semua setting Controls -> Macro kustom (maksimal 8 per mode): "
+                + "Semua setting kontrol -> Macro kustom (maksimal 8 per mode): "
                 + "pilih kombinasi tombol Vita yang ditekan bersamaan, lalu atur "
                 + "label, posisi, dan ukurannya.",
                 "\nNo custom macros yet. Create/edit them in CONTROLS -> "
-                + "All Controls settings -> Custom macros (up to 8 per mode): "
+                + "All control settings -> Custom macros (up to 8 per mode): "
                 + "pick the Vita buttons pressed together, then set label, "
                 + "position and size."));
         return sb.toString();
@@ -1117,16 +1137,15 @@ public class SetupActivity extends Activity {
             rows.add(new PanelRow(t("Tombol Mobile", "Control mobile"),
                     t("Attack=Square, Jump=X, Skill=L+...", "Attack=Square, Jump=X, Skill=L+..."),
                     () -> showControlLegend(false)));
-            rows.add(new PanelRow(t("Macro kustom", "Custom macros"), macroSummaryLabel(),
+            /* v194: "Macro kustom" dan "Semua setting Kontrol" dulu dua
+             * baris ke tab Controls yang sama (editor macro di atasnya);
+             * digabung satu pintu. */
+            rows.add(new PanelRow(t("Macro kustom + semua setting kontrol", "Custom macros + all control settings"),
+                    macroSummaryLabel(),
                     () -> showTabSettings("Controls")));
-            rows.add(new PanelRow(t("Semua setting Controls", "All Controls settings"),
-                    t("Sama seperti dalam game", "Same as in game"),
-                    () -> showTabSettings("Controls")));
-            return new Panel("05", menuTitle(4),
-                    t("Mode Emulator / Macro / Mobile, macro kustom, Vita touchscreen, "
-                            + "dan reset posisi/ukuran tombol.",
-                      "Emulator / Macro / Mobile modes, custom macros, Vita touchscreen, "
-                            + "and button position/size reset."), 5, rows);
+            return new Panel(menuTitle(5),
+                    t("Mode tombol, macro, dan touchscreen Vita.",
+                      "Button modes, macros, and Vita touchscreen."), 5, rows);
         });
     }
 
@@ -1177,12 +1196,12 @@ public class SetupActivity extends Activity {
             java.util.List<PanelRow> rows = new ArrayList<>();
             /* Bahasa UI launcher dulu (instan, tersimpan, tanpa patch),
              * lalu bahasa teks game (patch) -- dua pilihan terpisah. */
-            rows.add(new PanelRow(t("Bahasa UI launcher: Indonesia",
-                            "Launcher UI language: Indonesia"),
+            rows.add(new PanelRow(t("Bahasa launcher: Indonesia",
+                            "Launcher language: Indonesia"),
                     !uiEnglish() ? t("Aktif sekarang", "Active now") : t("Pilih", "Select"),
                     () -> setUiLanguage(false)));
-            rows.add(new PanelRow(t("Bahasa UI launcher: English",
-                            "Launcher UI language: English"),
+            rows.add(new PanelRow(t("Bahasa launcher: English",
+                            "Launcher language: English"),
                     uiEnglish() ? t("Aktif sekarang", "Active now") : t("Pilih", "Select"),
                     () -> setUiLanguage(true)));
             rows.add(new PanelRow(t("Teks game: Bahasa Indonesia", "Game text: Indonesian"),
@@ -1194,8 +1213,21 @@ public class SetupActivity extends Activity {
                     !languageAppliedCache ? t("Aktif sekarang", "Active now")
                             : t("File game asli", "Original game files"),
                     () -> { menu.closePanel(); chooseLanguage(false); }));
-            return new Panel("06", menuTitle(5),
-                    t("UI launcher dan teks game terpisah. ", "Launcher UI and game text are separate. ")
+            /* v194: menu_lang (bahasa menu setting dalam game) di panel
+             * BAHASA ini dan di tab Game; tab Help dihapus. Key/nilai sama,
+             * editor pilihan yang sama (editSetting). Reset semua setting
+             * (dulu tombol di tab Help) juga di sini, jadi pintu Help
+             * launcher bisa dihapus tanpa menghilangkan fungsi. */
+            SettingsStore.Def menuLang = SettingsStore.def("menu_lang");
+            if (menuLang != null && settingsStore != null)
+                rows.add(new PanelRow(settingLabel("menu_lang"),
+                        settingValueLabel(menuLang),
+                        () -> editSetting(menuLang, null)));
+            rows.add(new PanelRow(t("Reset semua setting", "Reset all settings"),
+                    t("Ke default", "To defaults"),
+                    this::confirmResetAllSettings));
+            return new Panel(menuTitle(6),
+                    t("Bahasa launcher dan teks game terpisah. ", "Launcher language and game text are separate. ")
                             + languageDetailLabel(), 6, rows);
         });
     }
@@ -1331,87 +1363,99 @@ public class SetupActivity extends Activity {
 
     private String settingLabel(String key) {
         switch (key) {
-            case "render_scale": return t("Skala render", "Render scale");
-            case "render_scale_mode": return t("Mode render", "Render mode");
-            case "effect_scale": return t("Skala layer efek", "Effect-layer scale");
-            case "lean_present": return t("Present ringan (lewati CAS)", "Lean present (skip CAS)");
-            case "post_fast": return t("Post cepat (CAS di resolusi render)", "Fast post (CAS at render res)");
-            case "mapped_cache": return t("Cache mapped eksperimental", "Experimental mapped cache");
-            case "present_pacing": return t("Pacing present anti-flicker", "Anti-flicker present pacing");
-            case "framegen": return t("Frame generation", "Frame generation");
-            case "aspect": return t("Penyesuaian gambar", "Picture fit");
-            case "aspect_ratio": return t("Widescreen Hor+ (rasio layar)", "Widescreen Hor+ (screen ratio)");
-            case "hud_layout": return t("Layout HUD game (tersimpan)", "Game HUD layout (saved)");
-            case "present_mode": return t("Mode presentasi frame", "Frame presentation mode");
-            case "post_aa": return t("Anti-aliasing", "Anti-aliasing");
-            case "sharpen": return t("Penajaman gambar (sharpen)", "Image sharpening");
-            case "smart_enhance": return t("Smart Enhance", "Smart Enhance");
-            case "smart_mode": return t("Mode Smart Enhance", "Smart Enhance mode");
-            case "smart_sat": return t("Saturasi %", "Saturation %");
-            case "smart_sharp": return t("Ketajaman %", "Sharpness %");
-            case "smart_contrast": return t("Kontras %", "Contrast %");
-            case "smart_bright": return t("Kecerahan %", "Brightness %");
-            case "anisotropy": return t("Filter tekstur miring (anisotropic)", "Texture filtering (anisotropic)");
+            case "render_scale": return t("Resolusi", "Resolution");
+            case "render_scale_mode": return t("Mode resolusi", "Resolution mode");
+            case "effect_scale": return t("Ukuran efek", "Effect size");
+            case "lean_present": return t("Penyelesaian gambar ringan", "Light picture finish");
+            case "post_fast": return t("Penyelesaian gambar cepat", "Fast picture finish");
+            case "mapped_cache": return t("Cache mapped", "Cache mapped");
+            case "dlc_patch_costume": return t("Kostum DLC patch", "Patch DLC costumes");
+            case "present_pacing": return t("Anti-kedip", "Anti-flicker");
+            case "framegen": return t("Framegen", "Framegen");
+            case "aspect": return t("Gambar", "Picture");
+            case "aspect_ratio": return t("Lebar layar", "Screen width");
+            case "hud_layout": return t("Layout info game", "Game info layout");
+            case "fullscreen": return t("Layar penuh", "Full screen");
+            case "present_mode": return t("Presentasi", "Presentation");
+            case "post_aa": return t("Penghalus tepi", "Edge smoothing");
+            case "sharpen": return t("Penajaman", "Sharpening");
+            case "smart_enhance": return t("Filter layar", "Screen filter");
+            case "smart_mode": return t("Mode warna & ketajaman", "Colour & sharpness mode");
+            case "smart_sat": return t("Saturasi (warna)", "Saturation (colour)");
+            case "smart_sharp": return t("Ketajaman", "Sharpness");
+            case "smart_contrast": return t("Kontras", "Contrast");
+            case "smart_bright": return t("Kecerahan", "Brightness");
+            case "anisotropy": return t("Filter tekstur", "Texture filtering");
             case "effects_mode": return t("Efek", "Effects");
             case "shadow_mode": return t("Bayangan", "Shadow");
-            case "sub3d_scale": return t("Render 3D", "3D render scale");
+            case "sub3d_scale": return t("Render 3D (menu tetap)", "Render 3D (menus unchanged)");
             case "shadow_filter": return t("Tepi bayangan", "Shadow edges");
-            case "texture_budget_mb": return t("Anggaran cache tekstur", "Texture cache budget");
-            case "thread_mode": return t("Penempatan thread", "Thread placement");
-            case "frame_rate": return t("Frame rate / Native 45/60", "Frame rate / Native 45/60");
-            case "game_lang": return t("Bahasa game (sistem Vita)", "Game language (Vita system)");
+            case "texture_budget_mb": return t("Ukuran cache tekstur", "Texture cache size");
+            case "thread_mode": return t("Mode inti", "Core mode");
+            case "frame_rate": return t("FPS", "FPS");
+            case "game_lang": return t("Bahasa game", "Game language");
             case "volume": return t("Volume", "Volume");
-            case "audio_backend": return t("Backend audio", "Audio backend");
-            case "audio_latency": return t("Latensi audio", "Audio latency");
+            case "audio_backend": return t("Mode suara", "Sound mode");
+            case "audio_latency": return t("Jeda suara", "Sound delay");
             case "controller_layout": return t("Layout controller", "Controller layout");
             case "osb": return t("Tombol layar", "On-screen buttons");
             case "osb_size": return t("Ukuran tombol", "Button size");
-            case "osb_alpha": return t("Kepekatan tombol layar (opacity)", "On-screen button opacity");
-            case "osb_layout_preset": return t("Preset layout (Emulator)", "Layout preset (Emulator)");
-            case "osb_touch_mode": return t("Mode kontrol sentuh", "Touch control mode");
-            case "osb_mobile_dpad": return t("D-pad mode Mobile", "Mobile mode D-pad");
-            case "osb_edit": return t("Edit layout", "Edit layout");
-            case "vita_touch": return t("Vita touchscreen", "Vita touchscreen");
+            case "osb_alpha": return t("Kepekatan tombol", "Button opacity");
+            case "osb_layout_preset": return t("Tata letak tombol", "Button layout");
+            case "osb_touch_mode": return t("Mode tombol layar", "Touch button mode");
+            case "osb_labels": return t("Tulisan tombol", "Button labels");
+            case "osb_mobile_dpad": return t("D-pad Mobile", "Mobile D-pad");
+            case "osb_edit": return t("Atur posisi tombol", "Arrange buttons");
+            case "vita_touch": return t("Sentuhan layar Vita", "Vita touchscreen");
             case "osb_vibrate": return t("Getaran tombol", "Button vibration");
-            case "stick_l_sens": return t("Sensitivitas analog kiri", "Left stick sensitivity");
-            case "stick_l_dead": return t("Deadzone analog kiri", "Left stick deadzone");
-            case "stick_r_sens": return t("Sensitivitas analog kanan", "Right stick sensitivity");
-            case "camera_sens": return t("Sensitivitas kamera", "Camera sensitivity");
-            case "camera_area": return t("Area kamera", "Camera area");
-            case "analog_follow": return t("Ikut analog (batas pindah)", "Analog base follow");
-            case "macro_step_delay_ms": return t("Delay langkah macro (Frantic/Aerial)", "Macro step delay (Frantic/Aerial)");
-            case "shader_prep": return t("Shader prewarm (siapkan di awal)", "Shader prewarm");
-            case "stick_r_dead": return t("Deadzone analog kanan", "Right stick deadzone");
-            case "pad_device": return t("Gamepad (kosong = otomatis)", "Gamepad (empty = automatic)");
-            case "shoulder_buttons": return t("Tombol bahu", "Shoulder buttons");
+            case "stick_l_sens": return t("Kecepatan analog kiri", "Left stick speed");
+            case "stick_l_dead": return t("Zona mati analog kiri", "Left stick dead zone");
+            case "stick_r_sens": return t("Kecepatan analog kanan", "Right stick speed");
+            case "camera_sens": return t("Kecepatan kamera", "Camera speed");
+            case "camera_area": return t("Area geser kamera", "Camera swipe area");
+            case "analog_follow": return t("Analog mengikuti jari", "Stick follows finger");
+            case "macro_step_delay_ms": return t("Jeda macro", "Macro delay");
+            case "shader_prep": return t("Siapkan shader di awal", "Prepare shaders at start");
+            case "stick_r_dead": return t("Zona mati analog kanan", "Right stick dead zone");
+            case "pad_device": return t("Stik game", "Gamepad");
+            case "shoulder_buttons": return t("Tombol bahu stik", "Controller shoulder buttons");
             case "touch_cursor_speed": return t("Kecepatan kursor sentuh", "Touch cursor speed");
-            case "gyro": return t("Gyro", "Gyro");
-            case "gyro_pose": return t("Pose gyro", "Gyro pose");
-            case "gyro_sens": return t("Sensitivitas gyro", "Gyro sensitivity");
-            case "camera": return t("Kamera", "Camera");
-            case "camera_device": return t("Device kamera", "Camera device");
-            case "hud_display": return t("HUD performa", "Performance HUD");
-            case "hud_cpu": return t("HUD: CPU", "HUD: CPU");
-            case "hud_gpu": return t("HUD: GPU", "HUD: GPU");
-            case "hud_power": return t("HUD: Power", "HUD: Power");
-            case "hud_fps": return t("HUD: FPS", "HUD: FPS");
-            case "hud_graph": return t("HUD: grafik", "HUD: graph");
-            case "hud_ram": return t("HUD: RAM", "HUD: RAM");
-            case "hud_tmp": return t("HUD: suhu", "HUD: temperature");
-            case "hud_perf_layout": return t("Layout HUD performa", "Performance HUD layout");
-            case "hud_x": return t("Posisi HUD X", "HUD position X");
-            case "hud_y": return t("Posisi HUD Y", "HUD position Y");
-            case "hud_scale_w": return t("Panjang HUD performa (horizontal \u00d7)", "Performance HUD length (horizontal \u00d7)");
-            case "hud_scale_h": return t("Lebar HUD performa (vertikal \u00d7)", "Performance HUD width (vertical \u00d7)");
-            case "hud_opacity": return t("Opacity teks/grafik HUD", "HUD text/graph opacity");
-            case "hud_background": return t("Background hitam HUD", "HUD black background");
-            case "hud_bg_opacity": return t("Opacity background HUD", "HUD background opacity");
-            case "perf_log": return t("Log performa (CSV)", "Performance log (CSV)");
-            case "diag_hitch": return t("Diagnostik hitch (log frame lambat)", "Hitch diagnostics (slow-frame log)");
-            case "cheat_hp": return t("Cheat: HP tak terbatas", "Cheat: Infinite HP");
-            case "cheat_sp": return t("Cheat: SP tak terbatas (ninja gauge)", "Cheat: Infinite SP (ninja gauge)");
-            case "cheat_zeni": return t("Cheat: Zeni maksimum", "Cheat: Max zeni");
-            case "menu_lang": return t("Bahasa menu setting dalam game", "In-game settings menu language");
+            case "gyro": return t("Sensor gerak", "Motion sensor");
+            case "gyro_pose": return t("Posisi sensor gerak", "Motion sensor position");
+            case "gyro_sens": return t("Kecepatan sensor gerak", "Motion sensor speed");
+            case "camera": return t("Kamera belakang game", "Game rear camera");
+            case "camera_device": return t("Pilihan kamera", "Camera choice");
+            case "hud_display": return t("Tampilkan info performa", "Show performance info");
+            case "osd": return t("Info performa (pasangan)", "Performance info (paired)");
+            case "hud_cpu": return t("Prosesor", "Processor");
+            case "hud_gpu": return t("Grafis", "Graphics");
+            case "hud_power": return t("Daya", "Power");
+            case "hud_fps": return t("FPS", "FPS");
+            case "hud_graph": return t("Grafik FPS", "FPS graph");
+            case "hud_ram": return t("Memori", "Memory");
+            case "hud_tmp": return t("Suhu", "Temperature");
+            case "hud_perf_layout": return t("Bentuk info performa", "Performance info layout");
+            case "hud_x": return t("Posisi mendatar", "Horizontal position");
+            case "hud_y": return t("Posisi tegak", "Vertical position");
+            case "hud_scale_w": return t("Panjang info performa", "Performance info length");
+            case "hud_scale_h": return t("Lebar info performa", "Performance info width");
+            case "hud_opacity": return t("Kepekatan tulisan info", "Info text opacity");
+            case "hud_background": return t("Latar info performa", "Performance info background");
+            case "hud_bg_opacity": return t("Kepekatan latar info", "Info background opacity");
+            case "perf_log": return t("Rekam log performa", "Record performance log");
+            case "freq_test": return t("Mode performa", "Performance mode");
+            case "adpf": return t("ADPF (hint performa Android)", "ADPF (Android performance hint)");
+            case "mob_res_pct": return t("Resolusi mob", "Mob resolution");
+            case "mob_low": return t("Render mob 0,5x (lama)", "Mob render 0.5x (legacy)");
+            case "mob_low_pct": return t("Garis tepi mob dikurangi", "Mob outlines reduced");
+            case "diag_hitch": return t("Log frame lambat", "Slow-frame log");
+            case "cheat_hp": return t("HP tak terbatas", "Infinite HP");
+            case "cheat_sp": return t("SP tak terbatas", "Infinite SP");
+            case "cheat_zeni": return t("Zeni maksimum", "Max zeni");
+            case "menu_lang": return t("Bahasa menu", "Menu language");
+            case "miyabi_body_normal": return t("Mod Miyabi: badan Normal", "Miyabi mod: Normal body");
+            case "miyabi_body_transform": return t("Mod Miyabi: badan Transform", "Miyabi mod: Transform body");
+            case "yoruichi_body": return t("Mod Yoruichi: badan dress Ryofu", "Yoruichi mod: Ryofu dress body");
             default: return key;
         }
     }
@@ -1420,77 +1464,99 @@ public class SetupActivity extends Activity {
      * bawah label di dialog tab. Key/default/range tidak berubah. */
     private String settingHelp(String key) {
         switch (key) {
-            case "render_scale": return t("Kelipatan resolusi gambar dari 960x544. Lebih tinggi lebih tajam, lebih berat.", "Picture resolution multiple of 960x544. Higher is sharper and heavier.");
-            case "render_scale_mode": return t("Penuh: semua di skala render. Pintar: 3D di skala render, efek/2D di skala layer efek. Pintar hanya bekerja di render di atas 1x; di 1x efek battle ditangani Efek Dikurangi + layer 3D sub-1x.", "Full: everything at render scale. Smart: 3D at render scale, effects/2D at the effect-layer scale. Smart only engages above render 1x; at 1x battle effects use Effects Reduced + sub-1x 3D layer.");
-            case "effect_scale": return t("Efek transparan besar/2D dirender di skala ini. 0,5x = pilihan Lowest: fill jauh ringan, efek lebih lembut.", "Large transparent effects/2D render at this scale. 0.5x = the Lowest choice: much less fill, softer effects.");
-            case "lean_present": return t("Lewati pass penajaman/Smart Enhance fullscreen; FXAA mengikuti setting Anti-aliasing. Nilai tersimpan tidak dihapus.", "Skip the full-screen sharpening/Smart Enhance pass; FXAA follows the Anti-aliasing setting. Saved values are kept.");
-            case "post_fast": return t("Penajaman/Smart Enhance di resolusi render lalu upscale: GPU lebih ringan, gambar sedikit lebih lembut. Mati = kualitas penuh seperti biasa.", "Sharpening/Smart Enhance at render resolution, then upscale: lighter GPU, slightly softer picture. Off = full quality as before.");
-            case "mapped_cache": return t("Index buffer dan bundle vertex berulang dipakai ulang dari buffer GPU persisten (validasi generation). Gambar sama. Default nyala di perangkat 4+ inti besar (bukti T820: ritme present jauh stabil), mati di perangkat 2 inti besar; pilihan tersimpanmu selalu menang. Mati = jalur lama.", "Index buffers and repeated vertex bundles are reused from persistent GPU buffers (generation validation). Same picture. Default on for 4+ big-core devices (T820 evidence: present rhythm far steadier), off on 2-big-core devices; your saved choice always wins. Off = old path.");
-            case "present_pacing": return t("Cegah mailbox membuang frame saat GPU penuh (flicker). Frame terbaru tetap tampil; matikan hanya untuk membandingkan.", "Stops mailbox dropping frames when the GPU is saturated (flicker). Latest frame still shows; turn off only to compare.");
-            case "framegen": return t("Campur frame buatan di antara frame asli: 1,5x = 30 ke 45, 2x = 30 ke 60 / Native 45 ke 90 / Native 60 ke 120 yang disubmit. Panel membatasi yang ditampilkan (90/120 di panel 60 Hz tetap maks 60). Menambah latency/ghosting, berhenti saat movie. Di 2x menambah beban GPU.", "Blend generated frames between real ones: 1.5x = 30 to 45, 2x = 30 to 60 / Native 45 to 90 / Native 60 to 120 submitted. The panel caps display (90/120 on a 60 Hz panel still shows at most 60). Adds latency/ghosting, suspended in movies. Adds GPU load at 2x.");
-            case "aspect": return t("Pas: gambar utuh. Regang: penuh tapi bentuk berubah. Isi: penuh, tepi terpotong. Movie selalu Pas 16:9.", "Fit: whole picture. Stretch: full, shape changes. Fill: full, edges cropped. Movies always Fit 16:9.");
-            case "aspect_ratio": return t("Hor+: pandangan melebar ke samping, semuanya ikut (menu/HUD juga), movie tetap 16:9.", "Hor+: view widens sideways, everything follows (menus/HUD too), movies stay 16:9.");
-            case "hud_layout": return t("Pilihan tersimpan saja: saat Hor+ nyala HUD ikut melebar, ini tidak mempersempit apa pun.", "Saved choice only: with Hor+ on the HUD widens too; this narrows nothing.");
-            case "present_mode": return t("Cara frame ke layar. Mailbox: lag kecil. Vsync: tanpa tearing. Berlaku setelah restart game.", "How frames reach the screen. Mailbox: low lag. Vsync: no tearing. Applies after game restart.");
-            case "post_aa": return t("Menghaluskan tepi bergerigi. FXAA Cepat paling ringan.", "Smooths jagged edges. FXAA Fast is the lightest.");
-            case "sharpen": return t("Penajaman gambar akhir. Mati = 0. Saat Present ringan nyala, nilai ini dilewati (tidak dihapus).", "Final image sharpening. Off = 0. While Lean present is on this is bypassed (not erased).");
-            case "smart_enhance": return t("Filter warna/ketajaman layar. Saat Present ringan nyala, filter ini dilewati (tidak dihapus).", "Screen colour/sharpness filter. While Lean present is on it is bypassed (not erased).");
-            case "smart_mode": return t("Preset empat slider Smart Enhance; geser slider jadi Kustom.", "Preset for the four Smart Enhance sliders; moving one makes it Custom.");
-            case "smart_sat": case "smart_sharp": case "smart_contrast": case "smart_bright":
-                return t("Slider Smart Enhance; 100% = tidak berubah.", "Smart Enhance slider; 100% = unchanged.");
-            case "anisotropy": return t("Tekstur tetap tajam saat dilihat miring. Nilai sah 1/2/4/8/16.", "Textures stay sharp at an angle. Valid values 1/2/4/8/16.");
-            case "effects_mode": return t("Penuh: semua efek. Dikurangi: separuh draw efek transparan dites-kedalaman dibuang (pilihan Lowest); layer 0,5x hanya quad 2D/HUD bila menguntungkan, terutama render di atas 1x. Mati: draw efek transparan yang dites kedalaman dilewati; karakter, dunia, UI dan dialog tetap. Berlaku langsung di dalam game, mulai Main berikutnya dari launcher.", "Full: all effects. Reduced: half the depth-tested transparent effect draws are dropped (the Lowest choice); the 0.5x layer only takes 2D/HUD quads when profitable, mainly above render 1x. Off: transparent depth-tested effect draws are skipped; characters, world, UI and dialogue stay. Applies at once in game, from the next Play from the launcher.");
-            case "shadow_mode": return t("Asli: bayangan original. Setengah: bayangan diperbarui tiap dua frame (lebih ringan, telat satu frame). Mati: tanpa bayangan dan pass bayangan dilewati (paling ringan; pilihan Lowest). Berlaku langsung di dalam game, mulai Main berikutnya dari launcher.", "Native: the original shadow. Half: shadows update every second frame (lighter, one frame late). Off: no shadows and the shadow pass is skipped (lightest; the Lowest choice). Applies at once in game, from the next Play from the launcher.");
-            case "sub3d_scale": return t("Prototipe GPU lemah: dunia 3D dirender 0,75x (720x408, pilihan Lowest) atau 0,5x (480x272) lalu di-upscale; UI, HUD dan tulisan tetap 1x. Hanya di render scale 1x; movie, menu dan scene ringan tidak disentuh, Maksimal memaksanya mati. Berlaku langsung di dalam game, mulai Main berikutnya dari launcher.", "Weak-GPU prototype: the 3D world renders at 0.75x (720x408, the Lowest choice) or 0.5x (480x272) and is upscaled; UI, HUD and text stay 1x. Only at render scale 1x; movies, menus and light scenes are untouched, Maximum forces it off. Applies at once in game, from the next Play from the launcher.");
-            case "shadow_filter": return t("Kelembutan tepi bayangan. Asli Vita = seperti aslinya.", "Shadow edge softness. Original Vita = as the original.");
-            case "texture_budget_mb": return t("Cache tekstur GPU. Default 512 MB (v156 baseline), Lowest 256 MB; terlalu kecil bisa reload tekstur/nyendat, terlalu besar RAM naik.", "GPU texture cache. Default 512 MB (v156 baseline), Lowest 256 MB; too low can reload textures/hitch, too high raises RAM.");
-            case "thread_mode": return t("Normal paling cepat. 2 inti besar lebih stabil tapi lebih lambat. Normal+audio stabil melindungi thread audio CRI. Dinamis penuh (termasuk tepat 2 inti besar): thread movable tersibuk dipindah ke inti besar, thread ringan diusir ke inti kecil, audio CRI/Cubeb prioritas -16 best-effort, aq/render/window tidak pernah diusir dan CRI tidak mengambil inti aq. Berlaku setelah restart.", "Normal is fastest. 2-big-core is steadier but slower. Normal+stable audio protects CRI audio threads. Full Dynamic (including exactly 2 big cores): the busiest movable thread moves to a big core, light threads are evicted to little cores, CRI/Cubeb audio gets best-effort -16 priority, aq/render/window are never evicted and CRI never takes the aq core. Applies after a restart.");
-            case "analog_follow": return t("Seberapa jauh dasar analog melayang boleh pindah mengikuti jari. Tetap: diam di titik sentuh. Radius: mengikuti dalam radius terbatas. Bebas: mengikuti ke mana pun. Terpisah dari deadzone stick.", "How far the floating analog base may move after your finger. Fixed: stays where the thumb landed. Radius: follows within a limited radius. Free: follows anywhere. Separate from the stick deadzone.");
-            case "macro_step_delay_ms": return t("Frantic menekan R dulu, lalu Triangle sesudah delay ini; Aerial menekan R dulu, lalu Circle. Bawaan 300 ms (0,3 dtk); 0 = bersamaan seperti dulu. Ketukan singkat tetap menyelesaikan dua langkah. Macro kustom tidak berubah.", "Frantic presses R first, then Triangle after this delay; Aerial presses R first, then Circle. Default 300 ms (0.3 s); 0 = both at once, as before. A short tap still completes both steps. Custom macros are unchanged.");
-            case "shader_prep": return t("Shader/pipeline yang sudah dikenal disiapkan saat masuk dari cache persisten dengan progres; yang baru ditambah asinkron saat main dan dicatat untuk start berikutnya. Dibatasi di perangkat 4 GB. Berlaku setelah restart.", "Known shaders/pipelines are built at entry from the persistent cache with progress; new ones are added asynchronously and recorded for the next start. Capped on 4 GB devices. Applies after a restart.");
-            case "frame_rate": return t("30 = asli stabil. Native 45 eksperimental: guest dipacing host ke 45 frame unik/detik (grid 22,2 ms; di panel 60 Hz pulldown 3:2). Native 60 eksperimental: guest sampai 60 frame unik/detik. Keduanya bukan framegen; framegen bisa digabung (45 ke 90, 60 ke 120). Movie/video mundur ke 30. Rekomendasi render 1x/1,5x, 2x mungkin tidak kuat 60. Cek kecepatan animasi/timer/audio saat main.", "30 = stable original. Native 45 experimental: guest host-paced to 45 unique frames/s (22.2 ms grid; 3:2 pulldown on a 60 Hz panel). Native 60 experimental: guest up to 60 unique frames/s. Neither is framegen; framegen can combine (45 to 90, 60 to 120). Movies/videos fall back to 30. Recommended at render 1x/1.5x; 2x may not hold 60. Check animation/timer/audio speed in play.");
-            case "game_lang": return t("Bahasa sistem Vita yang dilihat game. Beda dari patch teks Indonesia dan bahasa menu.", "Vita system language the game sees. Separate from the Indonesian text patch and menu language.");
-            case "volume": return t("Volume suara game.", "Game sound volume.");
-            case "audio_backend": return t("Cubeb (ring callback, tanpa sambungan silence) atau SDL (fallback). Berlaku setelah restart.", "Cubeb (callback ring, no silence splices) or SDL (fallback). Applies after a restart.");
-            case "audio_latency": return t("Cubeb saja. Rendah = paling responsif (bentuk v102). Seimbang = default. Stabil = bank audio lebih dalam untuk perangkat lemah, suara sedikit lebih telat. Berlaku setelah restart.", "Cubeb only. Low = most responsive (the v102 shape). Balanced = default. Stable = deeper audio bank for weak devices, sound slightly later. Applies after a restart.");
-            case "controller_layout": return t("Cara aksi layar sentuh dilakukan; berlaku mulai Main berikutnya.", "How touch actions are done; applies from the next Play.");
-            case "osb": return t("Tombol sentuh di layar: otomatis, selalu nyala, atau mati.", "On-screen touch buttons: automatic, always on, or off.");
-            case "osb_size": return t("Ukuran semua tombol layar sekaligus.", "Size of all on-screen buttons together.");
-            case "osb_alpha": return t("Kepekatan tombol layar; kecil = lebih transparan.", "Button opacity; lower = more transparent.");
-            case "osb_layout_preset": return t("Preset posisi tombol mode Emulator.", "Button position preset for Emulator mode.");
-            case "osb_touch_mode": return t("Mode kontrol sentuh: Emulator, Macro, atau Mobile.", "Touch control mode: Emulator, Macro, or Mobile.");
-            case "osb_mobile_dpad": return t("D-pad khusus mode Mobile.", "D-pad for Mobile mode.");
-            case "osb_edit": return t("Mode geser posisi/ukuran tombol sambil bermain.", "Drag button position/size while playing.");
-            case "vita_touch": return t("Sentuh layar = sentuh Vita (untuk menu game).", "Screen touch acts as Vita touch (for game menus).");
-            case "osb_vibrate": return t("Getar saat tombol layar ditekan.", "Vibrate when an on-screen button is pressed.");
-            case "stick_l_sens": case "stick_r_sens": return t("Sensitivitas analog; besar = lebih cepat bergerak.", "Stick sensitivity; higher moves faster.");
-            case "camera_sens": return t("Geser kamera saja (semua mode sentuh). 100% = bawaan; besar = kamera lebih cepat berputar.", "Camera swipe only (every touch mode). 100% = default; higher turns the camera faster.");
-            case "camera_area": return t("Layar penuh (bawaan): geser di mana pun yang bebas untuk kamera, semua mode sentuh, bahkan saat tombol disembunyikan; tombol/menu dan joystick kiri Mobile tetap prioritas, ketukan singkat tetap sentuhan layar Vita. Sisi kanan saja: area kotak lama.", "Full screen (default): swipe anywhere free for camera, every touch mode, even with buttons hidden; buttons/menu and the Mobile left joystick keep priority, a short tap stays a Vita touchscreen tap. Right side only: the old boxed area.");
-            case "stick_l_dead": case "stick_r_dead": return t("Zona mati radial analog (controller + sentuh) 0-50%; 0% = bawaan, gerakan kecil/drift diabaikan, defleksi penuh tetap maksimum.", "Radial stick deadzone (controller + touch) 0-50%; 0% = default, small movement/drift ignored, full deflection still reaches max.");
-            case "pad_device": return t("Nama gamepad; kosong = otomatis.", "Gamepad name; empty = automatic.");
-            case "shoulder_buttons": return t("Tombol bahu L/R dipetakan ke trigger atau bumper.", "Shoulder L/R mapped to triggers or bumpers.");
+            case "render_scale": return t("Lebih tinggi lebih tajam, tetapi lebih berat dan panas. Di atas 2x perlu konfirmasi.", "Higher is sharper, but heavier and hotter. Above 2x needs confirmation.");
+            case "render_scale_mode": return t("Full memakai resolusi utama untuk semua gambar. Smart menurunkan efek dan gambar 2D.", "Full uses the main resolution for everything. Smart lowers effects and 2D.");
+            case "effect_scale": return t("Resolusi efek dan gambar 2D besar. Lebih rendah lebih ringan, efek lebih lembut.", "Resolution for effects and large 2D. Lower is lighter, with softer effects.");
+            case "lean_present": return t("Melewati Filter layar agar lebih ringan. Pilihan Filter layar tetap tersimpan.", "Skips the Screen filter to stay lighter. Screen filter choices are kept.");
+            case "post_fast": return t("Filter layar dikerjakan lebih awal agar lebih ringan; gambar sedikit lebih lembut.", "Runs the Screen filter earlier to stay lighter; the picture is slightly softer.");
+            case "mapped_cache": return t("Memakai lagi gambar yang sama agar permainan lebih stabil. Default nyala di semua HP; pilihan tersimpan tetap dipakai.", "Reuses the same graphics so play stays steadier. Default on on all phones; your saved choice is kept.");
+            case "dlc_patch_costume": return t("Mendaftarkan kostum dari patch DLC. Default mati; kostum belum tentu tampil di ruang ganti.", "Registers costumes from the patch DLC. Default off; costumes may not show in the dressing room.");
+            case "present_pacing": return t("Mengurangi kedip saat grafis sangat sibuk. Default nyala.", "Reduces flicker when graphics are very busy. Default on.");
+            case "framegen": return t("Menambah frame buatan di antara frame asli (30\u219245/60, 45\u219290, 60\u2192120; output 90/120 eksperimental dan dibatasi Hz panel). Bisa terasa kurang responsif; mati saat video.", "Adds made-up frames between real frames (30\u219245/60, 45\u219290, 60\u2192120; 90/120 output is experimental and limited by panel Hz). May feel less responsive; off during videos.");
+            case "aspect": return t("Selalu Pas: gambar utuh, tidak diregang atau dipotong.", "Always Fit: the whole picture, never stretched or cropped.");
+            case "aspect_ratio": return t("Asli 16:9, layar penuh lebih lebar, atau 21:9 lebih lebar. Video tetap 16:9.", "Original 16:9, full screen wider, or 21:9 wider. Videos stay 16:9.");
+            case "hud_layout": return t("Pilihan posisi info game yang tersimpan.", "The saved game info position choice.");
+            case "fullscreen": return t("Permainan selalu tampil mendatar layar penuh.", "The game always shows in full-screen landscape.");
+            case "present_mode": return t("Cara frame ditampilkan ke layar. Berlaku Main berikutnya.", "How frames are shown on screen. Applies next Play.");
+            case "post_aa": return t("Menghaluskan tepi yang bergerigi. Pilihan cepat lebih ringan.", "Smooths jagged edges. The fast choice is lighter.");
+            case "sharpen": return t("Membuat gambar akhir lebih tajam. 0 berarti mati.", "Makes the final picture sharper. 0 means off.");
+            case "smart_enhance": return t("Filter layar untuk warna dan ketajaman. Default mati.", "Screen filter for colour and sharpness. Default off.");
+            case "smart_mode": return t("Pilihan siap pakai untuk empat pengaturan di bawah. Menggeser salah satu menjadi Kustom.", "Ready-made choice for the four settings below. Moving one makes it Custom.");
+            case "smart_sat": return t("100% berarti tidak berubah.", "100% means unchanged.");
+            case "smart_sharp": return t("100% berarti tidak berubah.", "100% means unchanged.");
+            case "smart_contrast": return t("100% berarti tidak berubah.", "100% means unchanged.");
+            case "smart_bright": return t("0 berarti tidak berubah.", "0 means unchanged.");
+            case "anisotropy": return t("Membuat tekstur tetap tajam saat dilihat miring. Lebih tinggi lebih berat.", "Keeps textures sharp when seen at an angle. Higher is heavier.");
+            case "effects_mode": return t("Penuh: semua efek persis asli (Maksimal memakai ini). Dikurangi: partikel/efek transparan 0,5x, semua dipertahankan bila layer bisa jalan, separuh dikurangi hanya fallback; karakter utama/bos/playable/menu/HUD tetap penuh. Mati: efek disembunyikan.", "Full: all effects exact (Maximum uses this). Reduced: transparent particles/effects at 0.5x, all kept when the layer can run, half thinned only as fallback; main/boss/playable/menu/HUD stay full. Off: effects hidden.");
+            case "shadow_mode": return t("Asli seperti game. Setengah lebih ringan. Mati paling ringan tanpa bayangan. Maksimal memakai Asli.", "Original as in the game. Half is lighter. Off is lightest with no shadow. Maximum uses Original.");
+            case "sub3d_scale": return t("Menurunkan resolusi dunia 3D saja; menu dan tulisan tetap jelas. Maksimal mematikannya.", "Lowers only the 3D world resolution; menus and text stay clear. Maximum turns it off.");
+            case "shadow_filter": return t("Mengatur kelembutan tepi bayangan.", "Sets how soft shadow edges are.");
+            case "texture_budget_mb": return t("Batas memori untuk tekstur. Terlalu kecil bisa tersendat; terlalu besar memakai lebih banyak memori.", "Memory limit for textures. Too small can stutter; too large uses more memory.");
+            case "thread_mode": return t("Normal adalah bawaan. Pilihan lain mengutamakan kestabilan atau suara. Berlaku Main berikutnya.", "Normal is the default. Other choices favour stability or sound. Applies next Play.");
+            case "frame_rate": return t("30 FPS adalah bawaan game. 45/60 FPS lebih berat. 90/120 FPS eksperimental: jauh lebih berat; aplikasi meminta mode layar 90/120 Hz (panel Hz lebih rendah tetap membatasi frame unik yang tampil walau game jalan 90/120); video tetap 30 FPS.", "30 FPS is the game default. 45/60 FPS is heavier. 90/120 FPS experimental: much heavier; the app requests a 90/120 Hz display mode (a lower-Hz panel still limits the unique frames shown even if the game runs 90/120); videos stay 30 FPS.");
+            case "game_lang": return t("Bahasa sistem yang dilihat game, terpisah dari teks game dan menu setting.", "System language the game sees, separate from game text and the settings menu.");
+            case "volume": return t("Mengatur volume suara game.", "Sets the game sound volume.");
+            case "audio_backend": return t("Pilihan cara suara diputar. Berlaku Main berikutnya.", "Choice of how sound is played. Applies next Play.");
+            case "audio_latency": return t("Cepat paling responsif. Stabil membantu suara putus-putus, tetapi suara sedikit lebih telat.", "Fast is most responsive. Stable helps broken-up sound, but sound is slightly later.");
+            case "controller_layout": return t("Tata letak stik yang dipakai game. Berlaku Main berikutnya.", "Controller layout the game uses. Applies next Play.");
+            case "osb": return t("Menampilkan tombol sentuh otomatis, selalu, atau tidak sama sekali.", "Shows touch buttons automatically, always, or not at all.");
+            case "osb_size": return t("Ukuran semua tombol layar.", "Size of all on-screen buttons.");
+            case "osb_alpha": return t("Lebih kecil berarti tombol lebih transparan.", "Smaller means more transparent buttons.");
+            case "osb_layout_preset": return t("Tata letak tombol untuk mode Emulator.", "Button layout for Emulator mode.");
+            case "osb_touch_mode": return t("Pilih Emulator, Macro, atau Mobile.", "Choose Emulator, Macro, or Mobile.");
+            case "osb_labels": return t("Menampilkan tulisan pada tombol layar. Mati hanya menampilkan gambar tombol.", "Shows words on on-screen buttons. Off shows only the button pictures.");
+            case "osb_mobile_dpad": return t("Menampilkan D-pad pada mode Mobile.", "Shows the D-pad in Mobile mode.");
+            case "osb_edit": return t("Menggeser posisi dan ukuran tombol saat bermain.", "Move button position and size while playing.");
+            case "vita_touch": return t("Sentuhan layar diteruskan sebagai sentuhan Vita untuk menu game.", "Screen touch is passed as Vita touch for game menus.");
+            case "osb_vibrate": return t("HP bergetar saat tombol layar ditekan.", "The phone vibrates when an on-screen button is pressed.");
+            case "stick_l_sens": return t("Lebih besar berarti analog bergerak lebih cepat.", "Larger means the stick moves faster.");
+            case "stick_l_dead": return t("Gerakan analog kecil diabaikan. 0% adalah bawaan.", "Small stick movement is ignored. 0% is the default.");
+            case "stick_r_sens": return t("Lebih besar berarti analog bergerak lebih cepat.", "Larger means the stick moves faster.");
+            case "camera_sens": return t("Kecepatan geser kamera. 100% adalah bawaan.", "Camera swipe speed. 100% is the default.");
+            case "camera_area": return t("Layar penuh: geser di tempat bebas mana pun. Tombol tetap bisa ditekan.", "Full screen: swipe anywhere free. Buttons can still be pressed.");
+            case "analog_follow": return t("Seberapa jauh dasar analog mengikuti jari.", "How far the stick base follows your finger.");
+            case "macro_step_delay_ms": return t("Jeda antara dua tombol pada macro Frantic dan Aerial. 0 berarti bersamaan.", "Gap between the two buttons in Frantic and Aerial macros. 0 means together.");
+            case "shader_prep": return t("Pertama kali main semua program shader dari file game dikompilasi dulu sebelum main (bisa lama, ada tombol Lewati); start berikutnya disiapkan di belakang. Berlaku Main berikutnya/restart.", "First play compiles every shader program in the game files before play (can take a while, Skip available); later starts prepare in the background. Applies next Play/restart.");
+            case "stick_r_dead": return t("Gerakan analog kecil diabaikan. 0% adalah bawaan.", "Small stick movement is ignored. 0% is the default.");
+            case "pad_device": return t("Nama stik game. Kosong berarti otomatis.", "Gamepad name. Empty means automatic.");
+            case "shoulder_buttons": return t("Memetakan tombol bahu ke L2/R2 atau L1/R1.", "Maps shoulder buttons to L2/R2 or L1/R1.");
             case "touch_cursor_speed": return t("Kecepatan kursor sentuh.", "Touch cursor speed.");
-            case "gyro": return t("Pakai gyro HP sebagai sensor gerak Vita.", "Use the phone gyro as the Vita motion sensor.");
-            case "gyro_pose": return t("Posisi diam perangkat untuk gyro.", "Device resting pose for the gyro.");
-            case "gyro_sens": return t("Sensitivitas gyro.", "Gyro sensitivity.");
-            case "camera": return t("Kamera belakang game: lampu, kamera asli, atau gelap.", "Game rear camera: lamp, real camera, or dark.");
-            case "camera_device": return t("Nama device kamera; kosong = otomatis.", "Camera device name; empty = automatic.");
-            case "hud_display": return t("Panel statistik performa di atas game.", "Performance stats panel over the game.");
-            case "hud_cpu": case "hud_gpu": case "hud_power": case "hud_fps":
-            case "hud_graph": case "hud_ram": case "hud_tmp":
-                return t("Baris statistik ini di HUD performa.", "This stat row in the performance HUD.");
-            case "hud_perf_layout": return t("Panel HUD performa vertikal atau horizontal.", "Performance HUD panel vertical or horizontal.");
-            case "hud_x": case "hud_y": return t("Posisi panel HUD performa di layar.", "Performance HUD panel position on screen.");
-            case "hud_scale_w": case "hud_scale_h": return t("Ukuran panel HUD performa (50-200%).", "Performance HUD panel size (50-200%).");
-            case "hud_opacity": return t("Kepekatan teks/grafik HUD saja (20-100%). Tombol sentuh tidak terpengaruh.", "HUD text/graph opacity only (20-100%). Touch buttons unaffected.");
-            case "hud_background": return t("Panel hitam ringkas pas isi di belakang HUD. Mati = transparan seperti semula.", "Compact black panel tightly around the HUD. Off = transparent as before.");
-            case "hud_bg_opacity": return t("Kepekatan panel hitam HUD saja (0-100%), terpisah dari teks/grafik.", "Black HUD panel opacity only (0-100%), separate from text/graph.");
-            case "perf_log": return t("Tulis log performa CSV tiap detik untuk diagnosis.", "Write a per-second performance CSV log for diagnosis.");
-            case "diag_hitch": return t("Catat penyebab frame di atas 25 ms (shader/pipeline/tekstur/ring/readback/IO) + thread menunggu apa, ikut Kirim log. Default mati; sesi diagnostik lebih berat dan FPS-nya tidak bisa dibandingkan A/B. Berlaku setelah restart game.", "Log what made frames over 25 ms (shader/pipeline/texture/ring/readback/IO) plus what threads wait on, included in Send log. Default off; a diagnostic session is heavier and its FPS is not A/B-comparable. Applies after a game restart.");
-            case "menu_lang": return t("Bahasa menu setting dalam game saja; teks game terpisah di menu BAHASA.", "In-game settings menu language only; game text is separate in LANGUAGE.");
-            case "cheat_hp": return t("HP kamu diisi penuh tiap frame selama masih hidup. Satu serangan yang langsung membunuh tetap bisa membunuh. Default mati; simpan salinan save dulu.", "Your HP is refilled to full every frame while alive. A single hit that kills outright can still kill. Default off; keep a copy of your saves first.");
-            case "cheat_sp": return t("Scroll ninja gauge kamu tetap penuh, jadi Secret Ninja Art bisa dipakai berulang kali. Default mati.", "Your ninja gauge scrolls stay full, so Secret Ninja Arts can be used again and again. Default off.");
-            case "cheat_zeni": return t("Zeni kamu ditahan di 9.999.999. Ditulis di memori saja; game sendiri yang menyimpannya. Default mati; simpan salinan save dulu.", "Your zeni is held at 9,999,999. Written in memory only; the game saves it itself. Default off; keep a copy of your saves first.");
+            case "gyro": return t("Memakai sensor gerak HP sebagai sensor gerak Vita.", "Uses the phone motion sensor as the Vita motion sensor.");
+            case "gyro_pose": return t("Posisi HP saat diam untuk sensor gerak.", "Phone resting position for the motion sensor.");
+            case "gyro_sens": return t("Lebih besar berarti sensor gerak lebih cepat bereaksi.", "Larger means the motion sensor reacts faster.");
+            case "camera": return t("Pilihan kamera belakang yang dilihat game.", "Rear camera choice the game sees.");
+            case "camera_device": return t("Nama kamera. Kosong berarti otomatis.", "Camera name. Empty means automatic.");
+            case "hud_display": return t("Menampilkan info performa di atas permainan.", "Shows performance info over the game.");
+            case "osd": return t("Pasangan pengaturan Info performa; jangan diubah sendiri.", "Paired with the Performance info setting; do not change alone.");
+            case "hud_cpu": return t("Menampilkan baris ini pada info performa.", "Shows this row in the performance info.");
+            case "hud_gpu": return t("Menampilkan baris ini pada info performa.", "Shows this row in the performance info.");
+            case "hud_power": return t("Menampilkan baris ini pada info performa.", "Shows this row in the performance info.");
+            case "hud_fps": return t("Menampilkan baris ini pada info performa.", "Shows this row in the performance info.");
+            case "hud_graph": return t("Menampilkan baris ini pada info performa.", "Shows this row in the performance info.");
+            case "hud_ram": return t("Menampilkan baris ini pada info performa.", "Shows this row in the performance info.");
+            case "hud_tmp": return t("Menampilkan baris ini pada info performa.", "Shows this row in the performance info.");
+            case "hud_perf_layout": return t("Info performa tampil tegak atau mendatar.", "Performance info shown upright or sideways.");
+            case "hud_x": return t("Posisi info performa di layar.", "Performance info position on screen.");
+            case "hud_y": return t("Posisi info performa di layar.", "Performance info position on screen.");
+            case "hud_scale_w": return t("Ukuran info performa.", "Performance info size.");
+            case "hud_scale_h": return t("Ukuran info performa.", "Performance info size.");
+            case "hud_opacity": return t("Kepekatan tulisan dan grafik info performa.", "Opacity of performance info text and graph.");
+            case "hud_background": return t("Latar gelap di belakang info performa.", "Dark background behind the performance info.");
+            case "hud_bg_opacity": return t("Kepekatan latar info performa.", "Performance info background opacity.");
+            case "perf_log": return t("Mencatat performa tiap detik untuk diagnosis. Default mati.", "Records performance every second for diagnosis. Default off.");
+            case "freq_test": return t("Membantu menjaga kecepatan saat bermain. Bisa membuat HP lebih panas dan baterai lebih cepat habis. Default mati; berlaku Main berikutnya.", "Helps keep speed up while playing. Can make the phone hotter and drain the battery faster. Default off; applies next Play.");
+            case "adpf": return t("Auto ON di Android 12 ke atas; bisa dimatikan. Memberi tahu Android saat frame terlambat supaya kecepatan CPU bisa naik. Berlaku Main berikutnya.", "Auto on on Android 12 and up; can be turned off. Tells Android when frames run late so CPU speed can rise. Applies next Play.");
+            case "mob_res_pct": return t("Slider 10-100%. 100% penuh (default). Makin kecil makin ringan tapi mob biasa + garis tepinya makin buram; 10% sangat buram. Karakter utama, bos, dan playable tetap resolusi utama.", "Slider 10-100%. 100% is full (default). Lower is lighter but ordinary mobs + their outline get blurrier; 10% is very blurry. Main characters, bosses and playable characters stay full.");
+            case "mob_low": return t("Pengaturan lama, mengikuti slider Resolusi mob.", "Legacy setting, follows the Mob resolution slider.");
+            case "mob_low_pct": return t("Berapa banyak garis tepi musuh biasa yang dihilangkan saat kualitas musuh rendah nyala.", "How many ordinary-enemy outlines are removed while low enemy quality is on.");
+            case "diag_hitch": return t("Mencatat penyebab frame lambat untuk Kirim log. Default mati; bisa membuat permainan lebih berat.", "Records slow-frame causes for Send log. Default off; can make play heavier.");
+            case "cheat_hp": return t("HP diisi penuh selama masih hidup. Default mati; simpan salinan save dulu.", "HP is refilled while alive. Default off; keep a copy of your saves first.");
+            case "cheat_sp": return t("SP tetap penuh. Default mati.", "SP stays full. Default off.");
+            case "cheat_zeni": return t("Zeni ditahan di jumlah maksimum. Default mati; simpan salinan save dulu.", "Zeni is held at the maximum. Default off; keep a copy of your saves first.");
+            case "menu_lang": return t("Bahasa menu setting di dalam game saja.", "In-game settings menu language only.");
+            case "miyabi_body_normal": return t("Memilih badan Miyabi atau Ikaruga untuk kostum Normal.", "Chooses the Miyabi or Ikaruga body for Normal costumes.");
+            case "miyabi_body_transform": return t("Memilih badan Miyabi atau Ikaruga saat transformasi.", "Chooses the Miyabi or Ikaruga body when transformed.");
+            case "yoruichi_body": return t("Memilih badan Yoruichi atau Ryofu asli untuk dress Ryofu.", "Chooses the Yoruichi or original Ryofu body for Ryofu's dress.");
             default: return "";
         }
     }
@@ -1499,11 +1565,10 @@ public class SetupActivity extends Activity {
      * yang disimpan di settings.ini tidak berubah. */
     private String tabLabel(String tab) {
         switch (tab) {
-            case "Display": return "Display";
+            case "Display": return t("Tampilan", "Display");
             case "Game": return "Game";
             case "Controls": return t("Kontrol", "Controls");
             case "Performance": return t("Performa", "Performance");
-            case "Help": return t("Bantuan", "Help");
             default: return tab;
         }
     }
@@ -1523,8 +1588,12 @@ public class SetupActivity extends Activity {
             case "stretch": return t("Regang", "Stretch");
             case "fill": return t("Isi", "Fill");
             case "native": return t("Asli 16:9", "Original 16:9");
-            case "window": return t("Fullscreen Hor+", "Fullscreen Hor+");
-            case "frame": return t("Bingkai tengah", "Centred frame");
+            case "window": return t("Layar penuh lebih lebar", "Full screen, wider");
+            case "16:10": return t("16:10 lebih lebar", "16:10 wider");
+            case "3:2": return t("3:2 lebih lebar", "3:2 wider");
+            case "21:9": return t("21:9 lebih lebar", "21:9 wider");
+            case "32:9": return t("32:9 lebih lebar", "32:9 wider");
+            case "frame": return t("Tengah", "Centred");
             case "edges": return t("Tepi layar", "Screen edges");
             case "full": return t("Layar penuh", "Full screen");
             case "fixed": return t("Tetap", "Fixed");
@@ -1537,9 +1606,9 @@ public class SetupActivity extends Activity {
             case "triggers": return t("Trigger (L2/R2)", "Triggers (L2/R2)");
             case "bumpers": return t("Bumper (L1/R1)", "Bumpers (L1/R1)");
             case "webcam": return t("Kamera asli", "Real camera");
-            case "vsync": return "Vsync";
-            case "mailbox": return "Mailbox";
-            case "immediate": return "Immediate";
+            case "vsync": return t("Selaras layar", "Screen-synced");
+            case "mailbox": return t("Frame terbaru", "Latest frame");
+            case "immediate": return t("Langsung", "Immediate");
             case "en": return "English";
             case "id": return "Indonesia";
             case "de": return "Deutsch";
@@ -1560,8 +1629,6 @@ public class SetupActivity extends Activity {
             return "1".equals(v) ? t("Nyala", "On") : t("Mati", "Off");
         if (v == null || v.isEmpty()) return t("Default", "Default");
         if (def.type == SettingsStore.Type.CHOICE) {
-            if ("aspect_ratio".equals(def.key) && "stretch".equals(v))
-                return t("Regang (penuh)", "Stretch (full)");
             if ("hud_layout".equals(def.key) && "stretch".equals(v))
                 return t("Diregangkan", "Stretched");
             if ("game_lang".equals(def.key)) return choiceLabel(v) == v ? v : choiceLabel(v);
@@ -1571,35 +1638,39 @@ public class SetupActivity extends Activity {
         try { d = Double.parseDouble(v); } catch (Exception e) { return v; }
         int i = (int) Math.round(d);
         switch (def.key) {
-            case "render_scale_mode": return i == 0 ? t("Penuh", "Full") : t("Pintar", "Smart");
-            case "post_aa": return i == 0 ? t("Mati", "Off") : i == 1 ? "FXAA" : t("FXAA Cepat", "FXAA Fast");
+            case "render_scale_mode": return i == 0 ? t("Full", "Full") : t("Smart", "Smart");
+            case "post_aa": return i == 0 ? t("Mati", "Off") : i == 1 ? t("Halus", "Smooth") : t("Halus cepat", "Fast smooth");
             case "smart_mode":
-                return i == 0 ? t("Standar", "Standard") : i == 1 ? "Vivid"
+                return i == 0 ? t("Standar", "Standard") : i == 1 ? t("Cerah", "Vivid")
                         : i == 2 ? t("Sinematik", "Cinematic") : t("Kustom", "Custom");
             case "effects_mode":
                 return i == 0 ? t("Penuh", "Full") : i == 1 ? t("Dikurangi", "Reduced") : t("Mati", "Off");
             case "shadow_mode":
-                return i == 0 ? t("Asli", "Native") : i == 1 ? t("Setengah", "Half") : t("Mati", "Off");
+                return i == 0 ? t("Asli", "Original") : i == 1 ? t("Setengah", "Half") : t("Mati", "Off");
             case "sub3d_scale":
                 return i == 0 ? t("1x (mati)", "1x (off)") : i == 1 ? t("3D 0,75x", "3D 0.75x") : t("3D 0,5x", "3D 0.5x");
             case "shadow_filter":
-                return i == 0 ? t("Asli Vita", "Original Vita")
+                return i == 0 ? t("Asli", "Original")
                         : i == 1 ? t("Lembut", "Soft") : t("Lebih lembut", "Softer");
-            case "hud_perf_layout": return i == 0 ? t("Vertikal", "Vertical") : t("Horizontal", "Horizontal");
+            case "hud_perf_layout": return i == 0 ? t("Tegak", "Vertical") : t("Mendatar", "Horizontal");
             case "controller_layout":
                 return i == 0 ? t("Tanya dulu", "Ask first") : i == 1 ? t("Standar", "Standard") : "PS TV";
             case "audio_backend":
                 return i == 0 ? "SDL" : "Cubeb";
             case "audio_latency":
-                return i == 0 ? t("Rendah", "Low") : i == 1 ? t("Seimbang", "Balanced") : t("Stabil", "Stable");
+                return i == 0 ? t("Cepat", "Fast") : i == 1 ? t("Seimbang", "Balanced") : t("Stabil", "Stable");
             case "thread_mode":
-                return i == 0 ? t("Normal", "Normal") : i == 1 ? t("2 inti besar", "2 big cores") : i == 2 ? t("Normal+audio stabil", "Normal+stable audio") : t("Dinamis", "Dynamic");
+                return i == 0 ? t("Normal", "Normal") : i == 1 ? t("2 inti besar", "2 big cores") : i == 2 ? t("Normal + suara stabil", "Normal + stable sound") : t("Otomatis", "Automatic");
             case "texture_budget_mb": return i + " MB";
-            case "frame_rate": return i >= 60 ? "Native 60 FPS" : i >= 45 ? "Native 45 FPS" : i + " FPS";
-            case "framegen": { int base = settingsStore.getInt("frame_rate", 30);
-                if (i == 150) return base == 30 ? "1,5\u00d7 (30\u219245)" : "1,5\u00d7 (" + t("tidak valid di Native ", "invalid at Native ") + base + ")";
-                if (i == 200) return "2\u00d7 (" + base + "\u2192" + (base * 2) + ")";
-                if (i == 1) return base == 30 ? "2\u00d7 (30\u219260, legacy)" : t("legacy (tidak aktif di Native ", "legacy (inactive at Native ") + base + ")";
+            case "frame_rate": { int snapped = i >= 120 ? 120 : i >= 90 ? 90 : i >= 60 ? 60 : i >= 45 ? 45 : 30;
+                return snapped >= 90 ? snapped + " FPS (" + t("eksperimental", "experimental") + ")" : snapped + " FPS"; }
+            case "framegen": { int rawBase = settingsStore.getInt("frame_rate", 30);
+                int base = rawBase >= 120 ? 120 : rawBase >= 90 ? 90 : rawBase >= 60 ? 60 : rawBase >= 45 ? 45 : 30;
+                if (i == 150) return base == 30 ? "1,5\u00d7 (30\u219245)" : "1,5\u00d7 (" + t("tidak dipakai di ", "not used at ") + base + " FPS)";
+                if (i == 200) return (base == 30 || base == 45 || base == 60)
+                        ? "2\u00d7 (" + base + "\u2192" + (base * 2) + ")"
+                        : "2\u00d7 (" + t("tidak dipakai di ", "not used at ") + base + " FPS)";
+                if (i == 1) return base == 30 ? "2\u00d7 (30\u219260)" : "2\u00d7 (" + t("tidak dipakai di ", "not used at ") + base + " FPS)";
                 return t("Mati", "Off"); }
             case "anisotropy": return i + "\u00d7";
             case "render_scale": case "effect_scale": case "osb_size":
@@ -1615,6 +1686,8 @@ public class SetupActivity extends Activity {
             case "camera_sens":
             case "smart_sat": case "smart_sharp": case "smart_contrast": case "smart_bright":
                 return Math.round(d) + "%";
+            case "mob_res_pct": return i >= 100 ? t("100% (penuh)", "100% (full)") : i + "%";
+            case "mob_low_pct": return i + "%";
             case "macro_step_delay_ms": return Math.round(d) + " ms";
             case "sharpen":
                 return d <= 0 ? t("Mati", "Off") : numLabel(d, "");
@@ -1625,52 +1698,96 @@ public class SetupActivity extends Activity {
     }
 
     private String settingValueLabel(SettingsStore.Def def) {
+        /* vc217: belum ada mob_res_pct tersimpan -> tampilkan nilai
+         * efektif legacy mob_low (50%/100%), bukan default katalog. */
+        if ("mob_res_pct".equals(def.key))
+            return formatSettingValue(def, Integer.toString(settingsStore.mobResPct()));
         return formatSettingValue(def, settingsStore.get(def.key));
     }
 
     /* Group headings per tab (shared renderer): every catalogue screen
      * gets the same grouped-card treatment, no rows removed. */
-    private String settingGroup(String tab, String key) {
+    /* Kategori grup: urutan tampil tetap, jadi tiap grup muncul sekali
+     * (termasuk Diagnostik) dan Kecepatan frame (FPS) tepat di samping
+     * Frame tambahan. Key/nilai tidak berubah. */
+    private int settingGroupCategory(String key) {
         switch (key) {
             case "render_scale": case "render_scale_mode": case "effect_scale": case "sub3d_scale":
             case "lean_present": case "post_fast": case "present_pacing":
-                return t("Render", "Render");
+                return 0;
             case "aspect": case "aspect_ratio": case "hud_layout": case "present_mode":
-                return t("Layar", "Screen");
+                return 1;
             case "post_aa": case "sharpen":
-                return t("Gambar & filter", "Picture & filter");
+                return 2;
             case "smart_enhance": case "smart_mode":
             case "smart_sat": case "smart_sharp": case "smart_contrast": case "smart_bright":
-                return "Smart Enhance";
-            case "anisotropy": case "shadow_filter": case "effects_mode": case "shadow_mode":
-                return t("Tekstur & bayangan", "Textures & shadow");
-            case "frame_rate": case "game_lang": case "volume": case "audio_backend": case "audio_latency": case "controller_layout":
-                return t("Game", "Game");
+                return 3;
+            case "anisotropy": case "shadow_filter": case "effects_mode": case "shadow_mode": case "mob_res_pct": case "mob_low": case "mob_low_pct":
+                return 4;
+            case "dlc_patch_costume": case "game_lang": case "menu_lang": case "volume": case "audio_backend": case "audio_latency": case "controller_layout":
+                return 5;
             case "osb": case "osb_size": case "osb_alpha": case "osb_layout_preset":
-            case "osb_touch_mode": case "osb_mobile_dpad": case "osb_edit":
+            case "osb_touch_mode": case "osb_labels": case "osb_mobile_dpad": case "osb_edit":
             case "vita_touch": case "osb_vibrate": case "macro_step_delay_ms":
-                return t("Tombol layar & sentuh", "On-screen buttons & touch");
+                return 6;
             case "stick_l_sens": case "stick_l_dead": case "stick_r_sens": case "stick_r_dead":
             case "camera_sens": case "camera_area": case "analog_follow":
             case "pad_device": case "shoulder_buttons": case "touch_cursor_speed":
-                return t("Analog & gamepad", "Sticks & gamepad");
+                return 7;
             case "gyro": case "gyro_pose": case "gyro_sens": case "camera": case "camera_device":
-                return t("Sensor & kamera", "Sensors & camera");
-            case "hud_display": case "hud_cpu": case "hud_gpu": case "hud_power":
+                return 8;
+            case "frame_rate": case "framegen": case "freq_test": case "adpf": case "mapped_cache":
+            case "texture_budget_mb": case "thread_mode": case "shader_prep":
+                return 9;
+            case "hud_display": case "osd": case "hud_cpu": case "hud_gpu": case "hud_power":
             case "hud_fps": case "hud_graph": case "hud_ram": case "hud_tmp":
-                return t("HUD performa", "Performance HUD");
+                return 10;
             case "hud_perf_layout": case "hud_x": case "hud_y": case "hud_scale_w": case "hud_scale_h":
-                return t("Posisi & ukuran HUD", "HUD position & size");
+                return 11;
             case "hud_opacity": case "hud_background": case "hud_bg_opacity":
-                return t("Tampilan HUD", "HUD appearance");
-            case "framegen": case "mapped_cache": case "thread_mode": case "texture_budget_mb": case "shader_prep":
-                return t("Mesin", "Engine");
+                return 12;
             case "perf_log": case "diag_hitch":
-                return t("Diagnosis", "Diagnostics");
-            case "menu_lang":
-                return t("Bahasa menu", "Menu language");
+                return 13;
             default:
-                return tabLabel(tab);
+                return 14;
+        }
+    }
+
+    private int settingOrderRank(String key) {
+        int sub;
+        switch (key) {
+            case "frame_rate": sub = 0; break;
+            case "framegen": sub = 1; break;
+            case "freq_test": sub = 2; break;
+            case "adpf": sub = 7; break;
+            case "mapped_cache": sub = 3; break;
+            case "texture_budget_mb": sub = 4; break;
+            case "thread_mode": sub = 5; break;
+            case "shader_prep": sub = 6; break;
+            case "perf_log": sub = 0; break;
+            case "diag_hitch": sub = 1; break;
+            default: sub = 50; break;
+        }
+        return settingGroupCategory(key) * 100 + sub;
+    }
+
+    private String settingGroup(String tab, String key) {
+        switch (settingGroupCategory(key)) {
+            case 0: return t("Resolusi", "Resolution");
+            case 1: return t("Layar", "Screen");
+            case 2: return t("Gambar & filter", "Picture & filters");
+            case 3: return t("Filter layar", "Screen filter");
+            case 4: return t("Efek, bayangan & tekstur", "Effects, shadow & textures");
+            case 5: return t("Game", "Game");
+            case 6: return t("Tombol layar & sentuh", "On-screen buttons & touch");
+            case 7: return t("Analog, kamera & stik", "Sticks, camera & gamepad");
+            case 8: return t("Sensor & kamera", "Sensors & camera");
+            case 9: return t("Kecepatan", "Speed");
+            case 10: return t("Tampilkan info performa", "Show performance info");
+            case 11: return t("Posisi & ukuran info", "Info position & size");
+            case 12: return t("Tampilan info", "Info appearance");
+            case 13: return t("Diagnosis", "Diagnostics");
+            default: return tabLabel(tab);
         }
     }
 
@@ -1775,14 +1892,14 @@ public class SetupActivity extends Activity {
         TextView help = new TextView(this);
         help.setText(t("Pilih mode dan slot M1-M8, lalu ketuk tombol Vita yang "
                         + "ditekan bersamaan. Slot kosong = tombol macro tidak tampil. "
-                        + "Posisi/ukuran/opacity/label diatur sambil bermain (edit posisi). "
+                        + "Posisi/ukuran/kepekatan/tulisan diatur sambil bermain (edit posisi). "
                         + "Frantic/Aerial bawaan berurutan (R dulu, lalu Triangle/Circle); "
-                        + "jedanya setting Delay langkah macro di daftar Controls di bawah (bawaan 300 ms).",
+                        + "jedanya setting Jeda macro di daftar Kontrol di bawah (bawaan 300 ms).",
                 "Pick a mode and slot M1-M8, then tap the Vita buttons pressed "
                         + "together. An empty slot shows no macro button. "
                         + "Position/size/opacity/label are set while playing (edit positions). "
                         + "Built-in Frantic/Aerial are sequential (R first, then Triangle/Circle); "
-                        + "the gap is the Macro step delay setting in the Controls list below (default 300 ms)."));
+                        + "the gap is the Macro delay setting in the Controls list below (default 300 ms)."));
         help.setTextColor(INK_DIM);
         help.setTextSize(13);
         box.addView(help);
@@ -1874,12 +1991,24 @@ public class SetupActivity extends Activity {
         addChipGrid(box, actions, 2, density);
         refresh[0].run();
         TextView divider = new TextView(this);
-        divider.setText(t("SETTING CONTROLS LAIN", "OTHER CONTROLS SETTINGS"));
+        divider.setText(t("SETTING KONTROL LAIN", "OTHER CONTROL SETTINGS"));
         divider.setTextColor(GOLD);
         divider.setTextSize(12);
         divider.setLetterSpacing(0.12f);
         divider.setPadding(0, Math.round(10 * density), 0, Math.round(4 * density));
         box.addView(divider);
+    }
+
+    /* v194: reset semua setting in-game (dulu tombol tab Help, sekarang
+     * baris BAHASA). Konfirmasi + resetAll yang sama persis; save game
+     * dan identitas tidak dihapus. */
+    private void confirmResetAllSettings() {
+        showStyled(new AlertDialog.Builder(this)
+                .setTitle(t("Reset semua setting?", "Reset all settings?"))
+                .setMessage(t("Semua setting in-game kembali ke default. Save game dan identitas tidak dihapus.",
+                        "All in-game settings return to defaults. Game saves and identity are not deleted."))
+                .setPositiveButton("Reset", (d, w) -> writeSettingAsync(() -> settingsStore.resetAll()))
+                .setNegativeButton(t("Batal", "Cancel"), null));
     }
 
     private void showTabSettings(String tab) {
@@ -1897,10 +2026,8 @@ public class SetupActivity extends Activity {
          * sinkron dua arah sama seperti sebelumnya. */
         /* v111: no settings header/logo here (v108 had none) */
         TextView note = new TextView(this);
-        note.setText(t("Sama seperti menu " + tabLabel(tab) + " dalam game, tersinkron dua arah. "
-                        + "Dari sini berlaku mulai Main berikutnya; chip di tiap baris = kapan terasa bila diubah dalam game.",
-                "Same as the in-game " + tabLabel(tab) + " menu, synced both ways. "
-                        + "From here it applies from the next Play; each row chip = when an in-game change is felt."));
+        note.setText(t("Sama seperti dalam game, tersinkron. Dari sini berlaku Main berikutnya.",
+                "Same as in game, synced. From here it applies next Play."));
         note.setTextColor(INK_DIM);
         note.setTextSize(12);
         note.setPadding(0, 0, 0, Math.round(8 * density));
@@ -1935,7 +2062,7 @@ public class SetupActivity extends Activity {
             /* Reset ke Lowest: menerapkan ulang default Lowest sekali,
              * menimpa pilihan individual terkait Lowest (label jelas). */
             Button resetLowest = new Button(this);
-            resetLowest.setText(t("Reset ke Lowest (terapkan ulang default Lowest)",
+            resetLowest.setText(t("Reset ke Paling ringan (terapkan ulang defaultnya)",
                     "Reset to Lowest (reapply Lowest defaults)"));
             resetLowest.setSingleLine(false);
             resetLowest.setMinWidth(0);
@@ -1949,7 +2076,7 @@ public class SetupActivity extends Activity {
             resetLowest.setOnClickListener(v -> confirmApplyLowest());
             box.addView(resetLowest);
             TextView rh = new TextView(this);
-            rh.setText(t("Memilih Lowest hanya menulis default sekali; sesudah itu tiap item bisa diubah satu-satu dan tidak ditimpa saat Main. Reset ini menimpa lagi pilihan individual terkait Lowest.",
+            rh.setText(t("Memilih Paling ringan hanya menulis default sekali; sesudah itu tiap item bisa diubah satu-satu dan tidak ditimpa saat Main. Reset ini menimpa lagi pilihan terkait Paling ringan.",
                     "Selecting Lowest only writes defaults once; afterwards each item can be changed individually and is not overwritten on Play. This reset overwrites those individual choices again."));
             rh.setTextColor(INK_DIM);
             rh.setTextSize(12);
@@ -1960,7 +2087,9 @@ public class SetupActivity extends Activity {
         int valueMaxW = Math.round(getResources().getDisplayMetrics().widthPixels * 0.30f);
         String lastGroup = null;
         LinearLayout groupBox = box;   /* v146: grup collapsible buka/tutup seperti MODS/Free Battle */
-        for (SettingsStore.Def def : SettingsStore.byTab(tab)) {
+        java.util.List<SettingsStore.Def> tabDefs = new ArrayList<>(SettingsStore.byTab(tab));
+        tabDefs.sort((a, b) -> Integer.compare(settingOrderRank(a.key), settingOrderRank(b.key)));
+        for (SettingsStore.Def def : tabDefs) {
             if (HIDDEN_SETTINGS.contains(def.key)) continue;   /* v109 simplified: rare/duplicate rows hidden, values kept */
             String group = settingGroup(tab, def.key);
             if (!group.equals(lastGroup)) {
@@ -2041,7 +2170,7 @@ public class SetupActivity extends Activity {
                 String[] resetLabels = {
                         t("Reset posisi tombol (", "Reset button positions (") + mode + ")",
                         t("Reset ukuran tombol (", "Reset button sizes (") + mode + ")",
-                        t("Reset opacity tombol (", "Reset button opacity (") + mode + ")"};
+                        t("Reset kepekatan tombol (", "Reset button opacity (") + mode + ")"};
                 String[] resetPrefixes = {
                         "osb_pos_" + mode + "_", "osb_scale_" + mode + "_",
                         "osb_alpha_" + mode + "_"};
@@ -2062,29 +2191,11 @@ public class SetupActivity extends Activity {
                 }
             }
             TextView hint = new TextView(this);
-            hint.setText(t("Posisi/ukuran/opacity/label per tombol diatur sambil bermain "
+            hint.setText(t("Posisi/ukuran/kepekatan/tulisan per tombol diatur sambil bermain "
                             + "(edit posisi di dalam game); hasilnya tersimpan di file yang sama.",
                     "Per-button position/size/opacity/label are set while playing "
                             + "(edit positions in game); results are saved to the same file."));
             box.addView(hint);
-        }
-        if ("Help".equals(tab)) {
-            Button resetAll = new Button(this);
-            resetAll.setText(t("Reset semua setting ke default", "Reset all settings to defaults"));
-            resetAll.setSingleLine(false);
-            resetAll.setMinWidth(0);
-            resetAll.setMinimumWidth(0);
-            resetAll.setLayoutParams(new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT));
-            styleValuePill(resetAll, false, density);
-            resetAll.setOnClickListener(v -> showStyled(new AlertDialog.Builder(this)
-                    .setTitle(t("Reset semua setting?", "Reset all settings?"))
-                    .setMessage(t("Semua setting in-game kembali ke default. Save game dan identitas tidak dihapus.",
-                            "All in-game settings return to defaults. Game saves and identity are not deleted."))
-                    .setPositiveButton("Reset", (d, w) -> writeSettingAsync(() -> settingsStore.resetAll()))
-                    .setNegativeButton(t("Batal", "Cancel"), null)));
-            box.addView(resetAll);
         }
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -2093,15 +2204,15 @@ public class SetupActivity extends Activity {
         scroll.setScrollbarFadingEnabled(false);   /* v80: scroll selalu terlihat */
         scroll.addView(box);
         /* Tab pill seperti in-game, tetap terlihat saat daftar di-scroll:
-         * Tampilan/Game/Kontrol/Performa/Bantuan (ID) atau Display/Game/
-         * Controls/Performance/Help (EN). Tab aktif amber; ketuk tab lain
+         * Tampilan/Game/Kontrol/Performa (ID) atau Display/Game/
+         * Controls/Performance (EN); Help dihapus v194. Tab aktif amber; ketuk tab lain
          * menutup dialog ini lalu membuka tab itu (setting sama persis).
          * Lebar berbobot sama + minWidth 0: aman 1600x720 s.d. 2400x1080. */
         final AlertDialog[] holder = new AlertDialog[1];
         LinearLayout tabBar = new LinearLayout(this);
         tabBar.setOrientation(LinearLayout.HORIZONTAL);
         tabBar.setPadding(pad, Math.round(8 * density), pad, Math.round(4 * density));
-        for (String other : new String[] {"Display", "Performance", "Game", "Controls", "Help"}) {
+        for (String other : new String[] {"Display", "Performance", "Game", "Controls"}) {   /* v194: pill Help dihapus, menu_lang+reset di BAHASA */
             Button tabButton = new Button(this);
             tabButton.setText(tabLabel(other));
             tabButton.setSingleLine(true);
@@ -2187,8 +2298,75 @@ public class SetupActivity extends Activity {
         return best;
     }
 
+    /* Peringatan sebelum menyalakan Mode performa: Batal = tetap mati,
+     * tidak ada yang ditulis. Mematikan tidak perlu konfirmasi. */
+    private void confirmPerformanceMode(SettingsStore.Def def, Button button) {
+        showStyled(new AlertDialog.Builder(this)
+                .setTitle(t("Mode performa", "Performance mode"))
+                .setMessage(t("Mode performa membantu menjaga kecepatan saat bermain, "
+                                + "tetapi HP bisa lebih panas dan baterai lebih cepat habis.\n\n"
+                                + "Nyalakan Mode performa?",
+                        "Performance mode helps keep speed up while playing, "
+                                + "but the phone can get hotter and the battery can drain faster.\n\n"
+                                + "Turn on Performance mode?"))
+                .setPositiveButton(t("Nyalakan", "Turn on"),
+                        (d, w) -> applySettingValue(def, "1", button))
+                .setNegativeButton(t("Batal", "Cancel"), null));
+    }
+
+    /* Peringatan resolusi di atas 2x: Batal = pilihan lama tetap dipakai,
+     * tidak ada yang ditulis. */
+    private void confirmHighResolution(String label, Runnable apply) {
+        showStyled(new AlertDialog.Builder(this)
+                .setTitle(t("Resolusi di atas 2x", "Resolution above 2x"))
+                .setMessage(t(label + " sangat berat. HP bisa lebih panas, "
+                                + "memori yang dipakai lebih besar, dan FPS bisa turun.\n\n"
+                                + "Tetap pakai resolusi ini?",
+                        label + " is very heavy. The phone can get hotter, "
+                                + "more memory is used, and FPS can drop.\n\n"
+                                + "Use this resolution anyway?"))
+                .setPositiveButton(t("Tetap pakai", "Use anyway"), (d, w) -> apply.run())
+                .setNegativeButton(t("Batal", "Cancel"), null));
+    }
+
     private void editSetting(SettingsStore.Def def, Button button) {
-        String current = settingsStore.get(def.key);
+        String current = "mob_res_pct".equals(def.key)
+                ? Integer.toString(settingsStore.mobResPct())   /* vc217 legacy fallback */
+                : settingsStore.get(def.key);
+        if ("freq_test".equals(def.key) && !"1".equals(current)) {
+            confirmPerformanceMode(def, button);
+            return;
+        }
+        if ("render_scale".equals(def.key)) {
+            /* Pilihan resolusi utama yang sama dengan panel GRAFIK:
+             * 1/1,5/2/2,5/3/4/5/6x, tanpa 0,5x/0,75x. Di atas 2x
+             * perlu konfirmasi; Batal mempertahankan pilihan lama. */
+            String[] values = {"1", "1.5", "2", "2.5", "3", "4", "5", "6"};
+            String[] labels = {
+                t("1x (default) — 960x544", "1x (default) — 960x544"),
+                t("1,5x — 1440x816", "1.5x — 1440x816"),
+                "2x — 1920x1080",
+                t("2,5x — 2400x1360", "2.5x — 2400x1360"),
+                "3x — 2880x1632",
+                "4x — 3840x2176",
+                "5x — 4800x2720",
+                "6x — 5760x3264"
+            };
+            int checked = -1;
+            for (int i = 0; i < values.length; i++)
+                if (values[i].equals(current)) checked = i;
+            showStyled(new AlertDialog.Builder(this).setTitle(settingLabel(def.key))
+                    .setSingleChoiceItems(labels, checked, (d, which) -> {
+                        d.dismiss();
+                        if (Double.parseDouble(values[which]) > 2)
+                            confirmHighResolution(labels[which].split(" —")[0],
+                                    () -> applySettingValue(def, values[which], button));
+                        else
+                            applySettingValue(def, values[which], button);
+                    })
+                    .setNegativeButton(t("Batal", "Cancel"), null));
+            return;
+        }
         if (def.type == SettingsStore.Type.BOOL) {
             applySettingValue(def, "1".equals(current) ? "0" : "1", button);
             return;
@@ -2221,7 +2399,7 @@ public class SetupActivity extends Activity {
         }
         /* INT/FLOAT: slider dalam rentang katalog. INT kecil (post_aa,
          * anisotropy, frame_rate...) tetap slider langkah 1; anisotropy
-         * dibulatkan ke 1/2/4/8/16 dan frame_rate ke 30/60 saat simpan. */
+         * dibulatkan ke 1/2/4/8/16 dan frame_rate ke 30/45/60/90/120 saat simpan. */
         double min = Double.isNaN(def.min) ? 0 : def.min;
         double max = Double.isNaN(def.max) ? 1 : def.max;
         double cur;
@@ -2240,9 +2418,10 @@ public class SetupActivity extends Activity {
         Runnable updateText = () -> {
             double v = min + (max - min) * seek.getProgress() / steps;
             if ("anisotropy".equals(def.key)) v = snapAniso(v);
-            if ("frame_rate".equals(def.key)) v = v < 37.5 ? 30 : v < 52.5 ? 45 : 60;
+            if ("frame_rate".equals(def.key)) v = v < 37.5 ? 30 : v < 52.5 ? 45 : v < 75 ? 60 : v < 105 ? 90 : 120;
             if ("effect_scale".equals(def.key)) v = v < 0.625 ? 0.5 : v < 0.875 ? 0.75 : 1.0;
             if ("texture_budget_mb".equals(def.key)) v = Math.round(v / 32.0) * 32;
+            if ("mob_res_pct".equals(def.key)) v = Math.max(10, Math.min(100, Math.round(v / 5.0) * 5));   /* vc217 slider langkah 5% */
             valueText.setText(formatSettingValue(def,
                     def.type == SettingsStore.Type.INT
                             ? Integer.toString((int) Math.round(v))
@@ -2276,11 +2455,13 @@ public class SetupActivity extends Activity {
                     if ("anisotropy".equals(def.key)) {
                         value = Integer.toString(snapAniso(v));
                     } else if ("frame_rate".equals(def.key)) {
-                        value = v < 37.5 ? "30" : v < 52.5 ? "45" : "60";
+                        value = v < 37.5 ? "30" : v < 52.5 ? "45" : v < 75 ? "60" : v < 105 ? "90" : "120";
                     } else if ("effect_scale".equals(def.key)) {
                         value = v < 0.625 ? "0.5" : v < 0.875 ? "0.75" : "1";
                     } else if ("texture_budget_mb".equals(def.key)) {
                         value = Integer.toString((int) (Math.round(v / 32.0) * 32));
+                    } else if ("mob_res_pct".equals(def.key)) {
+                        value = Integer.toString((int) Math.max(10, Math.min(100, Math.round(v / 5.0) * 5)));
                     } else if (def.type == SettingsStore.Type.INT) {
                         value = Integer.toString((int) Math.round(v));
                     } else {
@@ -2311,10 +2492,30 @@ public class SetupActivity extends Activity {
                     this::showAddonImportChoice));
             rows.add(new PanelRow(t("Update / DLC terpasang", "Installed update / DLC"), t("Kelola", "Manage"),
                     this::showInstalledAddons));
-            rows.add(new PanelRow(t("Setting Game", "Game settings"), t("Sama seperti dalam game", "Same as in game"),
+            /* v194: toggle DLC kostum patch (dlc_patch_costume, default
+             * mati) tepat di bawah Update/DLC; baris katalognya di tab
+             * Game disembunyikan supaya tidak dobel. Key/nilai sama. */
+            boolean dlcCostume = settingsStore != null
+                    && settingsStore.getBool("dlc_patch_costume", false);
+            rows.add(new PanelRow(t("Kostum DLC patch", "Patch DLC costumes"),
+                    dlcCostume ? t("Nyala", "On") : t("Mati", "Off"),
+                    () -> {
+                        boolean now = settingsStore != null
+                                && settingsStore.getBool("dlc_patch_costume", false);
+                        writeSettingAsync(() -> settingsStore.setBool("dlc_patch_costume", !now));
+                        toast(t("Kostum DLC patch ", "Patch DLC costumes ")
+                                + (!now ? t("dinyalakan", "turned on") : t("dimatikan", "turned off"))
+                                + t("; berlaku mulai Main berikutnya.", "; applies from the next Play."));
+                    }));
+            rows.add(new PanelRow(t("Semua setting game", "All game settings"), t("Sama seperti dalam game", "Same as in game"),
                     () -> showTabSettings("Game")));
-            rows.add(new PanelRow(t("Setting Help", "Help settings"), t("Bahasa menu, reset setting", "Menu language, reset settings"),
-                    () -> showTabSettings("Help")));
+            rows.add(new PanelRow(t("Simpan setting ke file", "Save settings to file"),
+                    t("Tanpa mod", "No mods"), this::chooseSettingsBackupDestination));
+            rows.add(new PanelRow(t("Pulihkan setting dari file", "Restore settings from file"),
+                    t("Mod tidak diubah", "Mods unchanged"), this::chooseSettingsBackupSource));
+            /* v197: DRIVER menu utama lagi, jadi baris SISTEM v194
+             * dihapus (tidak dobel). Pintu Help tetap tidak ada
+             * (menu_lang + reset di BAHASA). */
             rows.add(new PanelRow(t("Versi", "Version"), versionLabel(), null));
             /* v84: referensi build + kredit background, bisa diketuk (browser).
              * Kredit Naliylul tetap paling bawah (v80, diganti v132). */
@@ -2323,12 +2524,211 @@ public class SetupActivity extends Activity {
             rows.add(new PanelRow("Background: Senran Kagura - Miyabi \u2014 Hyper///Soby", "Steam",
                     () -> openExternalUrl("https://steamcommunity.com/sharedfiles/filedetails/?id=1778727751")));
             rows.add(new PanelRow(t("Kredit", "Credit"), "Naliylul", null));   /* v80/v132: paling bawah SYSTEM */
-            return new Panel("07", menuTitle(6),
-                    t("Kirim log, import update / DLC dari "
-                            + "ZIP (app/patch/addcont) atau PKG + work.bin, dan setting sistem.",
-                      "Send log, import update / DLC from "
-                            + "a ZIP (app/patch/addcont) or PKG + work.bin, and system settings."), 8, rows);
+            return new Panel(menuTitle(8),
+                    t("Kirim log, update/DLC, dan versi.",
+                      "Send log, update/DLC, and version."), 8, rows);
         });
+    }
+
+    /* Save/restore setting APK untuk A/B APK vs mod. File JSON hanya
+     * berisi allowlist SettingsBackup: mod (file/nama/urutan/on-off dan
+     * setting Miyabi), save game, DLC/update terpasang, patch bahasa,
+     * driver kustom, dan identitas tidak ikut dan tidak diubah restore. */
+    private java.util.Map<String, Object> launcherSettingsPrefs() {
+        android.content.SharedPreferences p =
+                getSharedPreferences("senran", MODE_PRIVATE);
+        java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+        out.put("preset", p.getString("preset", "seimbang"));
+        out.put("render", p.getString("render", "1x"));
+        out.put("shadow", p.getString("shadow", "asli"));
+        out.put("aspect", p.getString("aspect", "asli"));
+        out.put("hud", p.getBoolean("hud", true));
+        out.put("ui_lang", p.getString("ui_lang", "id"));
+        out.put("freebattle_isolate", p.getBoolean("freebattle_isolate", true));
+        return out;
+    }
+
+    private void chooseSettingsBackupDestination() {
+        if (busy || settingsStore == null) return;
+        Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        save.addCategory(Intent.CATEGORY_OPENABLE);
+        save.setType("application/json");
+        save.putExtra(Intent.EXTRA_TITLE, "senran-settings.json");
+        try {
+            startActivityForResult(save, SAVE_SETTINGS_BACKUP);
+        } catch (ActivityNotFoundException e) {
+            toast(t("Pemilih file Android tidak tersedia.",
+                    "Android's file picker is unavailable."));
+        }
+    }
+
+    private void chooseSettingsBackupSource() {
+        if (busy || settingsStore == null) return;
+        Intent open = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        open.addCategory(Intent.CATEGORY_OPENABLE);
+        open.setType("*/*");
+        open.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
+                "application/json", "text/plain", "application/octet-stream"});
+        try {
+            startActivityForResult(open, PICK_SETTINGS_BACKUP);
+        } catch (ActivityNotFoundException e) {
+            toast(t("Pemilih file Android tidak tersedia.",
+                    "Android's file picker is unavailable."));
+        }
+    }
+
+    private void exportSettingsBackup(Uri destination) {
+        setSettingsBusy(t("Menyimpan setting...", "Saving settings..."));
+        new Thread(() -> {
+            String error = null;
+            int count = 0;
+            try {
+                SettingsBackup.Backup backup = SettingsBackup.capture(
+                        settingsStore, launcherSettingsPrefs());
+                count = backup.settings.size() + backup.launcher.size();
+                byte[] bytes = SettingsBackup.encode(
+                        backup, System.currentTimeMillis())
+                        .getBytes(StandardCharsets.UTF_8);
+                try (OutputStream out = getContentResolver().openOutputStream(destination, "wt")) {
+                    if (out == null) throw new java.io.IOException("file tujuan tidak bisa dibuka");
+                    out.write(bytes);
+                    out.flush();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "save setting gagal", e);
+                error = e.getMessage();
+            }
+            final String message = error;
+            final int saved = count;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                setSettingsBusy(null);
+                if (message == null) {
+                    toast(t("Setting tersimpan (" + saved + " item). Mod tidak ikut.",
+                            "Settings saved (" + saved + " items). Mods are not included."));
+                    if (menu != null) menu.refresh();
+                } else {
+                    toast(t("Gagal menyimpan setting: ", "Could not save settings: ") + message);
+                }
+            });
+        }, "settings-backup-save").start();
+    }
+
+    private void readSettingsBackup(Uri source) {
+        setSettingsBusy(t("Membaca file setting...", "Reading settings file..."));
+        new Thread(() -> {
+            SettingsBackup.Backup backup = null;
+            String error = null;
+            try (InputStream in = getContentResolver().openInputStream(source)) {
+                if (in == null) throw new java.io.IOException("file setting tidak bisa dibuka");
+                java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                int n;
+                while ((n = in.read(chunk)) >= 0) {
+                    if (bytes.size() + n > SettingsBackup.MAX_BYTES)
+                        throw new IllegalArgumentException("file setting terlalu besar");
+                    bytes.write(chunk, 0, n);
+                }
+                backup = SettingsBackup.decode(
+                        new String(bytes.toByteArray(), StandardCharsets.UTF_8));
+            } catch (Exception e) {
+                Log.w(TAG, "baca save setting gagal", e);
+                error = e.getMessage();
+            }
+            final SettingsBackup.Backup parsed = backup;
+            final String message = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                setSettingsBusy(null);
+                if (parsed == null) {
+                    toast(t("File setting tidak sah: ", "Invalid settings file: ") + message);
+                    return;
+                }
+                confirmRestoreSettingsBackup(parsed);
+            });
+        }, "settings-backup-read").start();
+    }
+
+    private void confirmRestoreSettingsBackup(SettingsBackup.Backup backup) {
+        int count = backup.settings.size() + backup.launcher.size();
+        String ignored = backup.ignoredKeys > 0
+                ? t("\n" + backup.ignoredKeys + " item tak dikenal/mod di file diabaikan.",
+                    "\n" + backup.ignoredKeys + " unknown/mod items in the file will be ignored.")
+                : "";
+        showStyled(new AlertDialog.Builder(this)
+                .setTitle(t("Pulihkan setting?", "Restore settings?"))
+                .setMessage(t("Setting APK sekarang diganti persis isi file (" + count
+                                + " item). Mod yang terpasang tidak diubah, save game tidak disentuh. "
+                                + "Berlaku mulai Main berikutnya.",
+                                "Current APK settings will be replaced exactly with the file (" + count
+                                + " items). Installed mods are unchanged and game saves are untouched. "
+                                + "Applies from the next Play.") + ignored)
+                .setPositiveButton(t("Pulihkan", "Restore"),
+                        (d, w) -> restoreSettingsBackup(backup))
+                .setNegativeButton(t("Batal", "Cancel"), null));
+    }
+
+    private void restoreSettingsBackup(SettingsBackup.Backup backup) {
+        setSettingsBusy(t("Memulihkan setting...", "Restoring settings..."));
+        new Thread(() -> {
+            String error = null;
+            SettingsBackup.Backup before = null;
+            try {
+                before = SettingsBackup.capture(settingsStore, launcherSettingsPrefs());
+                applySettingsBackup(backup);
+            } catch (Exception e) {
+                Log.w(TAG, "restore setting gagal", e);
+                error = e.getMessage();
+                if (before != null) {
+                    try { applySettingsBackup(before); }
+                    catch (Exception rollback) {
+                        Log.w(TAG, "rollback restore setting gagal", rollback);
+                        error += "; rollback: " + rollback.getMessage();
+                    }
+                }
+            }
+            final String message = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                setSettingsBusy(null);
+                uiEnglishCache = null;
+                refreshLauncherLabels();
+                refreshMacroSummaryCache();
+                refreshFpsLabelCache();
+                if (menu != null) menu.refresh();
+                if (message == null) {
+                    toast(t("Setting dipulihkan. Mod tidak diubah; berlaku Main berikutnya.",
+                            "Settings restored. Mods unchanged; applies next Play."));
+                } else {
+                    toast(t("Gagal memulihkan setting: ",
+                            "Could not restore settings: ") + message);
+                }
+            });
+        }, "settings-backup-restore").start();
+    }
+
+    private void applySettingsBackup(SettingsBackup.Backup backup) throws Exception {
+        SettingsBackup.RestorePlan plan =
+                SettingsBackup.restorePlan(settingsStore, backup);
+        settingsStore.apply(plan.settingChanges);
+
+        android.content.SharedPreferences.Editor edit =
+                getSharedPreferences("senran", MODE_PRIVATE).edit();
+        for (String key : new String[] {"preset", "render", "shadow", "aspect",
+                "hud", "ui_lang", "freebattle_isolate"}) edit.remove(key);
+        for (java.util.Map.Entry<String, Object> e : plan.launcherValues.entrySet()) {
+            if (e.getValue() instanceof Boolean)
+                edit.putBoolean(e.getKey(), (Boolean) e.getValue());
+            else
+                edit.putString(e.getKey(), String.valueOf(e.getValue()));
+        }
+        if (!edit.commit()) throw new java.io.IOException("pref launcher tidak bisa disimpan");
+
+        /* Cermin pref lama mengikuti settings.ini hasil restore. */
+        settingsStore.importRenderChoice(this);
+        settingsStore.importShadowChoice(this);
+        settingsStore.importAspectChoice(this);
+        settingsStore.importHudChoice(this);
     }
 
     /* v48 update/DLC. Batas penting: kode native APK ini hasil recompile
@@ -2353,7 +2753,7 @@ public class SetupActivity extends Activity {
                         + "di port ini (kode APK hasil recompile eboot v1.00), jadi hanya file datanya yang "
                         + "dipasang sebagai lapisan di atas game dasar — di bawah semua mod pengguna "
                         + "(mod > update/DLC > game dasar). Game dasar tidak diubah; lapisan update dan DLC "
-                        + "bisa dimatikan/dihapus dari menu Update / DLC terpasang. Sifatnya eksperimental: "
+                        + "bisa dimatikan/dihapus dari menu Update / DLC terpasang. Belum tentu cocok: "
                         + "data update bisa saja mengharapkan eboot baru. File update juga menimpa patch "
                         + "Bahasa Indonesia pada file yang sama. Berlaku mulai Main berikutnya.",
                       "From a ZIP: a .zip holding app/ and/or patch/ folders "
@@ -2366,8 +2766,8 @@ public class SetupActivity extends Activity {
                         + "cannot run in this port (the APK code is recompiled from the v1.00 eboot), so only "
                         + "its data files are installed as a layer over the base game — below every user mod "
                         + "(mods > update/DLC > base game). The base game is unchanged; the update layer and "
-                        + "DLC can be turned off/removed from the Installed update / DLC menu. It is "
-                        + "experimental: update data may expect a new eboot. Update files also overwrite the "
+                        + "DLC can be turned off/removed from the Installed update / DLC menu. It may not "
+                        + "match: update data may expect a new eboot. Update files also overwrite the "
                         + "Indonesian patch on the same files. Applies from the next Play."))
                 .setPositiveButton(t("Import ZIP", "Import ZIP"),
                         (d, w) -> chooseImporterFile(PICK_ADDON_ZIP))
@@ -2614,53 +3014,72 @@ public class SetupActivity extends Activity {
      * 60/framegen dipilih. Dibaca onDraw, jadi di-cache seperti
      * macroSummaryCache dan diperbarui di onResume (perubahan dalam
      * game), sesudah tiap tulisan setting launcher selesai, dan saat
-     * bahasa UI diganti. v90: framegen bisa digabung dengan Native 45/60;
+     * bahasa UI diganti. Framegen sah: 30->45/60, 45->90, 60->120;
      * kombinasi tidak valid dilabeli apa adanya. */
     private volatile String fpsLabelCache = "30 FPS";
     private void refreshFpsLabelCache() {
         if (settingsStore == null) return;
         int frameRate = settingsStore.getInt("frame_rate", 30);
         int fg = settingsStore.getInt("framegen", 0);
-        int mult = fg == 150 ? 150 : fg == 200 ? 200 : fg == 1 && frameRate == 30 ? 200 : 0;
-        boolean valid = (frameRate == 30 && (mult == 150 || mult == 200))
-                || ((frameRate == 45 || frameRate == 60) && mult == 200);
-        String baseLabel = frameRate >= 60 ? "Native 60" : frameRate >= 45 ? "Native 45" : "30";
-        fpsLabelCache = valid ? baseLabel + "\u2192" + (frameRate * mult / 100) + " FPS Framegen"
-                : mult != 0 || fg != 0 ? baseLabel + " FPS (" + t("framegen tidak valid", "framegen invalid") + ")"
+        int snapped = frameRate >= 120 ? 120 : frameRate >= 90 ? 90
+                : frameRate >= 60 ? 60 : frameRate >= 45 ? 45 : 30;
+        int mult = fg == 150 ? 150 : fg == 200 ? 200 : fg == 1 && snapped == 30 ? 200 : 0;
+        boolean valid = (snapped == 30 && (mult == 150 || mult == 200))
+                || ((snapped == 45 || snapped == 60) && mult == 200);
+        String baseLabel = Integer.toString(snapped);
+        fpsLabelCache = valid ? baseLabel + "\u2192" + (snapped * mult / 100) + " FPS"
+                : mult != 0 || fg != 0 ? baseLabel + " FPS (" + t("frame tambahan tidak dipakai", "extra frames not used") + ")"
                 : baseLabel + " FPS";
     }
     private String fpsLabel() { return fpsLabelCache; }
 
     private String renderLabel() {
-        String render = getSharedPreferences("senran", MODE_PRIVATE).getString("render", "1x");
-        if ("1_5x".equals(render)) return t("1,5x (1440x816)", "1.5x (1440x816)");
-        if ("2x_penuh".equals(render)) return t("2x Penuh", "2x Full");
-        if ("2x_pintar".equals(render)) return t("2x Pintar (3D 2x + efek 1x)", "2x Smart (3D 2x + effects 1x)");
-        return "1x (default)";
+        double scale = settingsStore == null ? 1 : settingsStore.getFloat("render_scale", 1);
+        int mode = settingsStore == null ? 0 : settingsStore.getInt("render_scale_mode", 0);
+        if (scale < 1) scale = 1;   /* nilai lama 0,5x/0,75x dimigrasi ke 1x */
+        String n = SettingsStore.formatFloat(scale);
+        if (t("id", "en").equals("id")) n = n.replace('.', ',');
+        if (scale == 2 && mode == 1) return t("2x Smart", "2x Smart");
+        if (scale == 1) return "1x (default)";
+        return n + "x";
     }
 
     private void showRenderSettings() {
         String[] labels = {
-            t("1x (default) — 960x544, paling ringan; rekomendasi untuk framegen 30 ke 60",
-              "1x (default) — 960x544, lightest; recommended for 30-to-60 framegen"),
-            t("1,5x — 1440x816, di antara 1x dan 2x; framegen boleh",
-              "1.5x — 1440x816, between 1x and 2x; framegen allowed"),
-            t("2x Penuh — semua (3D + efek/2D) 1920x1080; paling berat, framegen bisa tapi menambah beban GPU",
-              "2x Full — everything (3D + effects/2D) 1920x1080; heaviest, framegen works but adds GPU load"),
-            t("2x Pintar — 3D 2x (1920x1080), efek/2D besar digambar 1x lalu digabung; lebih ringan dari 2x Penuh bila efeknya yang berat",
-              "2x Smart — 3D at 2x (1920x1080), large effects/2D drawn at 1x then composited; lighter than 2x Full when effects are the heavy part")
+            t("1x (default) — 960x544, paling ringan", "1x (default) — 960x544, lightest"),
+            t("1,5x — 1440x816, lebih tajam", "1.5x — 1440x816, sharper"),
+            t("2x Full — 1920x1080, semua gambar 2x", "2x Full — 1920x1080, everything at 2x"),
+            t("2x Smart — gambar utama 2x, efek dan 2D lebih ringan",
+              "2x Smart — main picture 2x, effects and 2D lighter"),
+            t("2,5x — 2400x1360, sangat berat", "2.5x — 2400x1360, very heavy"),
+            t("3x — 2880x1632, sangat berat", "3x — 2880x1632, very heavy"),
+            t("4x — 3840x2176, sangat berat", "4x — 3840x2176, very heavy"),
+            t("5x — 4800x2720, sangat berat", "5x — 4800x2720, very heavy"),
+            t("6x — 5760x3264, sangat berat", "6x — 5760x3264, very heavy")
         };
-        String[] values = {"1x", "1_5x", "2x_penuh", "2x_pintar"};
-        String render = getSharedPreferences("senran", MODE_PRIVATE).getString("render", "1x");
-        int current = "1_5x".equals(render) ? 1 : "2x_penuh".equals(render) ? 2 : "2x_pintar".equals(render) ? 3 : 0;
-        showStyled(new AlertDialog.Builder(this).setTitle("Render")
+        String[] values = {"1x", "1_5x", "2x_penuh", "2x_pintar", "2_5x", "3x", "4x", "5x", "6x"};
+        double[] scales = {1, 1.5, 2, 2, 2.5, 3, 4, 5, 6};
+        double scale = settingsStore == null ? 1 : settingsStore.getFloat("render_scale", 1);
+        int mode = settingsStore == null ? 0 : settingsStore.getInt("render_scale_mode", 0);
+        int current = -1;
+        for (int i = 0; i < values.length; i++)
+            if (scales[i] == scale && (scale != 2 || (i == 3) == (mode == 1))) current = i;
+        showStyled(new AlertDialog.Builder(this)
+                .setTitle(t("Resolusi", "Resolution"))
                 .setSingleChoiceItems(labels, current, (d, which) -> {
-                    writeSettingAsync(() -> settingsStore.exportRenderChoice(this, values[which]));
-                    Toast.makeText(this, "Render " + labels[which].split(" —")[0]
-                            + t(" dipakai mulai Main berikutnya dan menimpa skala resolusi di dalam game",
-                                " applies from the next Play and overrides the in-game resolution scale"),
-                            Toast.LENGTH_LONG).show();
                     d.dismiss();
+                    Runnable apply = () -> {
+                        writeSettingAsync(() -> settingsStore.exportRenderChoice(this, values[which]));
+                        Toast.makeText(this, t("Resolusi utama ", "Main resolution ")
+                                + labels[which].split(" —")[0]
+                                + t(" dipakai mulai Main berikutnya.",
+                                    " applies from the next Play."),
+                                Toast.LENGTH_LONG).show();
+                    };
+                    if (scales[which] > 2)
+                        confirmHighResolution(labels[which].split(" —")[0], apply);
+                    else
+                        apply.run();
                 })
                 .setNegativeButton(t("Batal", "Cancel"), null));
     }
@@ -2672,12 +3091,12 @@ public class SetupActivity extends Activity {
 
     private void showEffectsSettings() {
         String[] labels = {
-            t("Penuh — semua efek seperti aslinya (default; Maksimal memaksa ini)",
-              "Full — all effects as original (default; Maximum forces this)"),
-            t("Dikurangi — separuh draw efek transparan dibuang (pilihan Lowest)",
-              "Reduced — half the transparent effect draws dropped (the Lowest choice)"),
-            t("Mati — draw efek transparan yang dites kedalaman dilewati; karakter, dunia, UI dan dialog tetap",
-              "Off — transparent depth-tested effect draws are skipped; characters, world, UI and dialogue stay")
+            t("Penuh — semua efek seperti aslinya (default; Maksimal memakai ini)",
+              "Full — all effects as original (default; Maximum uses this)"),
+            t("Dikurangi — partikel/efek transparan 0,5x, semua dipertahankan bila bisa (fallback separuh)",
+              "Reduced — transparent particles/effects at 0.5x, all kept when possible (half fallback)"),
+            t("Mati — tanpa efek transparan; karakter dan menu tetap tampil",
+              "Off — no transparent effects; characters and menus still show")
         };
         int current = Math.max(0, Math.min(2, settingsStore.getInt("effects_mode", 0)));
         showStyled(new AlertDialog.Builder(this).setTitle(t("Efek", "Effects"))
@@ -2694,17 +3113,17 @@ public class SetupActivity extends Activity {
 
     private String shadowLabel() {
         int v = settingsStore == null ? 0 : settingsStore.getInt("shadow_mode", 0);
-        return v == 1 ? t("Setengah", "Half") : v == 2 ? t("Mati", "Off") : t("Asli", "Native");
+        return v == 1 ? t("Setengah", "Half") : v == 2 ? t("Mati", "Off") : t("Asli", "Original");
     }
 
     private void showShadowSettings() {
         String[] labels = {
-            t("Asli — bayangan original seperti game/Vita3K (default; Maksimal memaksa ini)",
-              "Native — the original shadow like the game/Vita3K (default; Maximum forces this)"),
-            t("Setengah — bayangan diperbarui tiap dua frame, lebih ringan, telat satu frame",
-              "Half — shadows update every second frame, lighter, one frame late"),
-            t("Mati — tanpa bayangan, pass bayangan dilewati (paling ringan; pilihan Lowest)",
-              "Off — no shadows, the shadow pass is skipped (lightest; the Lowest choice)")
+            t("Asli — bayangan seperti game (default; Maksimal memakai ini)",
+              "Original — shadow as in the game (default; Maximum uses this)"),
+            t("Setengah — bayangan diperbarui lebih jarang, lebih ringan",
+              "Half — shadows update less often, lighter"),
+            t("Mati — tanpa bayangan, paling ringan",
+              "Off — no shadow, lightest")
         };
         int current = Math.max(0, Math.min(2, settingsStore.getInt("shadow_mode", 0)));
         showStyled(new AlertDialog.Builder(this).setTitle(t("Bayangan", "Shadow"))
@@ -2721,25 +3140,25 @@ public class SetupActivity extends Activity {
 
     private String sub3dLabel() {
         int v = settingsStore == null ? 0 : settingsStore.getInt("sub3d_scale", 0);
-        return v == 1 ? t("3D 0,75x (720x408), UI 1x", "3D 0.75x (720x408), UI 1x")
-                : v == 2 ? t("3D 0,5x (480x272), UI 1x", "3D 0.5x (480x272), UI 1x")
-                : t("1x (mati)", "1x (off)");
+        return v == 1 ? t("3D 0,75x, menu 1x", "3D 0.75x, menus 1x")
+                : v == 2 ? t("3D 0,5x, menu 1x", "3D 0.5x, menus 1x")
+                : t("Mati (3D penuh)", "Off (full 3D)");
     }
 
     private void showSub3dSettings() {
         String[] labels = {
-            t("1x (mati) — 3D penuh 960x544 seperti v115 (default di luar Lowest; Maksimal memaksa ini)",
-              "1x (off) — full 960x544 3D as in v115 (default outside Lowest; Maximum forces this)"),
-            t("3D 0,75x — dunia 3D 720x408 di-upscale, UI/HUD/tulisan tetap 1x (pilihan Lowest)",
-              "3D 0.75x — 720x408 3D world upscaled, UI/HUD/text stay 1x (the Lowest choice)"),
-            t("3D 0,5x — dunia 3D 480x272 di-upscale, paling ringan, 3D lebih lembut; UI/HUD/tulisan tetap 1x",
-              "3D 0.5x — 480x272 3D world upscaled, lightest, softer 3D; UI/HUD/text stay 1x")
+            t("Mati — dunia 3D penuh (default; Maksimal memakai ini)",
+              "Off — full 3D world (default; Maximum uses this)"),
+            t("3D 0,75x — dunia 3D lebih ringan, menu dan tulisan tetap jelas",
+              "3D 0.75x — lighter 3D world, menus and text stay clear"),
+            t("3D 0,5x — dunia 3D paling ringan, gambar 3D lebih lembut; menu dan tulisan tetap jelas",
+              "3D 0.5x — lightest 3D world, softer 3D picture; menus and text stay clear")
         };
         int current = Math.max(0, Math.min(2, settingsStore.getInt("sub3d_scale", 0)));
-        showStyled(new AlertDialog.Builder(this).setTitle(t("Render 3D", "3D render"))
+        showStyled(new AlertDialog.Builder(this).setTitle(t("Render 3D (menu tetap)", "Render 3D (menus unchanged)"))
                 .setSingleChoiceItems(labels, current, (d, which) -> {
                     writeSettingAsync(() -> settingsStore.setInt("sub3d_scale", which));
-                    Toast.makeText(this, t("Render 3D ", "3D render ") + labels[which].split(" —")[0]
+                    Toast.makeText(this, t("Resolusi 3D saja ", "3D-only resolution ") + labels[which].split(" —")[0]
                             + t(" dipakai mulai Main berikutnya (di dalam game berlaku langsung)",
                                 " applies from the next Play (at once in game)"),
                             Toast.LENGTH_LONG).show();
@@ -2797,15 +3216,15 @@ public class SetupActivity extends Activity {
         box.setPadding(pad, pad / 2, pad, pad / 2);
         TextView msg = new TextView(this);
         msg.setText(t(
-            "Cheat bawaan untuk game ini (PCSE00787 1.00), semua mati secara default. "
-            + "Sakelar yang sama juga ada di dalam game (Game > Cheat), dan yang dinyalakan dicatat di log. "
+            "Cheat bawaan untuk game ini, semua mati secara default. "
+            + "Sakelar yang sama juga ada di dalam game (Game > Cheat). "
             + "Cheat bisa merusak game/save — simpan salinan save dulu.\n\n"
-            + "File cheat VitaCheat (.psv) milikmu juga bisa diimpor; sakelarnya tampil di dalam game, semua mati secara default."
+            + "File cheat (.psv) milikmu juga bisa diimpor; sakelarnya tampil di dalam game, semua mati secara default."
             + (n > 0 ? "\n\nFile sekarang berisi " + n + " cheat." : "\n\nBelum ada file cheat."),
-            "Built-in cheats for this game (PCSE00787 1.00), all off by default. "
-            + "The same switches are in game (Game > Cheats), and enabled cheats are logged. "
+            "Built-in cheats for this game, all off by default. "
+            + "The same switches are in game (Game > Cheats). "
             + "Cheats can break the game/saves — keep a copy of your saves first.\n\n"
-            + "You can also import your own VitaCheat (.psv) cheat file; its switches appear in game, all off by default."
+            + "You can also import your own cheat (.psv) file; its switches appear in game, all off by default."
             + (n > 0 ? "\n\nThe current file holds " + n + " cheats." : "\n\nNo cheat file yet.")));
         msg.setTextColor(INK);
         msg.setTextSize(14);
@@ -2933,28 +3352,18 @@ public class SetupActivity extends Activity {
         box.setPadding(pad, pad / 2, pad, pad / 2);
         TextView msg = new TextView(this);
         msg.setText(t(
-            "Mod dikelompokkan Umum / Karakter / Kostum / Lainnya. "
-            + "Karakter dibuka lagi per karakter. Pencet kelompok untuk melihat "
-            + "daftar modnya (nyala/mati, prioritas, hapus). "
-            + "Prioritasnya global untuk semua mod: tombol Prioritas global di "
-            + "bawah membuka semua mod dalam satu daftar untuk digeser melewati "
-            + "grup/karakter lain.\n\n"
-            + "Impor mod .zip data seperti app0, mod baru default MATI, berlaku mulai "
-            + "Main berikutnya. Di dalam game (Game > MODS) pengelompokan yang sama. "
+            "Pencet kelompok untuk nyala/mati, prioritas, hapus. "
+            + "Urutan global diatur di Prioritas global (seret ≡).\n\n"
+            + "Mod baru default MATI, berlaku Main berikutnya. "
             + "Mod bisa merusak game/save — simpan salinan save dulu."
             + (store.updatePresent()
                 ? "\n\nLapisan data update: " + (store.updateEnabled() ? "NYALA" : "MATI")
                   + " (di bawah semua mod; atur di SISTEM > Update / DLC terpasang)."
                 : "")
             + (mods.isEmpty() ? "\n\nBelum ada mod terpasang." : ""),
-            "Mods are grouped General / Character / Costume / Other. "
-            + "Character opens again per character. Tap a group to see its mod "
-            + "list (on/off, priority, delete). "
-            + "Priority is global across all mods: the Global priority button "
-            + "below opens every mod in one list so it can be moved past mods "
-            + "from other groups/characters.\n\n"
-            + "Import a mod .zip of app0-like data; new mods are OFF by default and "
-            + "apply from the next Play. In game (Game > MODS) the same grouping. "
+            "Tap a group for on/off, priority, delete. "
+            + "Global order is set in Global priority (drag ≡).\n\n"
+            + "New mods are OFF by default, apply next Play. "
             + "Mods can break the game/saves — keep a copy of your saves first."
             + (store.updatePresent()
                 ? "\n\nUpdate data layer: " + (store.updateEnabled() ? "ON" : "OFF")
@@ -3005,6 +3414,19 @@ public class SetupActivity extends Activity {
             lp.topMargin = Math.round(6 * density);
             box.addView(b, lp);
         }
+        Button ryofu = new Button(this);
+        ryofu.setText(t("Ryofu — badan Yoruichi/Ryofu  ›", "Ryofu — Yoruichi/Ryofu body  ›"));
+        ryofu.setAllCaps(false);
+        styleValuePill(ryofu, settingsStore.getBool("yoruichi_body", true), density);
+        ryofu.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            showModsGroup(ModStore.GROUP_KARAKTER, 31);
+        });
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = Math.round(6 * density);
+        box.addView(ryofu, rlp);
         ScrollView scroll = new ScrollView(this);
         scroll.addView(box);
         holder[0] = showStyled(new AlertDialog.Builder(this).setTitle("MODS")
@@ -3023,8 +3445,8 @@ public class SetupActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(pad, pad / 2, pad, pad / 2);
         TextView msg = new TextView(this);
-        msg.setText(t("Pencet nama karakter untuk daftar modnya. Ikaruga selalu ada untuk pilihan badan Miyabi.",
-                      "Tap a character for its mod list. Ikaruga is always present for the Miyabi body options."));
+        msg.setText(t("Pencet nama karakter untuk daftar modnya. Ikaruga selalu ada untuk pilihan badan Miyabi, Ryofu untuk badan Yoruichi.",
+                      "Tap a character for its mod list. Ikaruga is always present for Miyabi body options, Ryofu for the Yoruichi body."));
         msg.setTextColor(INK);
         msg.setTextSize(14);
         box.addView(msg);
@@ -3072,7 +3494,7 @@ public class SetupActivity extends Activity {
                     && (group != ModStore.GROUP_KARAKTER
                         || m.primaryCharacter == character)) mods.add(m);
         String groupName = group == ModStore.GROUP_UMUM ? t("Umum", "General")
-                : group == ModStore.GROUP_KARAKTER ? ModStore.CHAR_NAMES[character]
+                : group == ModStore.GROUP_KARAKTER ? (character == 31 ? "Ryofu" : ModStore.CHAR_NAMES[character])
                 : group == ModStore.GROUP_KOSTUM ? t("Kostum", "Costume")
                 : t("Lainnya", "Other");
         float density = getResources().getDisplayMetrics().density;
@@ -3083,26 +3505,15 @@ public class SetupActivity extends Activity {
         TextView msg = new TextView(this);
         msg.setText(t(
             "Mod kelompok " + groupName
-            + ". Nyalakan/matikan, atur prioritas, atau hapus di sini; berlaku mulai "
-            + "Main berikutnya. Nomor # di tiap baris adalah peringkat GLOBAL dari "
-            + "semua mod (#1 menang bila dua mod mengubah file yang sama), bukan "
-            + "nomor di grup ini. Tombol naik/turun menukar dengan mod tepat di "
-            + "atas/bawahnya dalam urutan global — bisa mod grup/karakter lain, "
-            + "jadi nomor # bisa berubah walau urutan di grup ini tetap. Untuk "
-            + "melihat dan menggeser semua mod dalam satu daftar, pakai MODS > "
-            + "Prioritas global. Di dalam game (Game > MODS) mod juga bisa "
-            + "dinyalakan/dimatikan per karakter, berlaku load misi berikutnya."
+            + ". # = peringkat global (#1 menang). Naik/turun menukar "
+            + "dengan mod di atas/bawahnya dalam urutan global; untuk "
+            + "semua mod satu daftar pakai Prioritas global (seret ≡). "
+            + "Berlaku Main berikutnya."
             + (mods.isEmpty() ? "\n\nBelum ada mod di kelompok ini." : ""),
             "Mods in group " + groupName
-            + ". Turn on/off, set priority, or delete here; applies from the next "
-            + "Play. The # number on each row is its GLOBAL rank across all mods "
-            + "(#1 wins when two mods change the same file), not its number in "
-            + "this group. Up/down swaps with the mod directly above/below it in "
-            + "the global order — that can be a mod from another group/character, "
-            + "so the # can change while this group's order stays. To see and "
-            + "move every mod in one list, use MODS > Global priority. "
-            + "In game (Game > MODS) mods can also be switched "
-            + "per character, applying at the next mission load."
+            + ". # = global rank (#1 wins). Up/down swaps with the mod "
+            + "above/below in the global order; for every mod in one list "
+            + "use Global priority (drag ≡). Applies next Play."
             + (mods.isEmpty() ? "\n\nNo mods in this group yet." : "")));
         msg.setTextColor(INK);
         msg.setTextSize(14);
@@ -3110,12 +3521,15 @@ public class SetupActivity extends Activity {
         AlertDialog[] holder = new AlertDialog[1];
         /* v122: pilihan badan mod Miyabi, sama dengan Game > MODS in-game
          * (settings.ini file game miyabi_body_normal/transform). */
-        String[][] bodyRows = !(group == ModStore.GROUP_KARAKTER && character == 1)
-                ? new String[0][0] : new String[][] {
+        String[][] bodyRows = !(group == ModStore.GROUP_KARAKTER && (character == 1 || character == 31))
+                ? new String[0][0] : character == 31 ? new String[][] {
+            {"yoruichi_body", t("Mod Yoruichi: badan dress Ryofu (Ninja30)",
+                                "Yoruichi mod: Ryofu dress body (Ninja30)"), "1", "Yoruichi", "Ryofu"}}
+                : new String[][] {
             {"miyabi_body_normal", t("Mod Miyabi: badan Normal (Uniform/FreeCos)",
-                                     "Miyabi mod: Normal body (Uniform/FreeCos)"), "0"},
+                                     "Miyabi mod: Normal body (Uniform/FreeCos)"), "0", "Miyabi", "Ikaruga"},
             {"miyabi_body_transform", t("Mod Miyabi: badan Transform (Ninja)",
-                                        "Miyabi mod: Transform body (Ninja)"), "1"}};
+                                        "Miyabi mod: Transform body (Ninja)"), "1", "Miyabi", "Ikaruga"}};
         for (String[] br : bodyRows) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -3127,14 +3541,14 @@ public class SetupActivity extends Activity {
             label.setTextSize(14);
             row.addView(label, new LinearLayout.LayoutParams(0,
                     LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-            boolean miyabi = settingsStore.getBool(br[0], "1".equals(br[2]));
+            boolean modBody = settingsStore.getBool(br[0], "1".equals(br[2]));
             Button pick = new Button(this);
-            pick.setText(miyabi ? "Miyabi" : "Ikaruga");
-            styleValuePill(pick, miyabi, density);
+            pick.setText(modBody ? br[3] : br[4]);
+            styleValuePill(pick, modBody, density);
             pick.setOnClickListener(v -> {
                 try {
-                    settingsStore.setBool(br[0], !miyabi);
-                    toast(br[1] + ": " + (!miyabi ? "Miyabi" : "Ikaruga")
+                    settingsStore.setBool(br[0], !modBody);
+                    toast(br[1] + ": " + (!modBody ? br[3] : br[4])
                             + t("; berlaku pada load misi berikutnya.",
                                 "; applies at the next mission load."));
                 } catch (Exception e) {
@@ -3252,10 +3666,25 @@ public class SetupActivity extends Activity {
      * Overlay 005-freebattle dan lapisan 00-update bukan mod pengguna
      * (ModStore.list menyaringnya) jadi tidak tampil dan tidak ikut
      * bergeser di sini. Hapus tetap di daftar grup karakter. */
-    private void showModsGlobal() {
+    private void showModsGlobal() { showModsGlobal(0); }
+
+    /* v194 Prioritas global drag & drop: pegangan ≡ di kiri tiap baris.
+     * Drag manual di LinearLayout dalam ScrollView (tanpa RecyclerView):
+     * sentuh ≡ = ScrollView dilarang intercept (anti-konflik scroll),
+     * baris mengikuti jari (translationY), tetangga bergeser live saat
+     * tengah baris melewati tengah tetangga, tepi atas/bawah dialog
+     * auto-scroll. Lepas = commit SEKALI ModStore.reorder(permute folders)
+     * (renumber lama, .off ikut); urutan tidak berubah = tanpa commit.
+     * ACTION_CANCEL = batal total: urutan + scroll dipulihkan, disk tidak
+     * disentuh. Urutan anak TIDAK diubah selama drag (tetangga hanya
+     * translationY) dan commit/toggle diterapkan in-place tanpa dismiss
+     * + buka ulang dialog (force close saat mod digeser, video Nelliel
+     * 2026-12-22: baris terangkat, dialog menutup, aplikasi keluar).
+     * Daftar grup tetap tombol naik/turun. */
+    private void showModsGlobal(int restoreScrollY) {
         if (busy) return;
         ModStore store = modStore();
-        java.util.List<ModStore.Mod> mods = store.list();
+        java.util.List<ModStore.Mod> order = new ArrayList<>(store.list());
         float density = getResources().getDisplayMetrics().density;
         int pad = Math.round(20 * density);
         LinearLayout box = new LinearLayout(this);
@@ -3263,80 +3692,290 @@ public class SetupActivity extends Activity {
         box.setPadding(pad, pad / 2, pad, pad / 2);
         TextView msg = new TextView(this);
         msg.setText(t(
-            "Semua mod dalam satu daftar urutan prioritas global. #1 paling "
-            + "atas menang bila dua mod mengubah file yang sama. Tombol "
-            + "naik/turun menukar mod dengan mod tepat di atas/bawahnya, "
-            + "termasuk mod grup/karakter lain. Nomor # yang sama tampil di "
-            + "daftar grup karakter. Berlaku mulai Main berikutnya."
-            + (mods.isEmpty() ? "\n\nBelum ada mod terpasang." : ""),
-            "Every mod in one list in global priority order. #1 at the top "
-            + "wins when two mods change the same file. Up/down swaps a mod "
-            + "with the one directly above/below it, including mods from "
-            + "other groups/characters. The same # number shows in the "
-            + "character group lists. Applies from the next Play."
-            + (mods.isEmpty() ? "\n\nNo mods installed yet." : "")));
+            "#1 paling atas menang. Seret ≡ untuk mengubah urutan; "
+            + "berlaku mulai Main berikutnya."
+            + (order.isEmpty() ? "\n\nBelum ada mod terpasang." : ""),
+            "#1 at the top wins. Drag ≡ to reorder; "
+            + "applies from the next Play."
+            + (order.isEmpty() ? "\n\nNo mods installed yet." : "")));
         msg.setTextColor(INK);
         msg.setTextSize(14);
         box.addView(msg);
+        LinearLayout listBox = new LinearLayout(this);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        box.addView(listBox);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(box);
         AlertDialog[] holder = new AlertDialog[1];
-        for (int i = 0; i < mods.size(); i++) {
-            ModStore.Mod m = mods.get(i);
+
+        /* State drag bersama semua pegangan; baris aktif dari tag pegangan. */
+        final class Drag implements View.OnTouchListener {
+            View row;
+            ModStore.Mod mod;
+            float grabOffset;      /* jari ke tepi atas baris, koordinat listBox */
+            float lastRawY;
+            int startScrollY;
+            int startIndex;        /* indeks baris saat drag mulai */
+            int targetIndex;       /* indeks tujuan live (belum commit) */
+            java.util.List<String> origFolders;
+            boolean active;
+            final Runnable autoScroll = new Runnable() {
+                @Override public void run() {
+                    if (!active) return;
+                    int[] loc = new int[2];
+                    scroll.getLocationOnScreen(loc);
+                    int edge = Math.round(64 * density);
+                    int step = Math.round(14 * density);
+                    if (lastRawY < loc[1] + edge) scroll.scrollBy(0, -step);
+                    else if (lastRawY > loc[1] + scroll.getHeight() - edge)
+                        scroll.scrollBy(0, step);
+                    moveTo(lastRawY);
+                    scroll.postDelayed(this, 16);
+                }
+            };
+
+            private float fingerY(float rawY) {
+                int[] loc = new int[2];
+                listBox.getLocationOnScreen(loc);
+                return rawY - loc[1];
+            }
+
+            /* Label #N mengikuti urutan hipotetis (mod di targetIndex);
+             * urutan anak listBox sendiri TIDAK diubah selama drag. */
+            private void renumberLabels() {
+                java.util.List<ModStore.Mod> hypo = new ArrayList<>(order);
+                if (active && mod != null && hypo.remove(mod))
+                    hypo.add(Math.max(0, Math.min(targetIndex, hypo.size())), mod);
+                for (int i = 0; i < listBox.getChildCount(); i++) {
+                    View r = listBox.getChildAt(i);
+                    Object[] holderTag = (Object[]) r.getTag();
+                    TextView label = (TextView) holderTag[0];
+                    int rank = hypo.indexOf(holderTag[1]);
+                    label.setText("#" + (rank + 1) + "  " + label.getTag());
+                }
+            }
+
+            private void moveTo(float rawY) {
+                if (!active || row == null) return;
+                float desiredTop = fingerY(rawY) - grabOffset;
+                float center = desiredTop + row.getHeight() / 2f;
+                int target = 0;
+                for (int i = 0; i < listBox.getChildCount(); i++) {
+                    View other = listBox.getChildAt(i);
+                    if (other == row) continue;
+                    if (other.getTop() + other.getHeight() / 2f < center) target++;
+                }
+                /* JANGAN removeView/addView baris yang sedang disentuh
+                 * di tengah gesture: pegangan ≡ adalah anak baris itu,
+                 * melepas ancestor target sentuh membuat Android
+                 * membatalkan/mengacaukan dispatch sentuh (force close
+                 * saat mod digeser, video Nelliel 2026-12-22). Urutan
+                 * anak tetap; tetangga di antara start..target digeser
+                 * visual sebesar tinggi baris aktif, commit sekali
+                 * sesudah jari lepas di finish(). */
+                if (target != targetIndex) {
+                    targetIndex = target;
+                    for (int i = 0; i < listBox.getChildCount(); i++) {
+                        View other = listBox.getChildAt(i);
+                        if (other == row) continue;
+                        float shift = 0;
+                        if (startIndex < targetIndex && i > startIndex && i <= targetIndex)
+                            shift = -row.getHeight();
+                        else if (targetIndex < startIndex && i >= targetIndex && i < startIndex)
+                            shift = row.getHeight();
+                        other.setTranslationY(shift);
+                    }
+                    renumberLabels();
+                }
+                row.setTranslationY(desiredTop - row.getTop());
+            }
+
+            private void finish(boolean commit) {
+                if (!active) return;
+                active = false;
+                scroll.removeCallbacks(autoScroll);
+                scroll.requestDisallowInterceptTouchEvent(false);
+                View doneRow = row;
+                ModStore.Mod doneMod = mod;
+                int from = startIndex, to = targetIndex;
+                row = null;
+                mod = null;
+                for (int i = 0; i < listBox.getChildCount(); i++)
+                    listBox.getChildAt(i).setTranslationY(0);
+                if (doneRow != null) {
+                    doneRow.setElevation(0);
+                    doneRow.setBackground(null);
+                }
+                if (!commit || doneMod == null || to == from) {
+                    /* Batal/tidak berubah: urutan anak tidak pernah
+                     * diubah selama drag, cukup label + scroll pulih,
+                     * disk utuh. */
+                    targetIndex = from;
+                    renumberLabels();
+                    if (!commit) scroll.scrollTo(0, startScrollY);
+                    return;
+                }
+                java.util.List<ModStore.Mod> newOrder = new ArrayList<>(order);
+                newOrder.remove(doneMod);
+                newOrder.add(Math.max(0, Math.min(to, newOrder.size())), doneMod);
+                java.util.List<String> folders = new ArrayList<>();
+                for (ModStore.Mod m : newOrder) folders.add(m.folder);
+                if (folders.equals(origFolders)) { renumberLabels(); return; }
+                try {
+                    store.reorder(folders);
+                } catch (Exception e) {
+                    toast(t("Gagal mengubah prioritas: ", "Could not change priority: ")
+                            + e.getMessage());
+                    targetIndex = from;
+                    renumberLabels();
+                    return;
+                }
+                /* Commit sukses: terapkan urutan baru di dialog yang
+                 * sama (gesture sudah selesai, aman menyusun ulang
+                 * anak). JANGAN dismiss + buka ulang dialog di sini:
+                 * jalur itu yang terlihat di video sebelum aplikasi
+                 * keluar (dialog menutup, launcher sesaat, home). */
+                order.clear();
+                order.addAll(newOrder);
+                java.util.Map<String, View> byFolder = new HashMap<>();
+                for (int i = 0; i < listBox.getChildCount(); i++) {
+                    View r = listBox.getChildAt(i);
+                    byFolder.put(((ModStore.Mod) ((Object[]) r.getTag())[1]).folder, r);
+                }
+                java.util.List<View> rows = new ArrayList<>();
+                for (ModStore.Mod m : order) rows.add(byFolder.get(m.folder));
+                /* reorder() menomori ulang folder di disk (010,020,...)
+                 * pada objek daftar internalnya; objek di sini harus
+                 * ikut nama baru supaya drag berikutnya tetap permutasi
+                 * sah (dulu ditangani dismiss + buka ulang/list()). */
+                for (int i = 0; i < order.size(); i++) {
+                    order.get(i).priority = (i + 1) * 10;
+                    order.get(i).folder = String.format(java.util.Locale.ROOT,
+                            "%03d-%s", order.get(i).priority, order.get(i).slug);
+                }
+                listBox.removeAllViews();
+                for (View r : rows) if (r != null) listBox.addView(r);
+                targetIndex = to;
+                renumberLabels();
+                toast(t("Prioritas mod diubah; berlaku mulai Main berikutnya.",
+                        "Mod priority changed; applies from the next Play."));
+            }
+
+            @Override public boolean onTouch(View handle, MotionEvent e) {
+                switch (e.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN: {
+                        if (active) return true;
+                        row = (View) handle.getTag();
+                        mod = (ModStore.Mod) ((Object[]) row.getTag())[1];
+                        lastRawY = e.getRawY();
+                        grabOffset = fingerY(lastRawY) - row.getTop();
+                        startScrollY = scroll.getScrollY();
+                        origFolders = new ArrayList<>();
+                        for (ModStore.Mod m : order) origFolders.add(m.folder);
+                        startIndex = listBox.indexOfChild(row);
+                        targetIndex = startIndex;
+                        active = true;
+                        /* Anti-konflik: selama drag dari ≡, ScrollView
+                         * (dan induknya) tidak boleh mengambil alih sentuh. */
+                        scroll.requestDisallowInterceptTouchEvent(true);
+                        if (handle.getParent() != null)
+                            handle.getParent().requestDisallowInterceptTouchEvent(true);
+                        row.setBackground(glassCard(density, true));
+                        row.setElevation(8 * density);
+                        /* tanpa bringToFront: urutan anak listBox = urutan prioritas */
+                        scroll.removeCallbacks(autoScroll);
+                        scroll.postDelayed(autoScroll, 16);
+                        return true;
+                    }
+                    case MotionEvent.ACTION_MOVE:
+                        if (!active) return false;
+                        lastRawY = e.getRawY();
+                        moveTo(lastRawY);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!active) return false;
+                        lastRawY = e.getRawY();
+                        moveTo(lastRawY);
+                        finish(true);
+                        return true;
+                    case MotionEvent.ACTION_CANCEL:
+                    case MotionEvent.ACTION_POINTER_UP:
+                        if (!active) return false;
+                        finish(false);
+                        return true;
+                    default:
+                        return active;
+                }
+            }
+        }
+        Drag drag = new Drag();
+
+        for (int i = 0; i < order.size(); i++) {
+            ModStore.Mod m = order.get(i);
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(0, Math.round(6 * density), 0, Math.round(6 * density));
+            TextView handle = new TextView(this);
+            handle.setText("≡");
+            handle.setTextColor(GOLD);
+            handle.setTextSize(26);
+            handle.setGravity(Gravity.CENTER);
+            handle.setContentDescription(t("Seret untuk mengubah prioritas ",
+                    "Drag to change priority ") + m.displayName());
+            int hp = Math.round(14 * density);
+            handle.setPadding(hp, Math.round(10 * density), hp, Math.round(10 * density));
+            handle.setTag(row);
+            handle.setOnTouchListener(drag);
+            row.addView(handle);
             TextView label = new TextView(this);
             StringBuilder sb = new StringBuilder();
-            sb.append('#').append(i + 1).append("  ").append(m.displayName());
+            sb.append(m.displayName());
             if (m.version != null && !m.version.trim().isEmpty()) sb.append(" v").append(m.version.trim());
             if (m.author != null && !m.author.trim().isEmpty())
                 sb.append(t(" oleh ", " by ")).append(m.author.trim());
             sb.append("\n").append(modGroupLabel(m))
               .append(" • ").append(m.files).append(t(" file, ", " files, "))
               .append(modSizeLabel(m.bytes));
-            label.setText(sb.toString());
+            label.setTag(sb.toString());   /* teks dasar tanpa #N, untuk renumber live */
+            label.setText("#" + (i + 1) + "  " + sb);
             label.setTextColor(INK);
             label.setTextSize(14);
             row.addView(label, new LinearLayout.LayoutParams(0,
                     LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            /* v195: JANGAN setTag(android.R.id.text1,...) -- key wajib
+             * resource-id aplikasi, android.R.id melempar
+             * IllegalArgumentException (force close buka Prioritas
+             * global v194). Satu holder Object[]{label, mod}. */
+            row.setTag(new Object[] {label, m});
             Button toggle = new Button(this);
             toggle.setText(m.enabled ? t("NYALA", "ON") : t("MATI", "OFF"));
             styleValuePill(toggle, m.enabled, density);
             toggle.setOnClickListener(v -> {
+                /* In-place seperti commit drag: tanpa dismiss + buka
+                 * ulang dialog. */
                 try {
                     store.setEnabled(m, !m.enabled);
+                    toggle.setText(m.enabled ? t("NYALA", "ON") : t("MATI", "OFF"));
+                    styleValuePill(toggle, m.enabled, density);
                     toast(t("Mod ", "Mod ") + m.displayName() + (m.enabled
                             ? t(" dinyalakan; berlaku mulai Main berikutnya.", " turned on; applies from the next Play.")
                             : t(" dimatikan; berlaku mulai Main berikutnya.", " turned off; applies from the next Play.")));
                 } catch (Exception e) {
                     toast(t("Gagal mengubah mod: ", "Could not change the mod: ") + e.getMessage());
                 }
-                if (holder[0] != null) holder[0].dismiss();
-                showModsGlobal();
             });
             row.addView(toggle);
-            Button up = new Button(this);
-            up.setText("↑");
-            styleValuePill(up, false, density);
-            up.setEnabled(i > 0);
-            up.setOnClickListener(v -> moveMod(holder, m, -1, this::showModsGlobal));
-            row.addView(up);
-            Button down = new Button(this);
-            down.setText("↓");
-            styleValuePill(down, false, density);
-            down.setEnabled(i < mods.size() - 1);
-            down.setOnClickListener(v -> moveMod(holder, m, 1, this::showModsGlobal));
-            row.addView(down);
-            box.addView(row);
+            listBox.addView(row);
         }
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(box);
         holder[0] = showStyled(new AlertDialog.Builder(this)
                 .setTitle("MODS — " + t("Prioritas global", "Global priority"))
                 .setView(scroll)
                 .setPositiveButton(t("Impor mod .zip", "Import mod .zip"),
                         (d, w) -> chooseImporterFile(PICK_MOD))
                 .setNegativeButton(t("Kembali", "Back"), (d, w) -> showModsSettings()), 0.92f);
+        if (restoreScrollY > 0)
+            scroll.post(() -> scroll.scrollTo(0, restoreScrollY));
     }
 
     /* Geser satu langkah dalam urutan global lalu buka lagi daftar
@@ -3373,9 +4012,9 @@ public class SetupActivity extends Activity {
                                     + (r.mod.enabled ? " (still ON)" : " (still OFF)")
                                     + "; applies from the next Play.")
                             : t("Mod terimpor: " + r.mod.displayName()
-                                    + " (MATI). Nyalakan di TAMPILAN > MODS; berlaku mulai Main berikutnya.",
+                                    + " (MATI). Nyalakan di menu MODS; berlaku mulai Main berikutnya.",
                                 "Mod imported: " + r.mod.displayName()
-                                    + " (OFF). Turn it on in DISPLAY > MODS; applies from the next Play."));
+                                    + " (OFF). Turn it on in the MODS menu; applies from the next Play."));
                     if (menu != null) menu.refresh();
                     showModsSettings();
                 });
@@ -3657,27 +4296,27 @@ public class SetupActivity extends Activity {
 
     private String aspectLabel() {
         String a = getSharedPreferences("senran", MODE_PRIVATE).getString("aspect", "asli");
-        return "fullscreen".equals(a) ? "Fullscreen Hor+"
-                : "21:9".equals(a) ? "21:9 Hor+"
-                : t("Asli 16:9 (default)", "Original 16:9 (default)");
+        return "fullscreen".equals(a) ? t("Layar penuh lebih lebar", "Full screen, wider")
+                : "21:9".equals(a) ? t("21:9 lebih lebar", "21:9 wider")
+                : t("Asli 16:9", "Original 16:9");
     }
 
     private void showAspectSettings() {
         String[] labels = {
-            t("Asli 16:9 (default) — tampilan asli Vita 960x544, bar hitam di sisi layar lebar",
-              "Original 16:9 (default) — original Vita 960x544 view, black bars on wide screens"),
-            t("Fullscreen Hor+ — pandangan melebar mengisi layar, vertikal utuh; semuanya ikut melebar (menu, HUD, HP, kompas), hanya movie/cutscene tetap 16:9; render tetap 960x544 supaya ringan",
-              "Fullscreen Hor+ — the view widens to fill the screen, height unchanged; everything widens (menus, HUD, HP, compass), only movies/cutscenes stay 16:9; rendering stays 960x544 to stay light"),
-            t("21:9 Hor+ — pandangan melebar 21:9 tanpa stretch/gepeng, vertikal utuh, semuanya ikut melebar kecuali movie 16:9; di layar 20:9 ada bar tipis atas-bawah",
-              "21:9 Hor+ — the view widens to 21:9 with no stretch/squash, height unchanged, everything widens except 16:9 movies; thin top/bottom bars on a 20:9 screen")
+            t("Asli 16:9 (default) — tampilan asli, bar hitam di sisi layar lebar",
+              "Original 16:9 (default) — original view, black bars on wide screens"),
+            t("Layar penuh lebih lebar — pandangan melebar mengisi layar; menu dan info ikut melebar, video tetap 16:9",
+              "Full screen, wider — the view widens to fill the screen; menus and info widen too, videos stay 16:9"),
+            t("21:9 lebih lebar — pandangan melebar 21:9 tanpa gepeng; video tetap 16:9",
+              "21:9 wider — the view widens to 21:9 with no squash; videos stay 16:9")
         };
         String curAspect = getSharedPreferences("senran", MODE_PRIVATE).getString("aspect", "asli");
         int current = "fullscreen".equals(curAspect) ? 1 : "21:9".equals(curAspect) ? 2 : 0;
-        showStyled(new AlertDialog.Builder(this).setTitle(t("Layar", "Screen"))
+        showStyled(new AlertDialog.Builder(this).setTitle(t("Lebar layar", "Screen width"))
                 .setSingleChoiceItems(labels, current, (d, which) -> {
                     String choice = which == 1 ? "fullscreen" : which == 2 ? "21:9" : "asli";
                     writeSettingAsync(() -> settingsStore.exportAspectChoice(this, choice));
-                    Toast.makeText(this, t("Layar ", "Screen ") + (which == 1 ? "Fullscreen Hor+" : which == 2 ? "21:9 Hor+" : t("Asli 16:9", "Original 16:9")) + t(" dipakai mulai Main berikutnya", " applies from the next Play"), Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, t("Lebar layar: ", "Screen width: ") + (which == 1 ? t("Layar penuh lebih lebar", "Full screen, wider") : which == 2 ? t("21:9 lebih lebar", "21:9 wider") : t("Asli 16:9", "Original 16:9")) + t(" dipakai mulai Main berikutnya.", " applies from the next Play."), Toast.LENGTH_LONG).show();
                     d.dismiss();
                 })
                 .setNegativeButton(t("Batal", "Cancel"), null));
@@ -3689,16 +4328,16 @@ public class SetupActivity extends Activity {
 
     private void showHudSettings() {
         String[] labels = {
-            t("Nyala (default awal) — panel kecil kiri atas: GPU/CPU/RAM/PWR/TMP/FPS + grafik FPS hijau; pilihan HUD di dalam game menang atas ini",
-              "On (initial default) — small top-left panel: GPU/CPU/RAM/PWR/TMP/FPS + green FPS graph; the in-game HUD choice wins over this"),
-            t("Mati (default awal) — tanpa overlay performa; pilihan HUD di dalam game menang atas ini",
-              "Off (initial default) — no performance overlay; the in-game HUD choice wins over this")
+            t("Nyala — panel kecil berisi prosesor, grafis, memori, daya, suhu, dan FPS",
+              "On — small panel with processor, graphics, memory, power, temperature, and FPS"),
+            t("Mati — tanpa info performa di layar",
+              "Off — no performance info on screen")
         };
         int current = getSharedPreferences("senran", MODE_PRIVATE).getBoolean("hud", true) ? 0 : 1;
-        showStyled(new AlertDialog.Builder(this).setTitle(t("HUD performa", "Performance HUD"))
+        showStyled(new AlertDialog.Builder(this).setTitle(t("Tampilkan info performa", "Show performance info"))
                 .setSingleChoiceItems(labels, current, (d, which) -> {
                     writeSettingAsync(() -> settingsStore.exportHudChoice(this, which == 0));
-                    Toast.makeText(this, "HUD " + (which == 0 ? t("nyala", "on") : t("mati", "off")) + t(" jadi default awal mulai Main berikutnya; pilihan di dalam game tetap menang", " becomes the initial default from the next Play; the in-game choice still wins"), Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, t("Info performa ", "Performance info ") + (which == 0 ? t("nyala", "on") : t("mati", "off")) + t(" mulai Main berikutnya; pilihan di dalam game tetap menang.", " from the next Play; the in-game choice still wins."), Toast.LENGTH_LONG).show();
                     d.dismiss();
                 })
                 .setNegativeButton(t("Batal", "Cancel"), null));
@@ -3709,82 +4348,66 @@ public class SetupActivity extends Activity {
     }
 
     private String presetLabel() {
-        if ("lowest".equals(presetValue())) return "Lowest";
-        if ("maksimal".equals(presetValue())) return t("Maksimal (tanpa pangkas)", "Maximum (no cuts)");
-        if ("vita3k".equals(presetValue())) return "Vita3K-like (2x bilinear)";
-        return "performa".equals(presetValue()) ? t("Performa", "Performance") : t("Seimbang (kualitas sama)", "Balanced (same quality)");
+        if ("lowest".equals(presetValue())) return t("Paling ringan", "Lowest");
+        if ("maksimal".equals(presetValue())) return t("Maksimal", "Maximum");
+        if ("vita3k".equals(presetValue())) return t("Seperti Vita3K", "Vita3K-like");
+        return "performa".equals(presetValue()) ? t("Performa", "Performance") : t("Seimbang", "Balanced");
     }
 
     /* Ringkasan isi tiap preset, ditampilkan sesudah memilih supaya jelas apa yang
      * dinyalakan/dimatikan/ditimpa. Harus sama persis dengan env di NativActivity. */
     private String presetSummary(String preset) {
         if ("lowest".equals(preset)) return t(
-            "Preset paling ringan. Memilih Lowest menulis default ini SEKALI; sesudah itu tiap item bisa diubah satu-satu di setting Display/Performance dan tidak ditimpa saat Main:\n"
-            + "\u2022 Render utama tetap 1x (960x544); dunia 3D 0,75x (720x408, prototipe v116) di-upscale, UI/HUD/tulisan tetap 1x. Bisa diubah satu-satu ke 1x atau 3D 0,5x.\n"
-            + "\u2022 Efek Dikurangi: separuh draw efek transparan dibuang. Bayangan Mati: pass bayangan dilewati. Keduanya bisa diubah satu-satu sesudahnya (Efek Penuh/Dikurangi/Mati, Bayangan Asli/Setengah/Mati).\n"
-            + "\u2022 Present ringan: pass penajaman/Smart Enhance fullscreen dilewati dan FXAA mati (v97), jadi present tinggal upscale bilinear. FXAA bisa dinyalakan lagi satu-satu.\n"
-            + "\u2022 Smart Enhance mati, penajaman 0, filter tekstur 1x, framegen mati, layar Asli 16:9.\n"
-            + "\u2022 Cache tekstur 256 MB, penempatan thread Dinamis penuh (termasuk 2 inti besar), backend audio Cubeb latensi Stabil.\n"
-            + "Kompromi visual: 3D lebih lembut (0,75x), efek lebih lembut/separuh partikel kecil, tanpa bayangan, warna/ketajaman filter mati, tekstur miring kurang tajam. UI/HUD/tulisan tetap 960x544.\n"
-            + "Opacity/background HUD tidak diubah preset ini; atur sendiri di Performance.",
-            "The lightest preset. Selecting Lowest writes these defaults ONCE; afterwards each item is individually adjustable in Display/Performance settings and is not overwritten on Play:\n"
-            + "\u2022 Main render stays 1x (960x544); the 3D world renders at 0.75x (720x408, v116 prototype) and is upscaled, UI/HUD/text stay 1x. Individually adjustable to 1x or 3D 0.5x.\n"
-            + "\u2022 Effects Reduced: half the transparent effect draws dropped. Shadow Off: the shadow pass is skipped. Both are individually adjustable afterwards (Effects Full/Reduced/Off, Shadow Native/Half/Off).\n"
-            + "\u2022 Lean present: the full-screen sharpening/Smart Enhance pass is skipped and FXAA is off (v97), so present is just a bilinear upscale. FXAA can be turned back on individually.\n"
-            + "\u2022 Smart Enhance off, sharpening 0, texture filtering 1x, framegen off, Original 16:9 screen.\n"
-            + "\u2022 Texture cache 256 MB, full Dynamic thread placement (including 2 big cores), Cubeb audio backend with Stable latency.\n"
-            + "Visual trade-offs: softer 3D (0.75x), softer effects/half the small particles, no shadows, no colour/sharpness filter, less sharp angled textures. UI/HUD/text stay 960x544.\n"
-            + "HUD opacity/background are not changed by this preset; set them in Performance.");
+            "Preset paling ringan. Default ini ditulis sekali; sesudah itu tiap item bisa diubah satu-satu:\n"
+            + "\u2022 Resolusi utama 1x, resolusi 3D saja 0,75x; menu dan tulisan tetap jelas.\n"
+            + "\u2022 Efek dikurangi 0,5x, bayangan mati, resolusi mob biasa 50%.\n"
+            + "\u2022 Penghalus tepi, Filter layar, penajaman, dan Framegen mati.\n"
+            + "\u2022 Cache mapped nyala, Mode performa mati, log frame lambat mati.\n"
+            + "Gambar 3D dan efek lebih lembut, tanpa bayangan. Kecepatan frame (FPS) tidak diubah preset ini.",
+            "The lightest preset. These defaults are written once; afterwards each item can be changed on its own:\n"
+            + "\u2022 Main resolution 1x, 3D-only resolution 0.75x; menus and text stay clear.\n"
+            + "\u2022 Effects reduced at 0.5x, shadow off, ordinary mob resolution 50%.\n"
+            + "\u2022 Edge smoothing, Screen filter, sharpening, and Framegen off.\n"
+            + "\u2022 Cache mapped on, Performance mode off, slow-frame log off.\n"
+            + "Softer 3D and effects, with no shadow. This preset does not change the frame rate (FPS).");
         if ("maksimal".equals(preset)) return t(
             "Tidak ada yang dipangkas:\n"
-            + "• Render 2x Penuh (1920x1080) — 3D, efek, 2D dan tulisan semua 2x; tanpa mode Pintar/dynamic. Menimpa pilihan Render untuk Main ini.\n"
-            + "• FXAA penuh nyala (bukan FXAA Fast) + sharpen nyala.\n"
-            + "• Anisotropic filtering 16x (tertinggi).\n"
-            + "• Bayangan Asli (shadow asli Vita 1 tap, sama seperti game/Vita3K) dan Efek Penuh dipaksa; pilihan tersimpan tidak dihapus dan berlaku lagi di preset lain. Post cepat mati.\n"
-            + "• Framegen mengikuti setting di dalam game, termasuk di 2x (default mati).\n"
-            + "• Layar (Asli 16:9 / Fullscreen Hor+) tetap pilihan terpisah.\n"
-            + "Paling berat: FPS bisa turun, terutama banyak musuh/efek.\n"
-            + "Catatan: bila mode render (Penuh/Pintar) atau sharpen pernah diganti di menu dalam game, nilai tersimpan itu tetap menang atas preset — samakan ke Penuh dan sharpen nyala di menu bila perlu.",
+            + "\u2022 Resolusi utama 2x Full (1920x1080) untuk semua gambar.\n"
+            + "\u2022 Efek penuh, bayangan asli, resolusi mob 100%, penghalus tepi dan penajaman nyala.\n"
+            + "\u2022 Ketajaman tekstur miring paling tinggi.\n"
+            + "\u2022 Kecepatan frame (FPS) dan frame tambahan mengikuti setting masing-masing.\n"
+            + "Paling berat: FPS bisa turun saat banyak musuh atau efek.",
             "Nothing is cut:\n"
-            + "• Render 2x Full (1920x1080) — 3D, effects, 2D and text all at 2x; no Smart/dynamic mode. Overrides the Render choice for this Play.\n"
-            + "• Full FXAA on (not FXAA Fast) + sharpen on.\n"
-            + "• Anisotropic filtering 16x (highest).\n"
-            + "• Shadow Native (original Vita 1-tap shadow, same as the game/Vita3K) and Effects Full are forced; saved choices are kept and apply again in other presets. Fast post off.\n"
-            + "• Framegen follows the in-game setting, including at 2x (off by default).\n"
-            + "• Screen (Original 16:9 / Fullscreen Hor+) stays a separate choice.\n"
-            + "Heaviest: FPS can drop, especially with many enemies/effects.\n"
-            + "Note: if the render mode (Full/Smart) or sharpen was changed in the in-game menu, that saved value still wins over the preset — set it to Full with sharpen on in the menu if needed.");
+            + "\u2022 Main resolution 2x Full (1920x1080) for everything.\n"
+            + "\u2022 Full effects, original shadow, mob resolution 100%, edge smoothing and sharpening on.\n"
+            + "\u2022 Highest angled texture sharpness.\n"
+            + "\u2022 Frame rate (FPS) and extra frames follow their own settings.\n"
+            + "Heaviest: FPS can drop with many enemies or effects.");
         if ("vita3k".equals(preset)) return t(
-            "Meniru jalur Vita3K yang terbukti di log:\n"
-            + "• Render 2x Penuh (1920x1080), menimpa pilihan Render.\n"
-            + "• Present bilinear seperti texture viewport Vita3K: FXAA + sharpen mati.\n"
-            + "• Aniso 1x, shadow asli Vita 1 tap, framegen mengikuti setting.\n"
-            + "• Perbaikan scene berlaku juga di Seimbang; preset ini hanya menyamakan present/post.\n"
-            + "Catatan: nilai sharpen tersimpan di menu dalam game dapat tetap menang; matikan sharpen di menu bila masih terlihat.",
-            "Mimics the Vita3K path proven in the logs:\n"
-            + "• Render 2x Full (1920x1080), overrides the Render choice.\n"
-            + "• Bilinear present like Vita3K's viewport texture: FXAA + sharpen off.\n"
-            + "• Aniso 1x, original Vita 1-tap shadow, framegen follows the setting.\n"
-            + "• Scene fixes also apply in Balanced; this preset only matches present/post.\n"
-            + "Note: a saved sharpen value in the in-game menu can still win; turn sharpen off in the menu if it still shows.");
+            "Meniru tampilan Vita3K:\n"
+            + "\u2022 Resolusi utama 2x Full (1920x1080).\n"
+            + "\u2022 Penghalus tepi dan penajaman mati.\n"
+            + "\u2022 Bayangan asli, resolusi mob 100%, ketajaman tekstur miring paling rendah.\n"
+            + "\u2022 Kecepatan frame (FPS) dan frame tambahan mengikuti setting masing-masing.",
+            "Mimics the Vita3K look:\n"
+            + "\u2022 Main resolution 2x Full (1920x1080).\n"
+            + "\u2022 Edge smoothing and sharpening off.\n"
+            + "\u2022 Original shadow, mob resolution 100%, lowest angled texture sharpness.\n"
+            + "\u2022 Frame rate (FPS) and extra frames follow their own settings.");
         if ("performa".equals(preset)) return t(
-            "• FXAA dimatikan; sharpen default mati (nilai sharpen tersimpan di menu dalam game tetap menang).\n"
-            + "• Shadow asli Vita 1 tap (soft dimatikan).\n"
-            + "• Render mengikuti pilihan Render; framegen mengikuti setting dalam game.\n"
-            + "Kompromi kualitas post saja, demi FPS.",
-            "• FXAA off; sharpen off by default (a saved sharpen value in the in-game menu still wins).\n"
-            + "• Original Vita 1-tap shadow (soft off).\n"
-            + "• Render follows the Render choice; framegen follows the in-game setting.\n"
-            + "A post-quality compromise only, for FPS.");
+            "\u2022 Penghalus tepi dan penajaman dimatikan.\n"
+            + "\u2022 Bayangan asli.\n"
+            + "\u2022 Resolusi utama, kecepatan frame (FPS), dan frame tambahan mengikuti setting masing-masing.\n"
+            + "Gambar akhir sedikit lebih sederhana demi kecepatan.",
+            "\u2022 Edge smoothing and sharpening off.\n"
+            + "\u2022 Original shadow.\n"
+            + "\u2022 Main resolution, frame rate (FPS), and extra frames follow their own settings.\n"
+            + "A slightly simpler final picture for speed.");
         return t(
-            "• FXAA + sharpen mengikuti setting dalam game (default FXAA nyala, sharpen 0,35).\n"
-            + "• Shadow mengikuti pilihan Shadow (default asli Vita).\n"
-            + "• Render mengikuti pilihan Render; framegen mengikuti setting dalam game.\n"
-            + "Kualitas sama, perbaikan kode/runtime saja.",
-            "• FXAA + sharpen follow the in-game settings (default FXAA on, sharpen 0.35).\n"
-            + "• Shadow follows the Shadow choice (default original Vita).\n"
-            + "• Render follows the Render choice; framegen follows the in-game setting.\n"
-            + "Same quality, code/runtime fixes only.");
+            "\u2022 Kualitas gambar sama seperti setting masing-masing.\n"
+            + "\u2022 Resolusi utama, bayangan, kecepatan frame (FPS), dan frame tambahan tidak ditimpa preset ini.",
+            "\u2022 Picture quality follows each setting.\n"
+            + "\u2022 Main resolution, shadow, frame rate (FPS), and extra frames are not overridden by this preset.");
     }
 
     /* Lowest/reset: writes the Lowest defaults once (applyLowest also
@@ -3793,19 +4416,19 @@ public class SetupActivity extends Activity {
     private void confirmApplyLowest() {
         boolean already = "lowest".equals(presetValue());
         showStyled(new AlertDialog.Builder(this)
-                .setTitle(already ? t("Reset ke Lowest?", "Reset to Lowest?")
-                        : t("Pakai preset Lowest?", "Use the Lowest preset?"))
+                .setTitle(already ? t("Reset ke Paling ringan?", "Reset to Lowest?")
+                        : t("Pakai preset Paling ringan?", "Use the Lowest preset?"))
                 .setMessage(presetSummary("lowest")
                         + t("\n\n" + (already
-                                ? "Reset ini menerapkan ulang default dan menimpa pilihan individual terkait Lowest. Berlaku mulai Main berikutnya."
-                                : "Default ditulis sekali sekarang; sesudah itu ubah tiap item satu-satu di Display/Performance. Berlaku mulai Main berikutnya."),
+                                ? "Reset ini menerapkan ulang default dan menimpa pilihan terkait Paling ringan. Berlaku mulai Main berikutnya."
+                                : "Default ditulis sekali sekarang; sesudah itu ubah tiap item satu-satu. Berlaku mulai Main berikutnya."),
                             "\n\n" + (already
-                                ? "This reset reapplies the defaults and overwrites individual Lowest-related choices. Applies from the next Play."
-                                : "Defaults are written once now; afterwards change each item individually in Display/Performance. Applies from the next Play.")))
-                .setPositiveButton(already ? t("Reset ke Lowest", "Reset to Lowest")
-                        : t("Pakai Lowest", "Use Lowest"), (d, w) -> {
+                                ? "This reset reapplies the defaults and overwrites Lowest-related choices. Applies from the next Play."
+                                : "Defaults are written once now; afterwards change each item on its own. Applies from the next Play.")))
+                .setPositiveButton(already ? t("Reset ke Paling ringan", "Reset to Lowest")
+                        : t("Pakai Paling ringan", "Use Lowest"), (d, w) -> {
                     writeSettingAsync(() -> settingsStore.applyLowest(this));
-                    toast(t("Lowest diterapkan; berlaku mulai Main berikutnya.",
+                    toast(t("Paling ringan diterapkan; berlaku mulai Main berikutnya.",
                             "Lowest applied; takes effect from the next Play."));
                 })
                 .setNegativeButton(t("Batal", "Cancel"), null));
@@ -3813,19 +4436,19 @@ public class SetupActivity extends Activity {
 
     private void showPresetSettings() {
         String[] labels = {
-            t("Seimbang (default) — post/shadow/render/framegen/Native 60 mengikuti setting masing-masing (framegen dan Native 60 saling eksklusif); perbaikan kode/runtime saja",
-              "Balanced (default) — post/shadow/render/framegen/Native 60 follow their own settings (framegen and Native 60 are mutually exclusive); code/runtime fixes only"),
-            t("Performa — FXAA + sharpen dimatikan, shadow asli Vita, render mengikuti pilihan Render (kompromi kualitas post saja)",
-              "Performance — FXAA + sharpen off, original Vita shadow, render follows the Render choice (post-quality compromise only)"),
-            t("Maksimal — tanpa pangkas: 2x Penuh (3D+efek+2D), FXAA penuh, sharpen, aniso 16x, Bayangan Asli, Efek Penuh, Post cepat mati; framegen/Native 60 mengikuti setting dan saling eksklusif (2x tidak direkomendasikan untuk Native 60); menimpa Render & Shadow, tidak menimpa frame rate",
-              "Maximum — no cuts: 2x Full (3D+effects+2D), full FXAA, sharpen, aniso 16x, Shadow Native, Effects Full, fast post off; framegen/Native 60 follow the setting and are mutually exclusive (2x not recommended for Native 60); overrides Render & Shadow, not frame rate"),
-            t("Vita3K-like — 2x Penuh + present bilinear (FXAA/sharpen mati), aniso 1x, shadow asli; framegen/Native 60 mengikuti setting dan saling eksklusif; seperti Vita3K di log",
-              "Vita3K-like — 2x Full + bilinear present (FXAA/sharpen off), aniso 1x, original shadow; framegen/Native 60 follow the setting and are mutually exclusive; like Vita3K in the logs"),
-            t("Lowest — paling ringan: render 1x + 3D 0,75x (UI 1x), Efek Dikurangi, Bayangan Mati, thread Dinamis, present ringan + FXAA mati, Smart Enhance/sharpen mati, aniso 1x, framegen mati, Asli 16:9; Native 60 tidak diubah preset (tidak direkomendasikan di preset ini); tiap item bisa diubah satu-satu",
-              "Lowest — lightest: 1x render + 3D 0.75x (UI 1x), Effects Reduced, Shadow Off, Dynamic threads, lean present + FXAA off, Smart Enhance/sharpen off, aniso 1x, framegen off, Original 16:9; Native 60 is not changed by the preset (not recommended with this preset); each item individually adjustable")
+            t("Seimbang (default) — kualitas sama, setting masing-masing berlaku",
+              "Balanced (default) — same quality, each setting applies"),
+            t("Performa — filter gambar akhir dimatikan demi kecepatan",
+              "Performance — final picture filters off for speed"),
+            t("Maksimal — tanpa pangkas, resolusi 2x, paling berat",
+              "Maximum — no cuts, 2x resolution, heaviest"),
+            t("Seperti Vita3K — resolusi 2x, filter gambar akhir mati",
+              "Vita3K-like — 2x resolution, final picture filters off"),
+            t("Paling ringan — resolusi 1x dan 3D 0,75x, efek dikurangi, tanpa bayangan",
+              "Lowest — 1x resolution and 3D 0.75x, reduced effects, no shadow")
         };
         String[] values = {"seimbang", "performa", "maksimal", "vita3k", "lowest"};
-        String[] names = {t("Seimbang", "Balanced"), t("Performa", "Performance"), t("Maksimal", "Maximum"), "Vita3K-like", "Lowest"};
+        String[] names = {t("Seimbang", "Balanced"), t("Performa", "Performance"), t("Maksimal", "Maximum"), t("Seperti Vita3K", "Vita3K-like"), t("Paling ringan", "Lowest")};
         int current = "performa".equals(presetValue()) ? 1 : "maksimal".equals(presetValue()) ? 2
                 : "vita3k".equals(presetValue()) ? 3 : "lowest".equals(presetValue()) ? 4 : 0;
         showStyled(new AlertDialog.Builder(this).setTitle("Preset")
@@ -3854,7 +4477,7 @@ public class SetupActivity extends Activity {
             java.util.List<PanelRow> rows = new ArrayList<>();
             if (!custom) {
                 rows.add(new PanelRow(t("Driver sistem", "System driver"), t("Aktif sekarang", "Active now"), null));
-                return new Panel("07", menuTitle(6),
+                return new Panel(menuTitle(7),
                         t("Driver Vulkan kustom butuh perangkat ARM64 dengan GPU Qualcomm "
                                 + "Adreno, Arm Mali, atau Samsung Xclipse.",
                           "Custom Vulkan drivers need an ARM64 device with a Qualcomm "
@@ -3885,7 +4508,7 @@ public class SetupActivity extends Activity {
                 rows.add(new PanelRow(t("Hapus…", "Remove…"), installed.size() + t(" terpasang", " installed"),
                         () -> removeDriver(installed)));
             String[] rec = DriverPackage.recommendation(gpuFamily, gpuName);
-            return new Panel("07", menuTitle(6),
+            return new Panel(menuTitle(7),
                     t(rec[0], rec[1])
                             + t(" Berlaku mulai Main berikutnya.", " Applies from the next Play."), 7, rows);
         });
@@ -4001,7 +4624,8 @@ public class SetupActivity extends Activity {
                 .setTitle(t("Kirim log?", "Send log?"))
                 .setPositiveButton(t("Ya", "Yes"), (d, w) -> {
                     if (!DiagnosticsExport.hasLogs(fs.getParentFile())) {
-                        toast(t("Gagal kirim log", "Could not send log"));
+                        toast(t("Gagal kirim log: belum ada log (main dulu sekali)",
+                                "Could not send log: no log yet (play once first)"));
                         return;
                     }
                     if (LogUpload.endpointConfigured()
@@ -4035,6 +4659,7 @@ public class SetupActivity extends Activity {
         setSettingsBusy(t("Mengirim log...", "Sending log..."));
         new Thread(() -> {
             boolean ok;
+            String failReason = null;
             try {
                 java.io.File bundle = LogUpload.buildBundle(
                         getApplicationContext(), fs.getParentFile(),
@@ -4052,13 +4677,22 @@ public class SetupActivity extends Activity {
             } catch (Exception e) {
                 Log.w(TAG, "kirim log gagal", e);
                 ok = false;
+                failReason = LogUpload.failureReason(e);
             }
             final boolean sent = ok;
+            final String reason = failReason;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 setSettingsBusy(null);
-                toast(sent ? t("Log terkirim", "Log sent")
-                           : t("Gagal kirim log", "Could not send log"));
+                if (sent) { toast(t("Log terkirim", "Log sent")); return; }
+                /* vc200: alasan jelas + coba lagi (dulu cuma toast
+                 * "Gagal kirim log" tanpa sebab). */
+                showStyled(new AlertDialog.Builder(this)
+                        .setTitle(t("Gagal kirim log", "Could not send log"))
+                        .setMessage(reason)
+                        .setPositiveButton(t("Coba lagi", "Retry"),
+                                (d, w) -> uploadLogsNow(safTree))
+                        .setNegativeButton(t("Tutup", "Close"), null));
             });
         }, "log-upload").start();
     }
@@ -4084,6 +4718,12 @@ public class SetupActivity extends Activity {
         }
         if ((req == SAVE_LOGS || req == SAVE_CRASH_REPORT) && res == RESULT_OK && data != null && data.getData() != null) {
             exportDiagnostics(data.getData(), req == SAVE_CRASH_REPORT);
+        }
+        if (req == SAVE_SETTINGS_BACKUP && res == RESULT_OK && data != null && data.getData() != null && !busy) {
+            exportSettingsBackup(data.getData());
+        }
+        if (req == PICK_SETTINGS_BACKUP && res == RESULT_OK && data != null && data.getData() != null && !busy) {
+            readSettingsBackup(data.getData());
         }
         if (req == PICK_LOGS_TREE && res == RESULT_OK && data != null && data.getData() != null) {
             Uri tree = data.getData();
@@ -4418,14 +5058,13 @@ public class SetupActivity extends Activity {
     }
 
     private static final class Panel {
-        final String number;
         final String title;
         final String desc;
         final int colorIndex;
         final java.util.List<PanelRow> rows;
-        Panel(String number, String title, String desc, int colorIndex,
+        Panel(String title, String desc, int colorIndex,
               java.util.List<PanelRow> rows) {
-            this.number = number; this.title = title; this.desc = desc;
+            this.title = title; this.desc = desc;
             this.colorIndex = colorIndex; this.rows = rows;
         }
     }
@@ -4436,10 +5075,10 @@ public class SetupActivity extends Activity {
      * GRAFIK..SISTEM kolom kiri, Miyabi/video tetap terlihat di kanan,
      * petunjuk + bar geser/ketuk di bawah. Tekstur dari sheet kiriman
      * Nelliel, di-crop jadi assets/launcher/plate_*.png dkk. Menu hanya
-     * fitur yang benar ada: Play, Graphics, Performance, Display,
+     * fitur yang benar ada: Play, Graphics, Performance, Display, Mods,
      * Controls, Language, Driver, System (export/import). */
     private final class CardMenuView extends View {
-        private final int titleCount = 8;   /* v185 MAIN, GRAFIK..SISTEM (tanpa FREE BATTLE) */
+        private final int titleCount = 9;   /* v197 MAIN..SISTEM, MODS + DRIVER menu utama */
         /* Aksen per menu (fallback plate + indikator scroll): crimson,
          * emas, sakura, gading, perunggu. */
         private final int[][] colors = {
@@ -4449,6 +5088,10 @@ public class SetupActivity extends Activity {
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         /* v120 tekstur plate; null bila aset gagal dimuat -> fallback
          * gambar prosedural, menu tetap berfungsi. */
+        /* v189 logo gambar kiriman Nelliel, diekstrak transparan dari
+         * latar putihnya (assets/launcher/logo.png); teks judul lama
+         * yang tumpang tindih dengan logo dihapus dari header. */
+        private final Bitmap logo = loadLauncherBitmap("launcher/logo.png");
         private final Bitmap plateMain = loadLauncherBitmap("launcher/plate_main.png");
         private final Bitmap plateSmall = loadLauncherBitmap("launcher/plate_small.png");
         private final Bitmap plateChevron = loadLauncherBitmap("launcher/plate_chevron.png");
@@ -4513,32 +5156,36 @@ public class SetupActivity extends Activity {
 
         boolean panelOpen() { return panel != null; }
 
+        /* v197 subtitle plate terpilih sejajar urutan menu MAIN,
+         * GRAFIK, PERFORMA, TAMPILAN, MODS, KONTROL, BAHASA, DRIVER,
+         * SISTEM.
+         * MAIN dinamis dari setting: render + FPS + Layar/Hor+.
+         * Subtitle MODS statis (tanpa IO daftar mod per frame onDraw). */
         private String subtitle(int i) {
             switch (i) {
                 case 0: return renderLabel() + "  ·  " + fpsLabel() + "  ·  " + aspectLabel();
-                case 1: return t("Panel native  ·  boot di belakang", "Native panel  ·  boots behind it");
-                case 2: return renderLabel() + "  ·  " + shadowLabel();
-                case 3: return "HUD " + hudLabel() + "  ·  " + presetLabel();
-                case 4: return aspectLabel();
+                case 1: return renderLabel() + "  ·  " + t("Bayangan ", "Shadow ") + shadowLabel();
+                case 2: return presetLabel() + "  ·  " + t("Info performa ", "Performance info ") + hudLabel();
+                case 3: return aspectLabel();
+                case 4: return t("Prioritas global  ·  grup karakter", "Global priority  ·  character groups");
                 case 5: return "Emulator / Macro / Mobile  ·  " + macroSummaryLabel();
                 case 6: return "UI " + (uiEnglish() ? "English" : "Indonesia")
                         + "  ·  " + t("Game ", "Game ") + languageLabelCache;
                 case 7: return driverLabel();
-                default: return "Export / import  ·  " + versionLabel();
+                default: return t("Kirim log  ·  update/DLC  ·  ", "Send log  ·  update/DLC  ·  ") + versionLabel();
             }
         }
         private String hint(int i) {
             switch (i) {
                 case 0: return t("Mulai game dengan setting sekarang.", "Start the game with the current settings.");
-                case 1: return t("Langsung start: panel Free Battle native tampil sambil game memuat di belakang. Pilih pemain, musuh, tempat, dan slot save (default terbaru), lalu Mulai masuk battle.",
-                        "Starts right away: the native Free Battle panel shows while the game loads behind it. Pick player, enemy, place and save slot (latest by default), then Start goes into battle.");
-                case 2: return t("Render dan shadow. Preset di Performa.", "Render and shadow. Preset in Performance.");
-                case 3: return t("Preset performa dan HUD.", "Performance preset and HUD.");
-                case 4: return t("Rasio layar dan Smart Enhance.", "Screen ratio and Smart Enhance.");
-                case 5: return t("Mode tombol, macro kustom, dan touchscreen.", "Button modes, custom macros, and touchscreen.");
-                case 6: return t("Bahasa UI launcher dan teks game (terpisah).", "Launcher UI and game text language (separate).");
-                case 7: return t("Driver GPU sistem atau kustom.", "System or custom GPU driver.");
-                default: return t("Kirim log, import update / DLC.", "Send log, import update / DLC.");
+                case 1: return t("Resolusi, efek, dan bayangan. Preset ada di PERFORMA.", "Resolution, effects, and shadow. The preset is in PERFORMANCE.");
+                case 2: return t("Preset dan info performa.", "Preset and performance info.");
+                case 3: return t("Lebar layar, Filter layar, dan cheat.", "Screen width, Screen filter, and cheats.");
+                case 4: return t("Mod .zip: nyala/mati, prioritas global (geser \u2261), hapus.", "Mod .zips: on/off, global priority (drag \u2261), delete.");
+                case 5: return t("Mode tombol, macro kustom, dan touchscreen Vita.", "Button modes, custom macros, and Vita touchscreen.");
+                case 6: return t("Bahasa UI launcher, teks game, dan menu dalam game.", "Launcher UI, game text, and in-game menu language.");
+                case 7: return t("Driver Vulkan: sistem atau kustom (import ZIP). Berlaku Main berikutnya.", "Vulkan driver: system or custom (import ZIP). Applies from the next Play.");
+                default: return t("Kirim log, update/DLC, dan versi.", "Send log, update/DLC, and version.");
             }
         }
 
@@ -4692,7 +5339,7 @@ public class SetupActivity extends Activity {
                 float pw = w * 0.140f, ph = pw * petals.getHeight() / petals.getWidth();
                 drawBitmapFit(cv, petals,
                         new RectF(w - pw - w * 0.012f, h * 0.925f - ph, w - w * 0.012f, h * 0.925f),
-                        115);
+                        90);
             }
             drawHeader(cv, w, h);
             if (panel != null) drawPanel(cv, w, h);
@@ -4706,35 +5353,43 @@ public class SetupActivity extends Activity {
         private void drawHeader(Canvas cv, float w, float h) {
             float d = getResources().getDisplayMetrics().density;
             float x = marginX(w);
-            /* v120 judul mockup: SENRAN KAGURA emas + sakura + divider,
-             * ESTIVAL VERSUS putih miring besar, PORT NATIVE di bawah. */
-            paint.setShadowLayer(5 * d, 0, 2 * d, Color.argb(175, 0, 0, 0));
-            paint.setColor(GOLD);
+            /* v189 header persis gambaran Nelliel: logo gambar
+             * (SENRAN KAGURA + ESTIVAL VERSUS di dalam gambarnya)
+             * kiri atas, TANPA teks judul tambahan yang tumpang
+             * tindih; di bawah logo satu baris rapi PORT NATIVE.
+             * Logo lebar 0,186w (aspek gambar dipertahankan, tidak
+             * gepeng), mulai sedikit di kiri margin plate. */
+            float logoW = w * 0.186f;
+            float logoH = logo != null
+                    ? logoW * logo.getHeight() / logo.getWidth()
+                    : h * 0.170f;
+            float logoX = x - 6 * d, logoY = h * 0.004f;
+            if (logo != null) {
+                drawBitmapFit(cv, logo,
+                        new RectF(logoX, logoY, logoX + logoW, logoY + logoH), 255);
+            } else {
+                /* Fallback aset hilang: satu judul teks saja. */
+                paint.setShadowLayer(5 * d, 0, 2 * d, Color.argb(175, 0, 0, 0));
+                paint.setColor(Color.WHITE);
+                paint.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD_ITALIC));
+                paint.setTextSize(h * 0.046f); paint.setLetterSpacing(0.01f);
+                cv.drawText("SENRAN KAGURA", x, h * 0.095f, paint);
+                paint.setTextSize(h * 0.034f);
+                cv.drawText("ESTIVAL VERSUS", x, h * 0.150f, paint);
+                paint.setLetterSpacing(0f);
+            }
+            paint.setShadowLayer(4 * d, 0, 1.5f * d, Color.argb(180, 0, 0, 0));
             paint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-            paint.setTextSize(h * 0.026f); paint.setLetterSpacing(0.10f);
-            cv.drawText("SENRAN KAGURA", x, h * 0.078f, paint);
-            float titleW = paint.measureText("SENRAN KAGURA");
-            paint.setLetterSpacing(0f);
-            paint.setShadowLayer(0, 0, 0, 0);
-            float iconS = h * 0.036f;
-            float iconX = x + titleW + 14 * d;
-            drawBitmapFit(cv, sakuraGold,
-                    new RectF(iconX, h * 0.078f - iconS * 0.82f, iconX + iconS, h * 0.078f + iconS * 0.18f),
-                    255);
-            float divX = iconX + iconS + 10 * d;
-            drawDivider(cv, new RectF(divX, h * 0.062f, divX + w * 0.085f, h * 0.078f), 235);
-            paint.setShadowLayer(5 * d, 0, 2 * d, Color.argb(175, 0, 0, 0));
-            paint.setColor(Color.WHITE);
-            paint.setTextSize(h * 0.054f); paint.setLetterSpacing(0.01f);
-            paint.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD_ITALIC));
-            cv.drawText("ESTIVAL VERSUS", x - 2 * d, h * 0.142f, paint);
-            paint.setTypeface(Typeface.DEFAULT); paint.setTextSize(h * 0.021f);
+            paint.setTextSize(h * 0.019f);
             paint.setLetterSpacing(0.14f);
-            paint.setColor(Color.argb(235, 255, 255, 255));
-            cv.drawText(t("PORT NATIVE  ·  PCSE00787", "NATIVE PORT  ·  PCSE00787"), x, h * 0.186f, paint);
+            paint.setColor(Color.argb(242, 255, 255, 255));
+            cv.drawText(t("PORT NATIVE  ·  PCSE00787", "NATIVE PORT  ·  PCSE00787"),
+                    x, logoY + logoH + h * 0.032f, paint);
             paint.setLetterSpacing(0f);
-            /* Spek kanan atas di plate chevron (bleed ke tepi kanan
-             * seperti mockup) + driver di bawahnya rata kanan. */
+            /* Ringkasan kanan atas di plate chevron (bleed ke tepi
+             * kanan seperti gambaran) + Driver di bawahnya rata
+             * kanan. Dinamis dari setting: render + FPS; driver
+             * sistem/kustom yang terpilih. */
             String info1 = renderLabel() + "  ·  " + fpsLabel();
             String info2 = "Driver: " + driverLabel();
             paint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
@@ -4742,17 +5397,17 @@ public class SetupActivity extends Activity {
             float right = w - marginX(w) * 0.82f;
             String info1Fit = fit(info1, w * 0.30f);
             float plateW = Math.min(w * 0.36f,
-                    Math.max(w * 0.175f, paint.measureText(info1Fit) + 96 * d));
-            RectF chev = new RectF(w - plateW, h * 0.036f, w + 8 * d, h * 0.088f);
-            if (plateChevron != null) drawPlate(cv, plateChevron, chev, 245, 150, 40);
-            else drawPlateFallback(cv, chev, 0.95f);
+                    Math.max(w * 0.205f, paint.measureText(info1Fit) + 96 * d));
+            RectF chev = new RectF(w - plateW, h * 0.034f, w + 8 * d, h * 0.082f);
+            if (plateChevron != null) drawPlate(cv, plateChevron, chev, 238, 150, 40);
+            else drawPlateFallback(cv, chev, 0.93f);
             paint.setColor(Color.WHITE);
-            cv.drawText(info1Fit, right - paint.measureText(info1Fit), h * 0.070f, paint);
+            cv.drawText(info1Fit, right - paint.measureText(info1Fit), h * 0.066f, paint);
             paint.setTypeface(Typeface.DEFAULT);
-            paint.setColor(Color.argb(225, 255, 255, 255));
+            paint.setColor(Color.argb(228, 255, 255, 255));
             paint.setTextSize(h * 0.018f);
             String info2Fit = fit(info2, w * 0.34f);
-            cv.drawText(info2Fit, right - paint.measureText(info2Fit), h * 0.120f, paint);
+            cv.drawText(info2Fit, right - paint.measureText(info2Fit), h * 0.112f, paint);
             paint.setShadowLayer(0, 0, 0, 0);
         }
 
@@ -4762,10 +5417,10 @@ public class SetupActivity extends Activity {
         private void drawFooter(Canvas cv, float w, float h, String desc, String action) {
             float d = getResources().getDisplayMetrics().density;
             float x = marginX(w);
-            float barTop = h * 0.932f;
+            float barTop = h * 0.930f;
             paint.setStyle(Paint.Style.FILL);
             paint.setShader(null);
-            paint.setColor(Color.argb(208, 30, 26, 24));
+            paint.setColor(Color.argb(218, 30, 26, 24));
             cv.drawRect(0, barTop, w, h, paint);
             if (goldBar != null)
                 drawBitmapFit(cv, goldBar, new RectF(0, barTop - h * 0.004f, w, barTop + h * 0.004f), 255);
@@ -4780,7 +5435,7 @@ public class SetupActivity extends Activity {
             float iconS = h * 0.030f;
             float textX = x + iconS + 12 * d;
             java.util.List<String> descLines = wrap(desc, w * 0.60f, 3);
-            float firstBaseline = h * 0.902f - (descLines.size() - 1) * h * 0.030f;
+            float firstBaseline = h * 0.898f - (descLines.size() - 1) * h * 0.030f;
             drawBitmapFit(cv, sakuraGold,
                     new RectF(x, firstBaseline - iconS * 0.82f, x + iconS, firstBaseline + iconS * 0.18f),
                     255);
@@ -4798,12 +5453,14 @@ public class SetupActivity extends Activity {
         private void drawMain(Canvas cv, float w, float h) {
             float d = getResources().getDisplayMetrics().density;
             float x0 = marginX(w);
-            /* v120 geometri mockup: plate kecil ~0,205w, plate terpilih
-             * membesar ~0,37w dan ~2,25x tinggi plate kecil; semua menu
-             * tetap terlihat, geser/ketuk sama seperti sebelumnya. */
+            /* v189 geometri gambaran: plate kecil ~0,205w, plate
+             * terpilih (MAIN) membesar ~0,37w dan ~2,25x tinggi plate
+             * kecil di bawah logo+PORT; semua menu tetap terlihat,
+             * geser/ketuk sama seperti sebelumnya. Miyabi/video di
+             * kanan tidak tertutup plate. */
             float smallW = w * 0.205f;
             float mainW = w * 0.370f;
-            float top = h * 0.238f, bottom = h * 0.818f;
+            float top = h * 0.250f, bottom = h * 0.820f;
             float[] weights = new float[titleCount];
             float total = 0;
             for (int i = 0; i < titleCount; i++) {
@@ -4827,21 +5484,22 @@ public class SetupActivity extends Activity {
                 paint.setColor(Color.argb(42, 0, 0, 0));
                 cv.drawRoundRect(new RectF(r.left, r.top + 3 * d, r.right, r.bottom + 3 * d),
                         12 * d, 12 * d, paint);
-                int plateAlpha = (int) (238 + 17 * focus);
+                int plateAlpha = (int) (226 + 20 * focus);   /* tembus tipis seperti gambaran */
                 if (plateSmall != null) drawPlate(cv, plateSmall, r, plateAlpha, 190, 200);
                 else drawPlateFallback(cv, r, plateAlpha / 255f);
                 /* Plate MAIN (strip merah + play) memudar masuk mengikuti
                  * fokus, jadi transisi geser tetap mulus. */
                 if (focus > 0.02f && plateMain != null)
-                    drawPlate(cv, plateMain, r, (int) (focus * 255), 320, 280);
+                    drawPlate(cv, plateMain, r, (int) (focus * 246), 320, 280);
                 if (pressedRow == i) {
                     paint.setColor(Color.argb(34, 255, 244, 214));
                     cv.drawRoundRect(r, 12 * d, 12 * d, paint);
                 }
                 float titleSize = h * (0.027f + 0.023f * focus);
                 /* Judul plate kecil mulai sesudah ornamen sakura kiri
-                 * (~30% lebar), judul terpilih dekat strip merah (~9,5%). */
-                float titleX = r.left + r.width() * (0.30f - 0.205f * focus);
+                 * (~28,5% lebar), judul terpilih dekat strip merah
+                 * (~8,9% lebar MAIN) seperti gambaran. */
+                float titleX = r.left + r.width() * (0.285f - 0.196f * focus);
                 float titleBaseline = focus > 0.35f
                         ? r.top + r.height() * 0.47f
                         : r.centerY() + titleSize * 0.36f;
@@ -4857,16 +5515,16 @@ public class SetupActivity extends Activity {
                     paint.setTypeface(Typeface.DEFAULT);
                     paint.setTextSize(h * 0.020f);
                     String sub = fit(subtitle(i), r.width() * 0.62f);
-                    float stripW = Math.min(r.width() * 0.68f, paint.measureText(sub) + 30 * d);
-                    RectF strip = new RectF(titleX - 10 * d, titleBaseline + h * 0.012f,
-                            titleX - 10 * d + stripW, titleBaseline + h * 0.047f);
+                    float stripW = Math.min(r.width() * 0.66f, paint.measureText(sub) + 34 * d);
+                    RectF strip = new RectF(titleX - 14 * d, titleBaseline + h * 0.012f,
+                            titleX - 14 * d + stripW, titleBaseline + h * 0.047f);
                     paint.setShader(new LinearGradient(strip.left, 0, strip.right, 0,
                             Color.argb((int) (focus * 238), 178, 24, 38),
                             Color.argb((int) (focus * 190), 120, 12, 24), Shader.TileMode.CLAMP));
                     cv.drawRoundRect(strip, 4 * d, 4 * d, paint);
                     paint.setShader(null);
                     paint.setColor(Color.argb((int) (focus * 255), 255, 255, 255));
-                    cv.drawText(sub, titleX + 4 * d, strip.centerY() + h * 0.0075f, paint);
+                    cv.drawText(sub, titleX + 2 * d, strip.centerY() + h * 0.0075f, paint);
                     if (plateMain == null) {
                         paint.setTextSize(h * 0.024f);
                         cv.drawText("▶", r.right - 42 * d, titleBaseline, paint);
@@ -4887,33 +5545,30 @@ public class SetupActivity extends Activity {
             float colW = w * 0.455f;
             int[] col = colors[panel.colorIndex];
             /* BACK + judul panel. */
-            backRect.set(x0 - 8 * d, h * 0.212f, x0 + 130 * d, h * 0.262f);
+            backRect.set(x0 - 8 * d, h * 0.240f, x0 + 130 * d, h * 0.290f);
             paint.setShadowLayer(4 * d, 0, 1.5f * d, Color.argb(180, 0, 0, 0));
             paint.setColor(GOLD);
             paint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
             paint.setTextSize(h * 0.020f); paint.setLetterSpacing(0.22f);
-            cv.drawText(t("‹ KEMBALI", "‹ BACK"), x0, h * 0.248f, paint);
+            cv.drawText(t("‹ KEMBALI", "‹ BACK"), x0, h * 0.276f, paint);
             paint.setLetterSpacing(0f);
-            paint.setTextSize(h * 0.020f);
-            paint.setColor(GOLD);
-            cv.drawText(panel.number, x0, h * 0.318f, paint);
             paint.setTypeface(Typeface.create("sans-serif-black", Typeface.BOLD_ITALIC));
             paint.setTextSize(h * 0.047f);
             paint.setColor(Color.WHITE);
-            float titleX = x0 + 42 * d;
-            String title = fit(panel.title, colW - 42 * d);
-            cv.drawText(title, titleX, h * 0.322f, paint);
+            float titleX = x0; /* vc201 Nelliel: label nomor menu (01 dst) dihapus semua panel */
+            String title = fit(panel.title, colW);
+            cv.drawText(title, titleX, h * 0.346f, paint);
             if (dividerGold != null)
-                drawDivider(cv, new RectF(titleX, h * 0.330f,
+                drawDivider(cv, new RectF(titleX, h * 0.354f,
                         titleX + Math.min(colW * 0.92f, paint.measureText(title) + 170 * d),
-                        h * 0.346f), 240);
+                        h * 0.370f), 240);
             else
-                brush(cv, titleX, h * 0.332f,
+                brush(cv, titleX, h * 0.356f,
                         Math.min(colW * 0.98f, paint.measureText(title) + 150 * d),
                         h * 0.014f, col, 0.9f);
             paint.setShadowLayer(0, 0, 0, 0);
             /* Baris setting: plate sakura kecil, label kiri, nilai kanan. */
-            float top = h * 0.362f, bottom = h * 0.818f;
+            float top = h * 0.384f, bottom = h * 0.820f;
             float rowH = h * 0.080f, gap = h * 0.011f;
             float contentH = panel.rows.size() * (rowH + gap) - gap;
             panelMaxScroll = Math.max(0f, contentH - (bottom - top));
@@ -5004,9 +5659,10 @@ public class SetupActivity extends Activity {
                 case 1: showGraphicsSettings(); break;
                 case 2: showPerformanceSettings(); break;
                 case 3: showDisplaySettings(); break;
-                case 4: showControlsInfo(); break;
-                case 5: showLanguageSettings(); break;
-                case 6: showGpuSettings(); break;
+                case 4: showModsSettings(); break;
+                case 5: showControlsInfo(); break;
+                case 6: showLanguageSettings(); break;
+                case 7: showGpuSettings(); break;
                 default: showSystemSettings(); break;
             }
         }
@@ -5045,7 +5701,7 @@ public class SetupActivity extends Activity {
                     int next = panelFocus + (keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1);
                     panelFocus = Math.max(0, Math.min(panel.rows.size() - 1, next));
                     float h = getHeight();
-                    float top = h * 0.362f, rowH = h * 0.080f, gap = h * 0.011f, bottom = h * 0.818f;
+                    float top = h * 0.384f, rowH = h * 0.080f, gap = h * 0.011f, bottom = h * 0.820f;
                     float rowTop = top + panelFocus * (rowH + gap);
                     if (rowTop - panelScroll < top) panelScroll = rowTop - top;
                     if (rowTop + rowH - panelScroll > bottom) panelScroll = rowTop + rowH - bottom;
@@ -5107,7 +5763,7 @@ public class SetupActivity extends Activity {
                         if (panel != null) {
                             panelScroll = Math.max(0f, Math.min(panelMaxScroll, panelScroll - dy));
                         } else {
-                            float step = h * 0.586f / 9.15f;
+                            float step = h * 0.570f / 10.25f;   /* v197: 9 plate, total bobot 9 + 1,25 fokus */
                             /* Arah natural: geser ke bawah memilih menu berikutnya,
                              * geser ke atas kembali ke menu sebelumnya (pilihan
                              * mengikuti arah jari, tidak kebalik). */

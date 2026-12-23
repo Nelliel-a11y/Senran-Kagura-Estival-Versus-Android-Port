@@ -21,6 +21,7 @@ TARGET=android-arm64 | android-x86_64 (EXPORT-APK; on Linux or WSL): cross-compi
 library, <out folder>/android-<abi>/libmain.so -- SDL's Java side starts its SDL_main --, libSDL3.so copied beside it;
 objects in obj_android_<abi>/. arm64-v8a for devices, x86_64 for the emulator.
 
+RECOMP_LDFLAGS: more link flags (experiments: -Wl,-Bsymbolic-functions), link step only, objects unchanged.
 RECOMP_CPU=native (the default; a cross build is always generic) | generic | <a processor name>: what the code is compiled
 for; objects per processor in obj_<name>/ (obj_apple-m4, obj_win_znver5). RECOMP_CFLAGS: more code generation flags.
 """
@@ -122,6 +123,7 @@ def main(argv):
     machine = platform.machine().lower()
     CPUFLAGS = [] if cpu == "generic" else [("-mcpu=" if machine in ("arm64", "aarch64") else "-march=") + cpu]
     extra = (ENV.get("RECOMP_CFLAGS") or "").split()
+    ldflags = (ENV.get("RECOMP_LDFLAGS") or "").split()   # link only: no object rebuild, one-variable A/B (vc239 -Bsymbolic-functions)
     FLAGS = ["-O2", "-ffp-contract=off"] + CPUFLAGS + extra + ["-w"] + INCLUDES
     PLATFORM = [part("platform_posix")]
     exe = ".exe" if HOSTED_WINDOWS else ""
@@ -357,7 +359,7 @@ def main(argv):
     # the guest addresses the game's hooks use for this build of it (vitarecomp: the pack's GAME_ADDRS; hooks.c game_addr)
     if ENV.get("RECOMP_GAME_ADDRS"): ENVDEF.append(f'-DRECOMP_GAME_ADDRS="{ENV["RECOMP_GAME_ADDRS"]}"')
     host = [part(f) for f in (
-        "main thread_place gaps hle modload libc events io sysmem apputil trophy imedlg fios psarc gxp_index kernel gpu video display input_rec gesture gxm_sony usse usse_spirv gfx_soft gfx_gpu "
+        "main fulllog thread_place gaps hle modload libc events io sysmem apputil trophy imedlg fios psarc gxp_index kernel gpu video display input_rec gesture gxm_sony usse usse_spirv gfx_soft gfx_gpu "
         "gfx_dispatch gfx_coverage gfx_capture guestwatch metrics settings hooks motion pad_bind window ui_text gpulock ngs audiodec stallprof waitstats memscan cheats jpeg camera smart post "
         "ssao texpack fsr/fsr net net_offline netinfo np http sha1 ssl_local online/m2_server online/m2_wire online/m2_rooms online/m2_proxy online/discovery online/basic_msg online/stun online/overlay online/dht online/upnp online/aes128 online/status online/crypto").split()]
     # the game's own host code (vitarecomp: every .c in packs/<title>/), in this game's build alone
@@ -404,14 +406,15 @@ def main(argv):
     objs = sorted(glob.glob(os.path.join(glob.escape(OBJ), "*.o"))) + sorted(glob.glob(os.path.join(glob.escape(IMGUIOBJ), "*.o")))
     # (Linux links libm/pthread explicitly; zlib: PSARC archives) -- objects only: the code generation flags a link
     # needs (RECOMP_CFLAGS' -flto) and the libraries' link words
-    link = [CXX if ANDROID else CC] + CPUFLAGS + extra + ["-w"] + hobjs + lwords + objs + sdl_libs + CXXLIB + LIBS + ["-o", OUT]
+    link = [CXX if ANDROID else CC] + CPUFLAGS + extra + ldflags + ["-w"] + hobjs + lwords + objs + sdl_libs + CXXLIB + LIBS + ["-o", OUT]
+    if ldflags: say("link flags (RECOMP_LDFLAGS): " + " ".join(ldflags))
     if sum(len(a) + 3 for a in link) > 30000:   # (Windows' command line holds 32 KiB: a game with its on-demand modules --
         # LOAD_MODULES, ~90 modules' objects -- failed with WinError 206; the objects go into response files, in order)
         def rsp(name, args):
             p = f"{OUT}.{name}.rsp"
             with open(p, "w", newline="\n") as f: f.write("".join('"' + a.replace("\\", "/").replace('"', '\\"') + '"\n' for a in args))
             return "@" + p
-        link = [CXX if ANDROID else CC] + CPUFLAGS + extra + ["-w", rsp("game", hobjs)] + lwords + [rsp("runtime", objs)] + sdl_libs + CXXLIB + LIBS + ["-o", OUT]
+        link = [CXX if ANDROID else CC] + CPUFLAGS + extra + ldflags + ["-w", rsp("game", hobjs)] + lwords + [rsp("runtime", objs)] + sdl_libs + CXXLIB + LIBS + ["-o", OUT]
     sys.stdout.flush()
     r = subprocess.run(link)
     if r.returncode: return r.returncode

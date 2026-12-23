@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="local.nativ.pcse00787"
+    android:versionCode="245" android:versionName="1.00-importer196-test" android:installLocation="auto">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
+    <uses-feature android:glEsVersion="0x00020000" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.type.pc" android:required="false" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:appCategory="game" android:label="SENRAN KAGURA ESTIVAL VERSUS (TES)" android:icon="@mipmap/icon" android:allowBackup="false"
+        android:theme="@android:style/Theme.NoTitleBar.Fullscreen" android:hardwareAccelerated="true"
+        android:extractNativeLibs="true" android:enableOnBackInvokedCallback="false">
+        <meta-data android:name="android.game_mode_config"
+            android:resource="@xml/game_mode_config" />
+        <activity android:name="org.projectnativ.app.SetupActivity" android:label="SENRAN KAGURA ESTIVAL VERSUS (TES)" android:exported="true"
+            android:launchMode="singleTask" android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="application/zip" />
+            </intent-filter>
+        </activity>
+        <activity android:name="org.projectnativ.app.NativActivity" android:label="SENRAN KAGURA ESTIVAL VERSUS (TES)"
+            android:process=":game" android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:preferMinimalPostProcessing="true" android:exported="false">
+        </activity>
+    </application>
+</manifest>

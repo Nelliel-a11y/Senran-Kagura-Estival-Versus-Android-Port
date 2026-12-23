@@ -2405,7 +2405,7 @@ static void game_settings_modal(void) {
 	if (ui::rows_begin("game_own")) {
 		{	/* the frame rate, among only the rates this game allows; kept for this game (its own file wins over the shared one) */
 			any = true;
-			const int allowed = game_frame_rates(*g); int l[3], n = fr_list(allowed, l);
+			const int allowed = game_frame_rates(*g); int l[5], n = fr_list(allowed, l);
 			Ini sh = ini_load(shared_path()); const std::string *shv = ini_find(sh, "frame_rate");
 			const int fast = game_frame_rates_fast(*g);   /* (fast rates: only this game's own choice counts, frame_rates.h fr_setting_for) */
 			const int cur = fr_effective(atoi(tget(t, "frame_rate", shv && !fast ? shv->c_str() : "30").c_str()), allowed);
@@ -2414,8 +2414,8 @@ static void game_settings_modal(void) {
 			{ char w[32]; if (fr_fast_words(fast, "and", w, sizeof w)) expl += std::string(" It runs faster than normal at ") + w + " fps."; }
 			ui::row("Frame rate", expl.c_str());
 			ImGui::PushID("frame_rate_game");
-			static const char *const all[3] = {"30", "60", "120"}; const char *names[3]; int v = 0;
-			for (int i = 0; i < n; i++) { names[i] = all[l[i] >= 120 ? 2 : l[i] >= 60 ? 1 : 0]; if (l[i] == cur) v = i; }
+			static const char *const all[5] = {"30", "45", "60", "90 exp", "120 exp"}; const char *names[5]; int v = 0;
+			for (int i = 0; i < n; i++) { names[i] = all[l[i] >= 120 ? 4 : l[i] >= 90 ? 3 : l[i] >= 60 ? 2 : l[i] >= 45 ? 1 : 0]; if (l[i] == cur) v = i; }
 			if (ui::segmented(names, n, &v)) target_write(t, "frame_rate", std::to_string(l[v]));
 			ImGui::PopID();
 		}
