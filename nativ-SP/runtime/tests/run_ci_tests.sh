@@ -37,10 +37,13 @@ run view_swz_test     -O1 -g -Wall -I ../gfx view_swz_test.c
 run view_u16_test     -O1 -g -Wall -I ../gfx view_u16_test.c -lm
 run target_rows_test  -O1 -g -Wall -I ../gfx target_rows_test.c
 run pass_count_test   -O1 -g -Wall -I ../gfx pass_count_test.c
+run rame_census_test  -O1 -g -Wall -Wextra -I ../gfx rame_census_test.c
+run timing_gate_test  -O1 -g -Wall -Wextra -I ../gfx timing_gate_test.c
 run frame_rates_fast_test -O1 -Wall -I ../ui frame_rates_fast_test.c
 run audiodec_test     -O1 -g -Wall -D_GNU_SOURCE $INC audiodec_test.c ../../third_party/libatrac9/*.c -lpthread -lm
 run codec_engine_test $CF $INC codec_engine_test.c -lpthread
 run audio_pace_test   -O1 -g -Wall audio_pace_test.c
+run cri_audit_test    -O1 -g -Wall cri_audit_test.c
 run hle_small_test    -O1 -g -Wall -I ../core hle_small_test.c
 run gxm_instance_test -O1 -g -Wall -I ../gfx gxm_instance_test.c
 run dump_fit_test     -O1 -g -Wall -I ../ui dump_fit_test.c
@@ -53,6 +56,10 @@ run overlay_scale_test -O1 -g -Wall -I ../ui overlay_scale_test.c -lm
 run trophy_test       -O1 -g -Wall -I ../core trophy_test.c
 run game_lang_test    -O1 -g -Wall -I ../core game_lang_test.c
 run target_scale_test -O1 -g -Wall -I ../gfx target_scale_test.c
+run render_scale_test -O1 -g -Wall -I ../gfx render_scale_test.c   # main 0.5x/0.75x quarter units, old scales identical
+run serial_gap_test -O1 -g -Wall -I ../gfx serial_gap_test.c   # guest/render serial gap counters
+run sub3d_test -O1 -g -Wall -I ../gfx sub3d_test.c -lm   # Render 3D saja; sub-1x main never double-cuts
+run shadow_ident_test -O1 -g -Wall -I ../gfx shadow_ident_test.c   # srcpix identity at quarter scales
 run log_redact_test   -O1 -g -Wall -I ../ui log_redact_test.c
 run ui_text_test      -O1 -g -Wall -I ../ui ui_text_test.c ../ui/ui_text.c
 run settings_reset_test -O1 -g -Wall -I ../core settings_reset_test.c ../core/settings.c -lpthread
@@ -72,17 +79,23 @@ run freebattle_session_test $CF -I ../core freebattle_session_test.c -lpthread
 run freebattle_ui_test $CF -I ../ui freebattle_test.c -lpthread
 run fb_avatar_test -O1 -g -Wall -Wno-unused-function -I ../ui fb_avatar_test.c   # avatar Free Battle dari Ui/chr_icon.cat runtime
 run kurumi_body_test $CF -I ../core kurumi_body_test.c -lpthread
+run yoruichi_frantic_test -O1 -g -Wall -Wextra -Werror -I ../core yoruichi_frantic_test.c   # Frantic engine Yoruichi/Ryofu keputusan+lifecycle
 run mods_classify_test $CXX_DEF mods_classify_test.cpp -lstdc++   # v185 hierarki MODS Umum/Karakter/Kostum/Lainnya
 run modload_test -O1 -g -Wall -Wno-unused-function -I ../core -I ../../recompiler modload_test.c
 run cheats_test       -O1 -g -Wall -I ../core cheats_test.c
 run part_guard_test -O1 -g -Wall -I ../core part_guard_test.c   # v171 part-create guard
+run cat_arena_test -O1 -g -Wall -Wextra -Werror -I ../core cat_arena_test.c   # Miyabi botak dressing: arena CAT lender-fail deploy
 run freebattle_camera_test $CF -I ../core freebattle_camera_test.c -lpthread   # v174 kamera basi gen2 + brain near-miss
 run repatch_test      -O1 -g -Wall -I ../core repatch_test.c -lpthread   # REPATCH-01 (python3: the layering step)
+run dlc_stagec_test   -O1 -g -Wall -I ../core dlc_stagec_test.c   # v194 DLC stage C flag IDs/held
 run usse_regsplit_test $CF -D_GNU_SOURCE $INC usse_regsplit_test.c ../gfx/usse.c ../gfx/usse_spirv.c -lm   # ANDROID-PERF-02 (GPU execution: README)
 run vk_pcache_test    -O1 -g -Wall vk_pcache_test.c   # ANDROID-PERF-03: the Vulkan pipeline cache file (../platform/sdl-patches)
 run gpu_family_test   -O1 -g -Wall -I ../platform/android/driver gpu_family_test.c   # ANDROID-PERF-08: the driver picker's GPU families
 run vk_caps_test      -O1 -g -Wall -I ../gfx vk_caps_test.c   # ANDROID-PERF-07: Android Vulkan features and fallbacks (stub devices)
 run tex_caps_test     -O1 -g -Wall -I ../gfx tex_caps_test.c   # ANDROID-PERF-06: texture-pack size cap and memory budget
+run desc_census_test  -O1 -g -Wall -Wextra -I ../gfx desc_census_test.c   # descriptor-layout census (diagnostic only)
+run usse_memo_test    -O1 -g -Wall -Wextra -I ../gfx usse_memo_test.c     # usse_get lookup memo sim (fake guestwatch)
+run usse_get_memo_test -O1 -g -Wall -Wno-unused-function -D_GNU_SOURCE $INC usse_get_memo_test.c ../gfx/usse.c ../gfx/guestwatch.c ../platform/platform_posix.c -lm -lpthread -ldl   # memo + real guestwatch
 
 if [ "$fail" -ne 0 ]; then echo "$fail test(s) failed"; exit 1; fi
 echo "all runtime tests passed"

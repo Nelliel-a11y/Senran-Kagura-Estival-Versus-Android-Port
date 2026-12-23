@@ -9,8 +9,27 @@
  * Prioritas sumber sama dengan yang diserve game (repatch.h): mod
  * pengguna ON urutan nama (folder pertama menang, .off dilewati),
  * lalu entri base lewat fb_extract_internal. 00-update SENGAJA
- * dilewati: sejak v169 Ui/ patch tidak dioverlay (base-coherent),
- * jadi avatar patch tidak boleh tampil beda dari game. Mod yang
+ * dilewati untuk sumber utama: sejak v169 Ui/ patch tidak dioverlay
+ * (base-coherent), jadi avatar patch tidak boleh tampil beda dari
+ * game. SATU pengecualian sempit (log/screenshot HP vc206
+ * 2026-12-21): chr_icon base DAN mod Miyabi memuat nama
+ * dui_tex_mini_pl31 (indeks GXT 33) tetapi teksturnya placeholder
+ * nyaris transparan yang identik untuk pl30/pl31/pl32 (alpha>=24
+ * hanya 1 px), sedangkan Ayame pl28 (indeks GXT 30) ikon aslinya
+ * sudah ada di base -- itu sebabnya Ayame tampil begitu roster
+ * pl28 dibuka, Ryofu hanya teks. Ikon Ryofu asli hanya ada di
+ * chr_icon patch (Chunk33 idx3, tekstur pl30/pl31/pl32 satu-
+ * satunya beda dari base; pl28 patch identik base). Jadi HANYA
+ * sel pl30 (Sonsaku)/pl31 (Ryofu)/pl32 (Kan'u) yang kosong/
+ * placeholder, dan HANYA bila karakter itu siap (registrasi
+ * DLC atomik, toggle ON), dilengkapi dari entri
+ * Ui/chr_icon.cat 00-update pengguna sendiri; sel lain (termasuk
+ * Daidoji/Rin/Ayame/Ayane/Naraku/Kagura yang ikonnya asli di
+ * base dan pl30/pl31/pl32 asli dari mod pemenang) tidak
+ * pernah ditimpa.
+ * OFF/tidak siap = 00-update tidak dibaca sama sekali. Sel
+ * placeholder (alpha nyaris nol) tidak dihitung ikon: fallback
+ * inisial, bukan sliver tak terlihat. Mod yang
  * chr_icon.cat-nya rusak/format lain dilewati ke sumber berikutnya;
  * semua gagal = atlas kosong, UI menggambar inisial (tidak crash,
  * tidak menggeser panel). Dekode BC1/BC3 + deswizzle Morton port dari
@@ -28,14 +47,17 @@
 
 #define FB_AV_CELL 128                 /* ikon chr_icon 128x128 */
 #define FB_AV_COLS 5
-#define FB_AV_ROWS 6                   /* id 0..27 (25/26 ditahan kosong) */
+#define FB_AV_ROWS 7                   /* id 0..34 (Daidoji25/Rin26 baris5, Sonsaku30/Ryofu31/Kan'u32/Naraku33/Kagura34 baris6) */
 #define FB_AV_W (FB_AV_COLS * FB_AV_CELL)
 #define FB_AV_H (FB_AV_ROWS * FB_AV_CELL)
+/* ikon asli alpha>=24 ribuan px (terkecil roster 3169); placeholder
+ * pl30/31/32 base = 1 px. Di bawah ini = bukan ikon. */
+#define FB_AV_MIN_ALPHA_PX 64
 
 typedef struct {
 	uint8_t *rgba;                     /* FB_AV_W x FB_AV_H, NULL = gagal */
-	unsigned loaded_mask;              /* bit id karakter yang terisi */
-	float box[28][4];                  /* bbox alpha dlm sel: x0 y0 x1 y1 (0..1) */
+	uint64_t loaded_mask;              /* bit id karakter yang terisi (id32-34: u64) */
+	float box[FB_CHAR_N][4];           /* bbox alpha dlm sel: x0 y0 x1 y1 (0..1) */
 	char source[160];                  /* "mod <nama>" / "base Chunk" / "-" */
 } FbAvatarAtlas;
 
@@ -156,8 +178,31 @@ static int fb_av_cat_node(const uint8_t *d, size_t off, size_t size,
 	}
 	return 0;
 }
-/* chr_icon.cat utuh -> atlas; 0 = minimal 1 karakter terisi. */
-static int fb_av_parse_cat(const uint8_t *d, size_t len, FbAvatarAtlas *at) {
+/* jumlah px alpha>=24 dalam sel id (placeholder base pl30/31/32 = 1) */
+static int fb_av_cell_alpha_px(const FbAvatarAtlas *at, int id) {
+	int n = 0;
+	for (int y = 0; y < FB_AV_CELL; y++)
+		for (int x = 0; x < FB_AV_CELL; x++)
+			if (at->rgba[((size_t)((id / FB_AV_COLS) * FB_AV_CELL + y)
+			              * FB_AV_W + (id % FB_AV_COLS) * FB_AV_CELL
+			              + x) * 4 + 3] >= 24)
+				n++;
+	return n;
+}
+static void fb_av_clear_cell(FbAvatarAtlas *at, int id) {
+	for (int y = 0; y < FB_AV_CELL; y++)
+		memset(at->rgba + ((size_t)((id / FB_AV_COLS) * FB_AV_CELL + y)
+		                   * FB_AV_W + (id % FB_AV_COLS) * FB_AV_CELL) * 4,
+		       0, FB_AV_CELL * 4);
+}
+/* chr_icon.cat -> atlas; 0 = minimal 1 karakter terisi.
+ * only_id < 0: semua id roster (fb_char_ok, termasuk karakter
+ * DLC hanya bila siap). only_id >= 0: HANYA id itu (supplement
+ * pl30/pl31/pl32 dari patch; pemanggil sudah menggerbangi
+ * kesiapan, sel lain tidak disentuh). Sel placeholder alpha
+ * nyaris nol tidak dihitung. */
+static int fb_av_parse_cat_id(const uint8_t *d, size_t len,
+                              FbAvatarAtlas *at, int only_id) {
 	FbAvLeaves lv = {0};
 	if (!d || len < 128 || fb_av_cat_node(d, 0, len, &lv, 0)) return -1;
 	if (!lv.names || !lv.gxt || lv.gxt_len < 32) return -1;
@@ -175,7 +220,8 @@ static int fb_av_parse_cat(const uint8_t *d, size_t len, FbAvatarAtlas *at) {
 		       && lv.names[end] != '\r' && lv.names[end] != '\n') end++;
 		const size_t nl = end - pos;
 		/* tepat dui_tex_mini_plNN (tanpa akhiran a: pl05a/pl11a bukan
-		 * karakter panel) dan NN = id 0..24 */
+		 * karakter panel); NN dipetakan lewat nama, bukan indeks GXT
+		 * (pl28 = indeks 30, pl31 = indeks 33 di chr_icon asli) */
 		int id = -1;
 		if (nl == 17 && !memcmp(lv.names + pos, "dui_tex_mini_pl", 15)
 		    && lv.names[pos + 15] >= '0' && lv.names[pos + 15] <= '9'
@@ -184,7 +230,9 @@ static int fb_av_parse_cat(const uint8_t *d, size_t len, FbAvatarAtlas *at) {
 		while (end < lv.names_len && (lv.names[end] == ','
 		       || lv.names[end] == '\r' || lv.names[end] == '\n')) end++;
 		pos = end;
-		if (!fb_char_ok(id) || (at->loaded_mask & (1u << id)))
+		if (only_id >= 0 ? id != only_id : !fb_char_ok(id))
+			continue;
+		if (at->loaded_mask & (1ull << id))
 			continue;
 		const uint8_t *rec = lv.gxt + 32 + (size_t)i * 32;
 		const uint32_t toff = fb_rd32(rec, 0), tsize = fb_rd32(rec, 4);
@@ -193,7 +241,13 @@ static int fb_av_parse_cat(const uint8_t *d, size_t len, FbAvatarAtlas *at) {
 		if (toff >= lv.gxt_len || tsize > lv.gxt_len - toff) continue;
 		if (fb_av_decode_tex(lv.gxt + toff, tsize, w, h, fmt, at->rgba,
 		                     id % FB_AV_COLS, id / FB_AV_COLS)) continue;
-		at->loaded_mask |= 1u << id;
+		if (fb_av_cell_alpha_px(at, id) < FB_AV_MIN_ALPHA_PX) {
+			/* placeholder (pl30/pl31/pl32 base/mod): bukan ikon,
+			 * jangan tandai terisi -- supplement patch / inisial */
+			fb_av_clear_cell(at, id);
+			continue;
+		}
+		at->loaded_mask |= 1ull << id;
 		filled++;
 	}
 	if (!filled) return -1;
@@ -202,7 +256,7 @@ static int fb_av_parse_cat(const uint8_t *d, size_t len, FbAvatarAtlas *at) {
 	for (int id = 0; id < FB_CHAR_N; id++) {
 		float *b = at->box[id];
 		b[0] = b[1] = 0; b[2] = b[3] = 1;
-		if (!(at->loaded_mask & (1u << id))) continue;
+		if (!(at->loaded_mask & (1ull << id))) continue;
 		int x0 = FB_AV_CELL, y0 = FB_AV_CELL, x1 = -1, y1 = -1;
 		for (int y = 0; y < FB_AV_CELL; y++)
 			for (int x = 0; x < FB_AV_CELL; x++) {
@@ -224,6 +278,9 @@ static int fb_av_parse_cat(const uint8_t *d, size_t len, FbAvatarAtlas *at) {
 		b[2] = x1 / (float)FB_AV_CELL; b[3] = y1 / (float)FB_AV_CELL;
 	}
 	return 0;
+}
+static int fb_av_parse_cat(const uint8_t *d, size_t len, FbAvatarAtlas *at) {
+	return fb_av_parse_cat_id(d, len, at, -1);
 }
 
 /* ---- sumber runtime: mod ON urutan nama -> base Chunk ---- */
@@ -266,13 +323,44 @@ static int fb_av_mod_candidates(const char *fs, char names[][72], int max) {
 	qsort(names, (size_t)n, sizeof names[0], fb_av_cmp_str);
 	return n;
 }
-/* sidik sumber saat ini (kandidat mod + ukuran/mtime): UI membandingkan
- * berkala, avatar dimuat ulang saat mod ditoggle/diganti di sesi yang
- * sama. 0 = base Chunk (tidak ada kandidat mod). */
+/* sidik sumber saat ini (kandidat mod + ukuran/mtime + kesiapan
+ * semua karakter DLC + index patch bila Sonsaku/Ryofu/Kan'u
+ * siap): UI membandingkan berkala, avatar dimuat ulang
+ * saat mod ditoggle/diganti atau registrasi DLC berubah di
+ * sesi yang sama (atlas lama yang dimuat sebelum karakter DLC
+ * siap tidak memuat selnya). 0 = base Chunk murni (tidak ada
+ * kandidat mod, tidak ada karakter DLC siap). */
 static unsigned fb_avatar_source_key(const char *fs) {
 	static char names[128][72];
 	const int n = fb_av_mod_candidates(fs, names, 128);
+	const int ayame = fb_ui_ayame_ready(), ryofu = fb_ui_ryofu_ready();
+	const int sonsaku = fb_ui_sonsaku_ready();
+	const int ayane = fb_ui_ayane29_ready(), rin = fb_ui_rin_ready();
+	const int daidoji = fb_ui_daidoji_ready();
+	const int kanu = fb_ui_kanu_ready();
+	const int naraku = fb_ui_naraku_ready();
+	const int kagura = fb_ui_kagura_ready();
 	unsigned h = 2166136261u;
+	h = (h ^ (unsigned)(ayame ? 28 : 0)) * 16777619u;
+	h = (h ^ (unsigned)(ryofu ? 31 : 0)) * 16777619u;
+	h = (h ^ (unsigned)(sonsaku ? 30 : 0)) * 16777619u;
+	h = (h ^ (unsigned)(ayane ? 29 : 0)) * 16777619u;
+	h = (h ^ (unsigned)(rin ? 26 : 0)) * 16777619u;
+	h = (h ^ (unsigned)(daidoji ? 25 : 0)) * 16777619u;
+	h = (h ^ (unsigned)(kanu ? 32 : 0)) * 16777619u;
+	h = (h ^ (unsigned)(naraku ? 33 : 0)) * 16777619u;
+	h = (h ^ (unsigned)(kagura ? 34 : 0)) * 16777619u;
+	if (ryofu || sonsaku || kanu) {
+		char p[1400]; struct stat st;
+		snprintf(p, sizeof p,
+		         "%s/repatch/00-update/Fnames/filename.bin", fs);
+		const long long sz = !stat(p, &st) ? (long long)st.st_size : -1;
+		const long long mt = !stat(p, &st) ? (long long)st.st_mtime : -1;
+		h = (h ^ (unsigned)sz) * 16777619u;
+		h = (h ^ (unsigned)(sz >> 32)) * 16777619u;
+		h = (h ^ (unsigned)mt) * 16777619u;
+		h = (h ^ (unsigned)(mt >> 32)) * 16777619u;
+	}
 	for (int i = 0; i < n; i++) {
 		char p[1400]; struct stat st;
 		snprintf(p, sizeof p, "%s/repatch/%s/Ui/chr_icon.cat", fs, names[i]);
@@ -285,7 +373,53 @@ static unsigned fb_avatar_source_key(const char *fs) {
 		h = (h ^ (unsigned)mt) * 16777619u;
 		h = (h ^ (unsigned)(mt >> 32)) * 16777619u;
 	}
-	return n ? (h ? h : 1) : 0;
+	return (n || ayame || ryofu || sonsaku || ayane || rin ||
+	        daidoji || kanu || naraku || kagura) ? (h ? h : 1) : 0;
+}
+/* supplement HANYA sel Sonsaku pl30/Ryofu pl31/Kan'u pl32
+ * dari chr_icon patch pengguna (00-update, entri Chunk33
+ * idx3 di data Nelliel): per id hanya bila karakter itu siap
+ * dan sumber utama (mod pemenang/base) tidak punya ikon
+ * aslinya -- base/mod pl30/pl31/pl32 placeholder transparan
+ * identik. Satu kali baca chr_icon patch untuk ketiga sel.
+ * Sel lain tidak disentuh (Daidoji/Rin/Ayame/Ayane/Naraku/
+ * Kagura dari sumber utama utuh). Gagal = bit tetap kosong,
+ * UI menggambar inisial. */
+static void fb_av_supplement_patch(const char *fs, FbAvatarAtlas *at) {
+	const int want30 = fb_ui_sonsaku_ready() &&
+		!(at->loaded_mask & (1ull << 30));
+	const int want31 = fb_ui_ryofu_ready() &&
+		!(at->loaded_mask & (1ull << 31));
+	const int want32 = fb_ui_kanu_ready() &&
+		!(at->loaded_mask & (1ull << 32));
+	if (!want30 && !want31 && !want32) return;
+	char root[1200], err[160] = "";
+	snprintf(root, sizeof root, "%s/repatch/00-update", fs);
+	size_t len;
+	uint8_t *d = fb_extract_internal_root(root, "Ui/chr_icon.cat",
+	                                      &len, err, sizeof err);
+	if (!d) return;
+	int filled30 = 0, filled31 = 0, filled32 = 0;
+	if (want30)
+		filled30 = !fb_av_parse_cat_id(d, len, at, 30) &&
+			(at->loaded_mask & (1ull << 30));
+	if (want31)
+		filled31 = !fb_av_parse_cat_id(d, len, at, 31) &&
+			(at->loaded_mask & (1ull << 31));
+	if (want32)
+		filled32 = !fb_av_parse_cat_id(d, len, at, 32) &&
+			(at->loaded_mask & (1ull << 32));
+	if (filled30 || filled31 || filled32) {
+		char suffix[48] = " +patch";
+		int any = 0;
+		if (filled30) { strcat(suffix, any ? "/pl30" : " pl30"); any = 1; }
+		if (filled31) { strcat(suffix, any ? "/pl31" : " pl31"); any = 1; }
+		if (filled32) { strcat(suffix, any ? "/pl32" : " pl32"); any = 1; }
+		const size_t sl = strlen(at->source);
+		snprintf(at->source + sl, sizeof at->source - sl,
+		         "%s", suffix);
+	}
+	free(d);
 }
 /* 0 = atlas terisi (at->rgba milik pemanggil, free sendiri);
  * -1 = tidak ada sumber valid, at->rgba NULL, UI pakai inisial. */
@@ -294,6 +428,7 @@ static int fb_avatar_load(const char *fs, FbAvatarAtlas *at) {
 	snprintf(at->source, sizeof at->source, "-");
 	at->rgba = (uint8_t *)calloc((size_t)FB_AV_W * FB_AV_H, 4);
 	if (!at->rgba) return -1;
+	int primary = -1;
 	{
 		static char names[128][72];
 		const int n = fb_av_mod_candidates(fs, names, 128);
@@ -308,11 +443,11 @@ static int fb_avatar_load(const char *fs, FbAvatarAtlas *at) {
 			snprintf(src, sizeof src, "mod %s", names[i]);
 			const int ok = fb_av_try_bytes(d, len, src, at);
 			free(d);
-			if (!ok) return 0;
+			if (!ok) { primary = 0; break; }
 		}
 	}
 	/* base: entri Chunk data impor pengguna (filename.bin efektif) */
-	{
+	if (primary) {
 		char err[160] = "";
 		size_t len;
 		uint8_t *d = fb_extract_internal(fs, "Ui/chr_icon.cat", &len,
@@ -320,8 +455,12 @@ static int fb_avatar_load(const char *fs, FbAvatarAtlas *at) {
 		if (d) {
 			const int ok = fb_av_try_bytes(d, len, "base Chunk", at);
 			free(d);
-			if (!ok) return 0;
+			if (!ok) primary = 0;
 		}
+	}
+	if (!primary) {
+		fb_av_supplement_patch(fs, at);
+		return 0;
 	}
 	free(at->rgba);
 	at->rgba = NULL;

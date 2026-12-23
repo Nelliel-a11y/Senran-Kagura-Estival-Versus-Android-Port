@@ -295,6 +295,76 @@ int main(void) {
 		      part_guard_placeholder_dummy_word(dummy, 0xc0) == 0 &&
 		      PART_GUARD_PLACEHOLDER_RET0 == 0x810f4e3du);
 	}
+	/* vc233 Free Battle gen2 visibility fn_810f5fee: cast
+	 * type2 param50 index0 byte0 flag bit0+bit1=1, c4 mati
+	 * (entry+0x64=0, lr 0x810f6097 dua sesi). Sehat jalan
+	 * asli; jalur flag-saja guest tidak disentuh; mati
+	 * diskip + flag bit0 dibersihkan. */
+	{
+		const uint32_t owner = 0x15651c78u, parts = 0x155d0000u;
+		const uint32_t c4 = 0x155d1000u, vt4 = 0x813deb30u;
+		const uint32_t fn = 0x810f5fefu; /* Thumb */
+		check("vc233 visibility sehat hide/show jalan asli",
+		      part_guard_visibility_reason(owner, 0, 6, parts, 3, 0, 0,
+		                                   c4, vt4, fn, fn, fn, fn) ==
+		              PART_GUARD_OK &&
+		      part_guard_visibility_reason(owner, 0, 6, parts, 1, 0, 1,
+		                                   c4, vt4, fn, fn, fn, fn) ==
+		              PART_GUARD_OK);
+		check("vc233 visibility c4 null/vptr nol/entry nol diskip",
+		      part_guard_visibility_reason(owner, 0, 6, parts, 3, 0, 0,
+		                                   0, 0, 0, 0, 0, 0) ==
+		              PART_GUARD_SUBOBJ &&
+		      part_guard_visibility_reason(owner, 0, 6, parts, 3, 0, 0,
+		                                   c4, 0, 0, 0, 0, 0) ==
+		              PART_GUARD_VTABLE &&
+		      part_guard_visibility_reason(owner, 0, 6, parts, 3, 0, 0,
+		                                   c4, vt4, 0, fn, fn, fn) ==
+		              PART_GUARD_ENTRY &&
+		      part_guard_visibility_reason(owner, 0, 6, parts, 1, 0, 1,
+		                                   c4, vt4, fn, 0, fn, fn) ==
+		              PART_GUARD_ENTRY &&
+		      part_guard_visibility_reason(owner, 0, 6, parts, 3, 0, 0,
+		                                   c4, vt4, fn, fn, 0, fn) ==
+		              PART_GUARD_ENTRY);
+		check("vc233 visibility jalur flag-saja guest tidak disentuh",
+		      /* visible sudah sama */
+		      part_guard_visibility_reason(owner, 0, 6, parts, 1, 0, 0,
+		                                   0, 0, 0, 0, 0, 0) ==
+		              PART_GUARD_OK &&
+		      /* owner+0x18 terisi */
+		      part_guard_visibility_reason(owner, 0, 6, parts, 3, 1, 0,
+		                                   0, 0, 0, 0, 0, 0) ==
+		              PART_GUARD_OK &&
+		      /* bit0=0 belum terbangun */
+		      part_guard_visibility_reason(owner, 0, 6, parts, 2, 0, 0,
+		                                   0, 0, 0, 0, 0, 0) ==
+		              PART_GUARD_OK);
+		check("vc233 visibility flag sanitasi bit0=0 bit1=want bit lain utuh",
+		      part_guard_visibility_flag_sanitized(3, 0) == 0 &&
+		      part_guard_visibility_flag_sanitized(1, 1) == 2 &&
+		      part_guard_visibility_flag_sanitized(0x7f, 0) == 0x7c &&
+		      part_guard_visibility_flag_sanitized(0x7c, 1) == 0x7e);
+		/* Simulasi gen1->gen2->gen3: gen1 sehat, gen2 c4 mati
+		 * diskip lalu panggilan ulang aman (bit0=0), gen3
+		 * sehat lagi jalan asli. Boss claim sesudah zako
+		 * phase tidak terhalang guard ini. */
+		int flag = 3;
+		int gen1 = part_guard_visibility_reason(
+			owner, 0, 6, parts, flag, 0, 0, c4, vt4, fn, fn, fn, fn);
+		flag = 3; /* sisa generasi lama, c4 mati */
+		int gen2 = part_guard_visibility_reason(
+			owner, 0, 6, parts, flag, 0, 0, 0, 0, 0, 0, 0, 0);
+		flag = part_guard_visibility_flag_sanitized(flag, 0);
+		int gen2_again = part_guard_visibility_reason(
+			owner, 0, 6, parts, flag, 0, 1, 0, 0, 0, 0, 0, 0);
+		flag = 3; /* dibangun ulang */
+		int gen3 = part_guard_visibility_reason(
+			owner, 0, 6, parts, flag, 0, 0, c4, vt4, fn, fn, fn, fn);
+		check("vc233 sim gen1 sehat gen2 mati diskip+aman gen3 sehat",
+		      gen1 == PART_GUARD_OK && gen2 == PART_GUARD_SUBOBJ &&
+		      gen2_again == PART_GUARD_OK && gen3 == PART_GUARD_OK);
+	}
 	printf("%s (%d gagal)\n", fails ? "FAILED" : "all passed", fails);
 	return fails != 0;
 }

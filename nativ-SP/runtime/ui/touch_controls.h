@@ -48,6 +48,7 @@ typedef struct {
 	unsigned bit;       /* the guest button it presses (0 for directional controls and the host menu) */
 	const char *label;  /* Latin-1 */
 	float alpha;        /* v86: per-button opacity multiplier (osb_alpha_<mode>_<name>), filled by window_osb_apply_custom from its settings cache; 0 in a bare layout = unset, drawn as 1 */
+	int disabled;       /* vc200 per-button on/off (osb_on_<mode>_<name>=0): box kept so editor/settings can re-enable it, but gameplay draw + hit skip it; 0 = on (every default) */
 } OsbCtrl;
 typedef struct { OsbCtrl c[OSB_N]; float unit; int preset; } OsbLayout;
 
@@ -118,7 +119,13 @@ static inline void osb_layout_ex(OsbLayout *L, float w, float h, float size, int
 		if (c[OSB_LSTICK].x < 0) c[OSB_LSTICK].x = 0;   /* ring fully on-screen (screenshot centre would clip at 2400x1080) */
 		c[OSB_DPAD] = (OsbCtrl){0.051f * w - 1.15f * u, 0.325f * h - 1.15f * u, 2.3f * u, 2.3f * u, 0, 0, "", 1.0f};
 		c[OSB_RSTICK] = (OsbCtrl){0, 0, 0, 0, 1, 0, "", 1.0f};
-		c[OSB_LIMIT] = (OsbCtrl){mx, my, 1.7f * u, 0.75f * u, 0, OSB_BIT_DOWN, "Limit", 1.0f};
+		/* v197 (Nelliel): no Limit in the Mobile default (fresh/reset);
+		 * the control, its D-pad-down bit and name stay, and a saved
+		 * custom Limit (osb_pos/osb_scale_mobile_limit) is
+		 * restored over this hidden box by window_osb_apply_custom via
+		 * osb_mobile_limit_restore below -- saved layouts keep it,
+		 * Macro's Limit Break is untouched. */
+		c[OSB_LIMIT] = (OsbCtrl){mx, my, 0, 0, 0, OSB_BIT_DOWN, "Limit", 1.0f};
 		MOB(OSB_R, 0.953f, 0.075f, 1.5f, OSB_BIT_R, "Block");
 		MOB(OSB_SQUARE, 0.832f, 0.727f, 2.35f, OSB_BIT_SQUARE, "Attack");
 		MOB(OSB_CROSS, 0.943f, 0.652f, 1.55f, OSB_BIT_CROSS, "Jump");
@@ -167,6 +174,38 @@ static inline const char *osb_layout_preset_name(int preset) {
 	return preset == OSB_LAYOUT_COMPACT ? "compact" : preset == OSB_LAYOUT_WIDE ? "wide" : preset == OSB_LAYOUT_MACRO ? "macro" : preset == OSB_LAYOUT_MOBILE ? "mobile" : "standard";
 }
 
+/* v197: does a saved Mobile Limit count as the player's own custom
+ * layout (so it stays), vs the fresh/reset default (no Limit button)?
+ * Explicit Limit placement only: a saved centre or a non-default
+ * scale -- exactly the keys the layout editor's Reset clears, so
+ * fresh and editor-reset both have no Limit, while a saved layout
+ * that placed/resized Limit keeps it. Other buttons' saved positions
+ * do not resurrect it, so customising a fresh layout never brings
+ * Limit back; a custom label/opacity alone does not either (those
+ * keys stay in the settings file, untouched, like every button's).
+ * fx/fy < 0 = no saved centre (window.c's cache), scale is the
+ * parsed value (1 = default). */
+static inline int osb_limit_saved_custom(double fx, double fy, float scale) {
+	return (fx >= 0 && fx <= 1 && fy >= 0 && fy <= 1) || scale != 1.0f;
+}
+/* Restore the pre-v197 Mobile Limit box (top-left, 1.7x0.75 units) on a
+ * Mobile layout whose default hides it, when the saved-custom test
+ * above passes; the caller then applies the saved label/scale/centre/
+ * opacity over it exactly as before. Returns 1 when restored. */
+static inline int osb_mobile_limit_restore_ex(OsbLayout *L, double fx, double fy,
+					   float scale, int force_on) {
+	if (!L || L->preset != OSB_LAYOUT_MOBILE || L->c[OSB_LIMIT].w > 0) return 0;
+	if (!force_on && !osb_limit_saved_custom(fx, fy, scale)) return 0;   /* vc200: explicit osb_on_mobile_limit=1 also brings it back */
+	const float u = L->unit;
+	L->c[OSB_LIMIT] = (OsbCtrl){0.4f * u, 0.4f * u, 1.7f * u, 0.75f * u, 0,
+				    OSB_BIT_DOWN, "Limit", 1.0f};
+	return 1;
+}
+static inline int osb_mobile_limit_restore(OsbLayout *L, double fx, double fy,
+					   float scale) {
+	return osb_mobile_limit_restore_ex(L, fx, fy, scale, 0);
+}
+
 static inline int osb_touch_mode_parse(const char *s) {
 	if (s && !strcmp(s, "macro")) return OSB_TOUCH_MACRO;
 	if (s && !strcmp(s, "mobile")) return OSB_TOUCH_MOBILE;
@@ -202,12 +241,12 @@ static inline const char *osb_camera_area_name(int area) {
  * FULL camera still works with them off. A second finger in the joystick
  * zone while the joystick is held is a camera finger in FULL. */
 enum { OSB_ROUTE_NONE, OSB_ROUTE_BUTTON, OSB_ROUTE_JOYSTICK, OSB_ROUTE_CAMERA };
-static inline int osb_finger_route(int touch_mode, int area, int shown, int hit, int joy_free,
-                                   float x, float y, float w, float h) {
+static inline int osb_finger_route_ex(int touch_mode, int area, int shown, int hit, int joy_free,
+                                   float x, float y, float w, float h, int joy_enabled) {
 	if (!(w > 0.0f) || !(h > 0.0f)) return OSB_ROUTE_NONE;
-	if (shown && touch_mode == OSB_TOUCH_MOBILE && joy_free &&
+	if (shown && touch_mode == OSB_TOUCH_MOBILE && joy_free && joy_enabled &&
 	    (hit == OSB_LSTICK || (hit < 0 && x < w * 0.45f && y > h * 0.28f)))
-		return OSB_ROUTE_JOYSTICK;
+		return OSB_ROUTE_JOYSTICK;   /* vc200: analog off = no floating joystick either; the finger falls through to camera/touch */
 	if (shown && hit >= 0) return OSB_ROUTE_BUTTON;
 	if (area == OSB_CAM_AREA_RIGHT) {
 		if (touch_mode == OSB_TOUCH_EMULATOR) return OSB_ROUTE_NONE;
@@ -215,11 +254,51 @@ static inline int osb_finger_route(int touch_mode, int area, int shown, int hit,
 	}
 	return OSB_ROUTE_CAMERA;
 }
+static inline int osb_finger_route(int touch_mode, int area, int shown, int hit, int joy_free,
+                                   float x, float y, float w, float h) {
+	return osb_finger_route_ex(touch_mode, area, shown, hit, joy_free, x, y, w, h, 1);
+}
 /* stable names for custom-position settings keys (osb_pos_<mode>_<name>_x/y, window.c/overlay.cpp) */
 static inline const char *osb_ctrl_name(int i) {
 	static const char *const names[OSB_N] = {"dpad","triangle","circle","cross","square","l","r","select","start","lstick","rstick","menu","lockon","limit","na1","na2","na3",
 	                                         "custom0","custom1","custom2","custom3","custom4","custom5","custom6","custom7","camera","aerial","frantic"};
 	return i >= 0 && i < OSB_N ? names[i] : "";
+}
+/* vc200 per-button on/off: "osb_on_<mode>_<name>" = "1"/"0", saved per
+ * mode like pos/scale/alpha. Unset/junk = on (every default on; Mobile
+ * Limit stays absent until explicitly turned on or a saved custom
+ * layout restores it). Menu/camera are never offered the toggle
+ * (menu is the recovery path), so apply_custom ignores their keys. */
+static inline void osb_on_key(char *buf, size_t n, int mode, int i) {
+	snprintf(buf, n, "osb_on_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(i));
+}
+/* -1 unset/junk, 0 off, 1 explicitly on */
+static inline int osb_on_parse(const char *s) {
+	if (!s || !*s) return -1;
+	if (!strcmp(s, "0") || !strcmp(s, "off") || !strcmp(s, "false")) return 0;
+	if (!strcmp(s, "1") || !strcmp(s, "on") || !strcmp(s, "true")) return 1;
+	return -1;
+}
+static inline int osb_on_toggleable(int i) { return i >= 0 && i < OSB_N && i != OSB_MENU && i != OSB_CAMERA; }
+/* next update "Tulisan tombol": off hides every button's word except
+ * Select/Start, whose labels always remain; the layout editor keeps
+ * all labels so buttons stay identifiable. */
+static inline int osb_label_visible(int labels_on, int editing, int i) {
+	return labels_on || editing || i == OSB_SELECT || i == OSB_START;
+}
+/* selector/editor name: the drawn label, else a readable name for the
+ * label-less controls (analog/D-pad) */
+static inline const char *osb_ctrl_display_name(const OsbLayout *L, int i) {
+	if (i < 0 || i >= OSB_N) return "";
+	if (L && L->c[i].label && L->c[i].label[0]) return L->c[i].label;
+	switch (i) {
+	case OSB_DPAD: return "D-pad";
+	case OSB_LSTICK: return "Analog";
+	case OSB_RSTICK: return "Analog kanan";
+	case OSB_MENU: return "Menu";
+	case OSB_LIMIT: return "Limit";
+	default: return osb_ctrl_name(i);
+	}
 }
 /* Senran v89: opacity range 5..100% (was 15..100; Nelliel asked lower).
  * Global x per-button, so both at 5% is 0.25% effective -- practically
@@ -267,6 +346,7 @@ static inline float osb_btn_alpha(float global_alpha, float per_button) {
  * other button at the same slider value. */
 enum { OSB_FILL_ALPHA_BASE = 205, OSB_LIT_ALPHA_BASE = 238, OSB_EDGE_ALPHA_BASE = 215,
        OSB_INK_ALPHA_BASE = 250, OSB_GREY_ALPHA_BASE = 255,
+       OSB_GREY_IMAGE_ALPHA_BASE = 128,   /* tes vc200 Nelliel: gambar tombol 50% saat setting 100% (128/255 x slider; default slider 50% = efektif 25%), slider custom tetap pengali */
        OSB_DPAD_ALPHA_BASE = OSB_FILL_ALPHA_BASE, OSB_DPAD_LIT_ALPHA_BASE = OSB_LIT_ALPHA_BASE };
 static inline int osb_alpha_byte(int base, float btn_alpha) {
 	if (base < 0) base = 0;
@@ -290,19 +370,22 @@ static inline int osb_inside(const OsbCtrl *c, float x, float y, float grow) {
 
 /* the control under a finger at x, y (window points), -1 for none: the face buttons first (they are small; a quarter unit
  * of slack each, not reaching a neighbour), then the rest */
-static inline int osb_hit(const OsbLayout *L, float x, float y) {
+static inline int osb_hit_ex(const OsbLayout *L, float x, float y, int include_disabled) {
 	const float grow = L->unit * (L->preset == OSB_LAYOUT_MOBILE ? 0.08f : 0.2f);   /* Mobile cluster is tight: hit slack stays inside the gaps */
-	for (int i = OSB_TRIANGLE; i <= OSB_SQUARE; i++) if (osb_inside(&L->c[i], x, y, grow)) return i;
-	for (int i = OSB_CUSTOM0; i < OSB_CUSTOM0 + OSB_CUSTOM_N; i++) if (L->c[i].w > 0 && osb_inside(&L->c[i], x, y, 0)) return i;   /* v44: a macro dragged over a stick/dpad still presses; v86: range by count, not OSB_CAMERA, now that OSB_AERIAL sits after it */
-	if (L->c[OSB_AERIAL].w > 0 && osb_inside(&L->c[OSB_AERIAL], x, y, 0)) return OSB_AERIAL;   /* v86: explicit, after the custom slots, before the rest */
-	if (L->c[OSB_FRANTIC].w > 0 && osb_inside(&L->c[OSB_FRANTIC], x, y, 0)) return OSB_FRANTIC;   /* v107: same explicit slot as Aerial */
-	for (int i = 0; i < OSB_CUSTOM0; i++) if ((i < OSB_TRIANGLE || i > OSB_SQUARE) && L->c[i].w > 0) if (osb_inside(&L->c[i], x, y, 0)) return i;
+	#define OSB_HIT_OK(i) (L->c[i].w > 0 && (include_disabled || !L->c[i].disabled))
+	for (int i = OSB_TRIANGLE; i <= OSB_SQUARE; i++) if (OSB_HIT_OK(i) && osb_inside(&L->c[i], x, y, grow)) return i;
+	for (int i = OSB_CUSTOM0; i < OSB_CUSTOM0 + OSB_CUSTOM_N; i++) if (OSB_HIT_OK(i) && osb_inside(&L->c[i], x, y, 0)) return i;   /* v44: a macro dragged over a stick/dpad still presses; v86: range by count, not OSB_CAMERA, now that OSB_AERIAL sits after it */
+	if (OSB_HIT_OK(OSB_AERIAL) && osb_inside(&L->c[OSB_AERIAL], x, y, 0)) return OSB_AERIAL;   /* v86: explicit, after the custom slots, before the rest */
+	if (OSB_HIT_OK(OSB_FRANTIC) && osb_inside(&L->c[OSB_FRANTIC], x, y, 0)) return OSB_FRANTIC;   /* v107: same explicit slot as Aerial */
+	for (int i = 0; i < OSB_CUSTOM0; i++) if ((i < OSB_TRIANGLE || i > OSB_SQUARE) && OSB_HIT_OK(i)) if (osb_inside(&L->c[i], x, y, 0)) return i;
+	#undef OSB_HIT_OK
 	return -1;   /* OSB_CAMERA is a swipe area, never a press: excluded here */
 }
-/* edit-mode hit: buttons only; the camera has no box to drag (v108) */
+static inline int osb_hit(const OsbLayout *L, float x, float y) { return osb_hit_ex(L, x, y, 0); }
+/* edit-mode hit: disabled buttons included (ghosted in the editor, tap
+ * selects them so they can be turned back on); camera has no box (v108) */
 static inline int osb_hit_edit(const OsbLayout *L, float x, float y) {
-	(void)x; (void)y;
-	return osb_hit(L, x, y);
+	return osb_hit_ex(L, x, y, 1);
 }
 
 /* the buttons a finger on control i at x, y presses: the D-pad by direction from its centre (eight ways, nothing within a
@@ -310,6 +393,7 @@ static inline int osb_hit_edit(const OsbLayout *L, float x, float y) {
 static inline unsigned osb_bits(const OsbLayout *L, int i, float x, float y) {
 	if (i < 0 || i >= OSB_N) return 0;
 	const OsbCtrl *c = &L->c[i];
+	if (c->disabled) return 0;   /* vc200 off: no bits even if a finger was already on it */
 	if (i != OSB_DPAD) return c->bit;
 	const float dx = x - (c->x + c->w * 0.5f), dy = y - (c->y + c->h * 0.5f);
 	if (dx * dx + dy * dy < (L->unit / 3.0f) * (L->unit / 3.0f)) return 0;

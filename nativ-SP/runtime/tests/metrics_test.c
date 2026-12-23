@@ -31,10 +31,13 @@ uint64_t guest_time_us_peek(void) { return now_us(); }
 void gfx_gpu_get_counts(uint32_t *gpu_draws, uint32_t *fallback_draws) { *gpu_draws = 0; *fallback_draws = 0; }
 void gfx_gpu_mapped_stats(MappedBufferStats *out) { memset(out, 0, sizeof *out); }
 void gfx_gpu_fx_stats(FxShadowStats *out) { memset(out, 0, sizeof *out); }
-static int costs_on;   /* 0: the software backend (no costs); 1: fixed costs every frame */
+static int costs_on;   /* 0: the software backend (no costs); 1: fixed costs+timers every frame; 2: counts only, timers not collected (perflog alone) */
 int gfx_gpu_overlay_costs(uint32_t *builds, uint32_t *uploads, uint32_t *skipped, uint64_t *build_us, uint64_t *wait_us) {
 	if (!costs_on) return 0;
-	*builds = 2; *uploads = 3; *skipped = 1; *build_us = 500; *wait_us = 250; return 1;
+	*builds = 2; *uploads = 3; *skipped = 1;
+	if (costs_on == 2) *build_us = *wait_us = UINT64_MAX;   /* gfx_gpu.c's not-collected sentinel */
+	else { *build_us = 500; *wait_us = 250; }
+	return 1;
 }
 int settings_has(const char *key) { (void)key; return 0; }
 int settings_int(const char *key, int def) { (void)key; return def; }
@@ -42,6 +45,7 @@ int settings_game_dir(char *buf, int n) { (void)n; buf[0] = 0; return 1; }
 /* (DECKPERF-01) the draw path's steps, fixed per frame, in gfx.h's GFX_PERF_* order (us): total 5000 = setup 400 + vfetch 600 +
  * shader 300 + pipe 100 + vbuf 200 + bind 700 (its hash 250, upload 50) + scene sync 0 + pass 900 + submit 1500 + other 300 */
 int gfx_gpu_perf_steps(uint64_t *us, int n) {
+	if (costs_on != 1) return 0;   /* timers not collected: no steps, CSV columns -1 */
 	static const uint64_t v[12] = { 5000, 400, 600, 300, 100, 200, 700, 250, 50, 0, 900, 1500 };
 	int k = 0; for (; k < n && k < 12; k++) us[k] = v[k]; return k;
 }
@@ -137,6 +141,16 @@ int main(void) {
 	check(sn.builds > 1.99f && sn.builds < 2.01f && sn.tex_uploads > 2.99f && sn.tex_uploads < 3.01f && sn.skipped > 0.99f && sn.skipped < 1.01f, "renderer counts averaged per frame");
 	check(sn.build_ms > 0.499f && sn.build_ms < 0.501f && sn.waits_ms > 0.249f && sn.waits_ms < 0.251f, "renderer times averaged per frame, in ms");
 
+	/* timers not collected (perflog alone / RECOMP_GPU_TIMERS=0): counts stay
+	 * real, build/wait times are -1, never a measured-looking 0.00 */
+	costs_on = 2;
+	for (int i = 0; i < 20; i++) { sleep_ms(5); metrics_game_frame(); }
+	sleep_ms(550); metrics_game_frame(); metrics_snapshot(&sn);
+	printf("     renderer counts only: %.2f builds %.3f ms, %.2f uploads, %.3f ms waits, %.2f skipped\n", sn.builds, sn.build_ms, sn.tex_uploads, sn.waits_ms, sn.skipped);
+	check(sn.builds > 1.99f && sn.builds < 2.01f && sn.tex_uploads > 2.99f && sn.skipped > 0.99f, "counts still averaged when timers are off");
+	check(sn.build_ms == -1 && sn.waits_ms == -1, "build_ms/waits_ms are -1 (not collected) when timers are off");
+	costs_on = 1;
+
 	/* the machine sampler: started by the full level, delivers within a couple of seconds (the GPU monitor's first
 	 * open can take hundreds of ms); two samples make the CPU percentages */
 	metrics_set_gpu_name("no such test GPU"); metrics_snapshot(&sn);
@@ -173,7 +187,12 @@ int main(void) {
 		char dir[128]; snprintf(dir, sizeof dir, "/tmp/perflog_test_%d", (int)getpid()); setenv("RECOMP_PERF_LOG_DIR", dir, 1);
 		check(!metrics_perflog_on() || 1, "perf log state resolvable");
 		metrics_perflog_set(1);
-		check(metrics_perflog_on() == 1 && metrics_costs_wanted(), "the log switch is on and asks the renderer for its costs");
+		check(metrics_perflog_on() == 1 && metrics_costs_wanted(), "the log switch is on and asks for the cheap costs (sampler, lock/window/acquire, counts, CSV)");
+		check(metrics_osd_level() == 1 && !metrics_timers_wanted(), "perflog alone does not ask for per-draw timers");
+		metrics_osd_set(2);
+		check(metrics_timers_wanted() == 1, "the full overlay (level 2) asks for per-draw timers");
+		metrics_osd_set(1);
+		check(!metrics_timers_wanted() && metrics_costs_wanted(), "back to level 1: timers off, perflog costs still wanted");
 		costs_on = 1;   /* (the GPU backend: costs and steps every frame) */
 		for (int i = 0; i < 150; i++) { sleep_ms(20);
 #ifndef FAIL_BEFORE_DECKPERF
@@ -207,6 +226,38 @@ int main(void) {
 		  check(ot > 0.29 && ot < 0.31, "other_ms: the draw path's total less its named steps"); }
 		metrics_perflog_set(0); sleep_ms(550); metrics_game_frame();
 		check(!metrics_perflog_path(nm, sizeof nm), "switching the log off closes the file");
+		unlink(path); rmdir(dir);
+
+		/* perflog alone, timers not collected: the CSV still exists for Kirim
+		 * log, main columns and lock/window/acquire stay measured, counts stay
+		 * real, and build_ms/wait_ms + every draw-path step column read -1 */
+		costs_on = 2; metrics_perflog_set(1);
+		for (int i = 0; i < 130; i++) { sleep_ms(20);
+			metrics_add_lock_wait(3000); metrics_add_window_lock(1200); metrics_add_window_acquire(12000);
+			metrics_game_frame(); }   /* ~2.6 s */
+		nm[0] = 0; have = metrics_perflog_path(nm, sizeof nm);
+		check(have && !strncmp(nm, "perflog/perf-", 13), "perflog alone still creates the CSV");
+		snprintf(path, sizeof path, "%s/%s", dir, nm + 8);
+		f = fopen(path, "r"); rows = 0; colrow[0] = last[0] = 0;
+		while (f && fgets(ln, sizeof ln, f)) {
+			if (ln[0] == '#') continue;
+			if (!strncmp(ln, "t_s,", 4)) { snprintf(colrow, sizeof colrow, "%s", ln); continue; }
+			rows++; snprintf(last, sizeof last, "%s", ln);
+		}
+		if (f) fclose(f);
+		check(rows >= 2, "perflog-alone CSV has data rows");
+		{ double fps = csv_field(colrow, last, "fps"), rm = csv_field(colrow, last, "render_ms"), dr = csv_field(colrow, last, "draws");
+		  double sb = csv_field(colrow, last, "shader_builds"), bm = csv_field(colrow, last, "build_ms"), tu = csv_field(colrow, last, "tex_uploads"), wm = csv_field(colrow, last, "wait_ms"), sk = csv_field(colrow, last, "skipped_draws");
+		  double lw = csv_field(colrow, last, "lock_wait_ms"), wl = csv_field(colrow, last, "window_lock_ms"), aq = csv_field(colrow, last, "acquire_ms");
+		  double dp = csv_field(colrow, last, "draw_path_ms"), su = csv_field(colrow, last, "setup_ms"), sm = csv_field(colrow, last, "submit_ms"), ot = csv_field(colrow, last, "other_ms");
+		  printf("     perflog-alone row: fps %.1f render %.2f draws %.0f builds %.2f build_ms %.2f wait_ms %.2f lock %.2f window %.2f acquire %.2f draw_path %.2f submit %.2f other %.2f\n",
+		         fps, rm, dr, sb, bm, wm, lw, wl, aq, dp, sm, ot);
+		  check(fps > 0 && rm >= 0 && dr >= 0, "main CSV columns stay valid with timers off");
+		  check(sb > 1.99 && sb < 2.01 && tu > 2.99 && tu < 3.01 && sk > 0.99 && sk < 1.01, "build/upload/skip counts stay real with timers off");
+		  check(bm == -1 && wm == -1, "build_ms/wait_ms are -1 with timers off");
+		  check(lw > 2.99 && lw < 3.01 && wl > 1.19 && wl < 1.21 && aq > 11.99 && aq < 12.01, "lock/window/acquire stay measured with timers off");
+		  check(dp == -1 && su == -1 && sm == -1 && ot == -1, "draw-path step columns are -1 with timers off"); }
+		metrics_perflog_set(0); sleep_ms(550); metrics_game_frame();
 		unlink(path); rmdir(dir);
 	}
 #endif

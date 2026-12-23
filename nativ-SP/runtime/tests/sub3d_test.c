@@ -20,7 +20,7 @@ static Sub3dDraw drawui(void) {   /* HUD/text: depth ALWAYS, no write */
 static Sub3dBatch batch(void) {   /* crowded gameplay, G85-like */
 	Sub3dBatch b; memset(&b, 0, sizeof b);
 	b.mode = SUB3D_075; b.presented = 1; b.gw = 1024; b.gh = 544; b.vw = 960; b.vh = 544;   /* v117: stride 1024, visible 960 (the v116 bug) */
-	b.gsx = 2; b.gsy = 2; b.has_depth = 1; b.depth_cleared = 1;
+	b.gsx = 4; b.gsy = 4;   /* quarter units: 1x */ b.has_depth = 1; b.depth_cleared = 1;
 	b.whole_scene = 1; b.draws = 370; b.draws_3d = 300;
 	b.draws_depth_write = 180; b.runs_3d = 1;
 	return b;
@@ -80,11 +80,15 @@ int main(void) {
 	CHECK(sub3d_batch_ok(&b) == SUB3D_R_SCENE);
 	b = batch(); b.movie = 1;                   /* cutscene: native, untouched */
 	CHECK(sub3d_batch_ok(&b) == SUB3D_R_MOVIE);
-	b = batch(); b.gsx = 4; b.gsy = 4;          /* render 2x (T820): layer still absolute 720x408, UI 2x */
+	b = batch(); b.gsx = 8; b.gsy = 8;          /* render 2x (T820): layer still absolute 720x408, UI 2x */
 	CHECK(sub3d_batch_ok(&b) == SUB3D_OK);
-	b = batch(); b.gsx = 3; b.gsy = 3;          /* 1.5x */
+	b = batch(); b.gsx = 6; b.gsy = 6;          /* 1.5x */
 	CHECK(sub3d_batch_ok(&b) == SUB3D_OK);
-	b = batch(); b.gsx = 6; b.gsy = 6;          /* 3x: outside the proven range */
+	b = batch(); b.gsx = 12; b.gsy = 12;        /* 3x: outside the proven range */
+	CHECK(sub3d_batch_ok(&b) == SUB3D_R_SCALE);
+	b = batch(); b.gsx = 2; b.gsy = 2;          /* main 0.5x: never double-cut */
+	CHECK(sub3d_batch_ok(&b) == SUB3D_R_SCALE);
+	b = batch(); b.gsx = 3; b.gsy = 3;          /* main 0.75x: never double-cut */
 	CHECK(sub3d_batch_ok(&b) == SUB3D_R_SCALE);
 	b = batch(); b.gw = 960;                    /* no stride padding */
 	CHECK(sub3d_batch_ok(&b) == SUB3D_OK);
@@ -107,6 +111,12 @@ int main(void) {
 	b = batch(); b.runs_3d = 3; CHECK(sub3d_batch_ok(&b) == SUB3D_OK);
 	b = batch(); b.debug_clear = 1;
 	CHECK(sub3d_batch_ok(&b) == SUB3D_R_SCENE);
+	b = batch(); b.widen = 1.0f;                /* native aspect: layer runs */
+	CHECK(sub3d_batch_ok(&b) == SUB3D_OK);
+	b = batch(); b.widen = 1.228f;              /* Hor+ fullscreen G85: vc204 V guard */
+	CHECK(sub3d_batch_ok(&b) == SUB3D_R_WIDEN);
+	b = batch(); b.widen = 1.259f; b.gsx = 6; b.gsy = 6;   /* render 1.5x Hor+ (17:50 screenshot) */
+	CHECK(sub3d_batch_ok(&b) == SUB3D_R_WIDEN);
 
 	/* viewport/scissor mapping: full frame maps to the full layer,
 	 * Hor+ widening is in the projection, not the viewport, so the
@@ -117,12 +127,12 @@ int main(void) {
 	CHECK(sub3d_scissor_lo(100, SUB3D_075) == 75 && sub3d_scissor_hi(101, SUB3D_075) == 76);
 	CHECK(sub3d_scissor_lo(3, SUB3D_05) == 1 && sub3d_scissor_hi(3, SUB3D_05) == 2);
 	/* v117 scene-scale mapping: 2x scene 1920x1088 -> same absolute layer */
-	CHECK(sub3d_scene_dim(960, 2) == 960 && sub3d_scene_dim(960, 4) == 1920);
-	CHECK(sub3d_scene_dim(544, 3) == 816);
-	CHECK(sub3d_map_gs(1920.0f, SUB3D_075, 4) == 720.0f);
-	CHECK(sub3d_map_gs(1088.0f, SUB3D_05, 4) == 272.0f);
-	CHECK(sub3d_map_gs(960.0f, SUB3D_075, 2) == 720.0f);
-	CHECK(sub3d_scissor_hi_gs(1920, SUB3D_075, 4) == 720);
+	CHECK(sub3d_scene_dim(960, 4) == 960 && sub3d_scene_dim(960, 8) == 1920);
+	CHECK(sub3d_scene_dim(544, 6) == 816);
+	CHECK(sub3d_map_gs(1920.0f, SUB3D_075, 8) == 720.0f);
+	CHECK(sub3d_map_gs(1088.0f, SUB3D_05, 8) == 272.0f);
+	CHECK(sub3d_map_gs(960.0f, SUB3D_075, 4) == 720.0f);
+	CHECK(sub3d_scissor_hi_gs(1920, SUB3D_075, 8) == 720);
 	CHECK(sub3d_block_reason(&d) == SUB3D_B_NONE || 1);
 	{ Sub3dDraw x = draw3d(); x.fetch_copy = 1; CHECK(sub3d_block_reason(&x) == SUB3D_B_FETCH); }
 	{ Sub3dDraw x = drawui(); x.stencil_ops = 1; CHECK(sub3d_block_reason(&x) == SUB3D_B_STENCIL_UI); }

@@ -554,7 +554,7 @@ inline void spinner(const ImVec4 &c) {
 inline void chip(const char *s, const ImVec4 &c) {   /* v110: small red plate label */
 	ImVec2 p = ImGui::GetCursorScreenPos(), ts = ImGui::CalcTextSize(s); float px = ImGui::GetFontSize() * 0.85f, py = ImGui::GetFontSize() * 0.30f;   /* v111: plate ornament inset */
 	if (!plate_draw(ImGui::GetWindowDrawList(), PLATE_QUIT, p, ImVec2(p.x + ts.x + px * 2, p.y + ts.y + py * 2)))
-		ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + ts.x + px * 2, p.y + ts.y + py * 2), u32(c, 0.16f), ts.y);
+		ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + ts.x + px * 2, p.y + ts.y + py * 2), u32(c, 1.0f), ImGui::GetFontSize() * 0.28f);   /* v195 chip Jeda merah solid */
 	ImGui::GetWindowDrawList()->AddText(ImVec2(p.x + px, p.y + py), u32(ImVec4(1.0f, 0.93f, 0.76f, 1)), s);
 	ImGui::Dummy(ImVec2(ts.x + px * 2, ts.y + py * 2));
 }

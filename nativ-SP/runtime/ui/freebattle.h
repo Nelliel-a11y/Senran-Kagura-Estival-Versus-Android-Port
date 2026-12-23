@@ -33,18 +33,121 @@
 #include <unistd.h>
 
 #define FB_MOD_FOLDER "005-freebattle"
+/* Karakter DLC siap (repatch.h weak-shared, sama dengan
+ * fb_session_char_ok): panel hanya menawarkan karakter DLC
+ * itu bila registrasi atomik + anim397 sukses. */
+#ifdef __cplusplus
+extern "C" __attribute__((weak)) int repatch_dlc_ayame_ready_shared;
+extern "C" __attribute__((weak)) int repatch_dlc_ryofu_ready_shared;
+extern "C" __attribute__((weak)) int repatch_dlc_sonsaku_ready_shared;
+extern "C" __attribute__((weak)) int repatch_dlc_ayane29_ready_shared;
+extern "C" __attribute__((weak)) int repatch_dlc_rin_ready_shared;
+extern "C" __attribute__((weak)) int repatch_dlc_daidoji_ready_shared;
+extern "C" __attribute__((weak)) int repatch_dlc_kanu_ready_shared;
+extern "C" __attribute__((weak)) int repatch_dlc_naraku_ready_shared;
+extern "C" __attribute__((weak)) int repatch_dlc_kagura_ready_shared;
+#else
+__attribute__((weak)) extern int repatch_dlc_ayame_ready_shared;
+__attribute__((weak)) extern int repatch_dlc_ryofu_ready_shared;
+__attribute__((weak)) extern int repatch_dlc_sonsaku_ready_shared;
+__attribute__((weak)) extern int repatch_dlc_ayane29_ready_shared;
+__attribute__((weak)) extern int repatch_dlc_rin_ready_shared;
+__attribute__((weak)) extern int repatch_dlc_daidoji_ready_shared;
+__attribute__((weak)) extern int repatch_dlc_kanu_ready_shared;
+__attribute__((weak)) extern int repatch_dlc_naraku_ready_shared;
+__attribute__((weak)) extern int repatch_dlc_kagura_ready_shared;
+#endif
+static int fb_ui_ayame_ready(void) {
+	return &repatch_dlc_ayame_ready_shared &&
+	       __atomic_load_n(&repatch_dlc_ayame_ready_shared,
+	                       __ATOMIC_ACQUIRE);
+}
+static int fb_ui_ryofu_ready(void) {
+	return &repatch_dlc_ryofu_ready_shared &&
+	       __atomic_load_n(&repatch_dlc_ryofu_ready_shared,
+	                       __ATOMIC_ACQUIRE);
+}
+static int fb_ui_sonsaku_ready(void) {
+	return &repatch_dlc_sonsaku_ready_shared &&
+	       __atomic_load_n(&repatch_dlc_sonsaku_ready_shared,
+	                       __ATOMIC_ACQUIRE);
+}
+/* ayane29: jangan tertukar fb_ui_ayame_ready (Ayame pl28) */
+static int fb_ui_ayane29_ready(void) {
+	return &repatch_dlc_ayane29_ready_shared &&
+	       __atomic_load_n(&repatch_dlc_ayane29_ready_shared,
+	                       __ATOMIC_ACQUIRE);
+}
+static int fb_ui_rin_ready(void) {
+	return &repatch_dlc_rin_ready_shared &&
+	       __atomic_load_n(&repatch_dlc_rin_ready_shared,
+	                       __ATOMIC_ACQUIRE);
+}
+static int fb_ui_daidoji_ready(void) {
+	return &repatch_dlc_daidoji_ready_shared &&
+	       __atomic_load_n(&repatch_dlc_daidoji_ready_shared,
+	                       __ATOMIC_ACQUIRE);
+}
+static int fb_ui_kanu_ready(void) {
+	return &repatch_dlc_kanu_ready_shared &&
+	       __atomic_load_n(&repatch_dlc_kanu_ready_shared,
+	                       __ATOMIC_ACQUIRE);
+}
+static int fb_ui_naraku_ready(void) {
+	return &repatch_dlc_naraku_ready_shared &&
+	       __atomic_load_n(&repatch_dlc_naraku_ready_shared,
+	                       __ATOMIC_ACQUIRE);
+}
+static int fb_ui_kagura_ready(void) {
+	return &repatch_dlc_kagura_ready_shared &&
+	       __atomic_load_n(&repatch_dlc_kagura_ready_shared,
+	                       __ATOMIC_ACQUIRE);
+}
 /* v171: indeks = id karakter. 0..24 roster lama + Sayuri pl27
- * eksperimen terkunci _00 (data inti lengkap base); pl25/26
- * NULL = ditahan (slot Chunk16 hilang), UI melewatinya. */
-#define FB_CHAR_N 28
-static int fb_char_ok(int id) { return (id >= 0 && id <= 24) || id == 27; }
+ * eksperimen terkunci _00 (data inti lengkap base).
+ * Daidoji pl25/Rin pl26/Ayame pl28/Ayane pl29/Sonsaku
+ * pl30/Ryofu pl31/Kan'u pl32/Naraku pl33/True Kagura pl34
+ * terkunci _00 hanya bila flag siap masing-masing (ubin
+ * nama tampil, pilihan direset/Mulai ditolak bila belum
+ * siap, pola Ayame/Ryofu). FB_CHAR_N 35 = semua id pl00-34,
+ * grid avatar 5x7 pas. */
+#define FB_CHAR_N 35
+static int fb_char_ok(int id) {
+	return (id >= 0 && id <= 24) || id == 27 ||
+	       (id == 28 && fb_ui_ayame_ready()) ||
+	       (id == 31 && fb_ui_ryofu_ready()) ||
+	       (id == 30 && fb_ui_sonsaku_ready()) ||
+	       (id == 29 && fb_ui_ayane29_ready()) ||
+	       (id == 26 && fb_ui_rin_ready()) ||
+	       (id == 25 && fb_ui_daidoji_ready()) ||
+	       (id == 32 && fb_ui_kanu_ready()) ||
+	       (id == 33 && fb_ui_naraku_ready()) ||
+	       (id == 34 && fb_ui_kagura_ready());
+}
+/* vc211 label ikut ready-mask sebenarnya, bukan teks statis
+ * "-siap": daftar karakter DLC yang flag siapnya menyala
+ * sekarang (panel ubin + pesan Mulai ditolak). */
+static void fb_ready_list(char *out, size_t outn) {
+	size_t at = 0;
+	if (!outn) return;
+	out[0] = 0;
+	for (int i = 25; i < FB_CHAR_N; i++) {
+		if (!fb_char_ok(i)) continue;
+		const int w = snprintf(out + at, outn - at, "%s%d",
+		                       at ? "," : "", i);
+		if (w < 0 || (size_t)w >= outn - at) break;
+		at += (size_t)w;
+	}
+	if (!at) snprintf(out, outn, "tidak ada");
+}
 static const char *const fb_char_names[FB_CHAR_N] = {
 	"Asuka", "Ikaruga", "Katsuragi", "Yagyu", "Hibari",
 	"Homura", "Yomi", "Hikage", "Mirai", "Haruka",
 	"Yumi", "Murakumo", "Yozakura", "Shiki", "Minori",
 	"Miyabi", "Murasaki", "Imu", "Ryobi", "Ryona",
 	"Jasmine", "Ryoki", "Renka", "Hanabi", "Kafuru",
-	NULL, NULL, "Sayuri",
+	"Daidoji", "Rin", "Sayuri", "Ayame", "Ayane", "Sonsaku",
+	"Ryofu", "Kan'u", "Naraku", "True Kagura",
 };
 static const int fb_stages[] = {
 	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
@@ -298,10 +401,9 @@ static int fb_patch_placement(uint8_t *pl, size_t len, int enemy,
  * yang digenerate dari arcade/placement patch (log v169 patch ON:
  * arcade 39424 byte vs base 38272) mencampur era tabel yang sama.
  * Index filename.bin/Chunk patch juga tidak pernah efektif
- * (patch-as-overlay v168), jadi ekstraksi mengikuti index base. */
-static void fb_effective_app0(const char *fs, const char *rel, char *out, size_t outn) {
-	snprintf(out, outn, "%s/app0/%s", fs, rel);
-}
+ * (patch-as-overlay v168), jadi ekstraksi mengikuti index base.
+ * Satu pengecualian sempit di luar ekstraksi ini: avatar Ryofu
+ * pl31 dari chr_icon patch (fb_avatar.h, hanya ikon panel). */
 static uint8_t *fb_read_whole(const char *path, const char *what,
                               size_t *out_len, char *err, size_t errn) {
 	char m[256]; struct stat st;
@@ -318,12 +420,17 @@ static uint8_t *fb_read_whole(const char *path, const char *what,
 	if (got != len) { free(buf); snprintf(m, sizeof m, "%s terpotong", what); fb_err(err, errn, m); return NULL; }
 	*out_len = len; return buf;
 }
-/* isi file internal Chunk dari data impor base: entri Chunk yang
- * diindeks filename.bin base (v170, 00-update tidak pernah dipakai) */
-static uint8_t *fb_extract_internal(const char *fs, const char *internal,
-                                    size_t *out_len, char *err, size_t errn) {
-	char m[256], p[1200]; struct stat st;
-	fb_effective_app0(fs, "Fnames/filename.bin", p, sizeof p);
+/* isi file internal Chunk dari satu root data (app0 base atau
+ * repatch/00-update patch): entri Chunk yang diindeks filename.bin
+ * root itu sendiri. Pemanggil yang menentukan root; ekstraksi Free
+ * Battle tetap base saja lewat fb_extract_internal di bawah (v170),
+ * pengecualian sempit avatar Ryofu pl31 ada di fb_avatar.h. */
+static uint8_t *fb_extract_internal_root(const char *root,
+                                         const char *internal,
+                                         size_t *out_len, char *err,
+                                         size_t errn) {
+	char m[256], p[1400]; struct stat st;
+	snprintf(p, sizeof p, "%s/Fnames/filename.bin", root);
 	size_t ilen; uint8_t *index = fb_read_whole(p, "filename.bin (impor game dulu)", &ilen, err, errn);
 	if (!index) return NULL;
 	int chunk = -1, entry = -1;
@@ -343,7 +450,7 @@ static uint8_t *fb_extract_internal(const char *fs, const char *internal,
 	if (chunk < 0) { snprintf(m, sizeof m, "%s tidak ada di filename.bin", internal); fb_err(err, errn, m); return NULL; }
 	char rel[64];
 	snprintf(rel, sizeof rel, "tpk/Chunk%02d.bin", chunk);
-	fb_effective_app0(fs, rel, p, sizeof p);
+	snprintf(p, sizeof p, "%s/%s", root, rel);
 	size_t tlen; uint8_t *table = fb_read_whole(p, rel, &tlen, err, errn);
 	if (!table) return NULL;
 	const uint64_t entries = tlen >= 16 ? fb_rd64(table, 8) : 0;
@@ -361,7 +468,7 @@ static uint8_t *fb_extract_internal(const char *fs, const char *internal,
 		fb_err(err, errn, m); return NULL;
 	}
 	snprintf(rel, sizeof rel, "tpk/Chunk%02d.tpk", chunk);
-	fb_effective_app0(fs, rel, p, sizeof p);
+	snprintf(p, sizeof p, "%s/%s", root, rel);
 	const int fd = open(p, O_RDONLY);
 	if (fd < 0 || fstat(fd, &st) || off + size > (uint64_t)st.st_size) {
 		if (fd >= 0) close(fd);
@@ -378,6 +485,15 @@ static uint8_t *fb_extract_internal(const char *fs, const char *internal,
 	close(fd);
 	if (!out || got != size) { free(out); fb_err(err, errn, "entri Chunk terpotong / memori habis"); return NULL; }
 	*out_len = (size_t)size; return out;
+}
+/* isi file internal Chunk dari data impor base: entri Chunk yang
+ * diindeks filename.bin base (v170, 00-update tidak pernah dipakai
+ * untuk ekstraksi Free Battle) */
+static uint8_t *fb_extract_internal(const char *fs, const char *internal,
+                                    size_t *out_len, char *err, size_t errn) {
+	char root[1200];
+	snprintf(root, sizeof root, "%s/app0", fs);
+	return fb_extract_internal_root(root, internal, out_len, err, errn);
 }
 
 /* ---------------- tulis overlay ---------------- */
@@ -450,9 +566,16 @@ static int fb_patch_spawn_y(uint8_t *pl, size_t len, float ground_y) {
 }
 static int fb_apply(const char *fs, int player, int enemy, int stage,
                     FbResult *r, char *err, size_t errn) {
-	char m[200];
-	if (!fb_char_ok(player)) { snprintf(m, sizeof m, "player %d bukan roster (0..24/Sayuri27)", player); return fb_err(err, errn, m); }
-	if (!fb_char_ok(enemy)) { snprintf(m, sizeof m, "enemy %d bukan roster (0..24/Sayuri27)", enemy); return fb_err(err, errn, m); }
+	char m[256];
+	if (!fb_char_ok(player) || !fb_char_ok(enemy)) {
+		char ready[64]; fb_ready_list(ready, sizeof ready);
+		const int bad = !fb_char_ok(player) ? player : enemy;
+		snprintf(m, sizeof m, "%s %d (%s) belum siap: registrasi DLC belum/batal, bukan roster sekarang (0..24 + DLC siap: %s)",
+		         !fb_char_ok(player) ? "player" : "enemy", bad,
+		         bad >= 0 && bad < FB_CHAR_N ? fb_char_names[bad] : "?",
+		         ready);
+		return fb_err(err, errn, m);
+	}
 	if (!fb_stage_ok(stage)) { snprintf(m, sizeof m, "stage bg%d tidak dipakai misi mana pun, ditolak", stage); return fb_err(err, errn, m); }
 	const int mission = 5 * 5;   /* unit25 battle Girl's Heart (bypass unlock) */
 	char placement_path[64];

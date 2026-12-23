@@ -23,17 +23,13 @@
  *     the bar teaches the keys. Pointer-only by design (no keyboard/gamepad navigation while
  *     closed: a game's keys and pad are never ImGui's then); window.c asks overlay_mouse_captured()
  *     before it turns a mouse event into a touch, so a click or drag on the bar never reaches the
- *     game. Also here: a one-time hint toast (settings key menu_hint_shown), Game > Pause without
- *     the menu, and the OS cursor hidden after a few seconds still over the picture.
+ *     game. Also here: Game > Pause without the menu, and the OS cursor hidden after a few
+ *     seconds still over the picture. (v194: no first-play tutorial/intro card and no first-play
+ *     menu-hint toast -- Nelliel's direction; the legacy keys are marked shown silently.)
  *   - the shader prep card (build_prep): a start whose shader warm-up would take more than a few seconds (gfx_gpu.c's
  *     shader prep: a first start, an update's new recipes, a cleared OS cache) pauses the game under it with the
  *     progress and Skip; it closes by itself when the builds are done. Skipped (or closed any way: Escape, F10, the
  *     quit card's Keep playing), the builds go on behind the game with a line in the corner until they're done.
- *   - the touch card (build_intro): the first game a player starts shows it over the game, paused as Game > Pause
- *     pauses it, so input keeps its in-game path (the hidden, captured mouse, Alt's touch pointer, a bumper's
- *     crosshair, the touchpad's marks): how to touch the Vita's screen with a keyboard and mouse, a controller or a
- *     touch screen, the device in use highlighted; done by a real touch on either panel (window_touch_contacts), or
- *     skipped with Escape or F10. Once per player: shared settings key touch_intro_shown.
  *   - the quit card (build_quit): a request to close the game window (Cmd+W, Cmd+Q, the close button, Alt+F4) opens it
  *     first, the game paused: Keep playing, or Quit; a second request while it's up quits (window.c).
  *   - headless, one-shot (overlay_render_forced, RECOMP_OVERLAY_DUMP: window.c's own comment) --
@@ -46,7 +42,7 @@
 #include "kb_bind.h"   /* (KB-MAP) KB_PS */
 #include "pad_bind.h"   /* (PAD-MAP) PAD_TRIGGER_* */
 #include "pad_rows.h"   /* (MAP-UI) the controller buttons by the pad's own names */
-#include "imgui_internal.h"   /* ClosePopupsExceptModals (Escape with a bar menu open: overlay_bar_dismiss below); ImFontAtlasTextureBlockConvert (prompts_load) */
+#include "imgui_internal.h"   /* ClosePopupsExceptModals (Escape with a bar menu open: overlay_bar_dismiss below); ImFontAtlasTextureBlockConvert (skin/icon atlases) */
 #include "backends/imgui_impl_sdl3.h"
 #include "backends/imgui_impl_sdlgpu3.h"
 #include "gpulock.h"   /* the SDL submit below is the locked one, and ImGui's own submits run under the same lock (render_frame): Homebrew SDL 3.4.16's Metal fence race, see that header */
@@ -63,8 +59,7 @@
 #include "pad_family.h"   /* (UI-01e) the pad's own button names, shared with the launcher */
 #include "touch_controls.h"   /* (UI-01n) the on-screen buttons' layout, shared with window.c */
 #include "menu_shell.h"   /* (UI-03) the sections as tabs across the top, one pad flow (menu_walk_test) */
-#include "menu_hint.h"   /* (UI-02a) the start hint, per device */
-#include "intro_skip.h"   /* (INTRO-01) the touch card ends by itself */
+#include "menu_hint.h"   /* pad line for the controller-connected toast only (v194: no first-play hint) */
 #include "device_pick.h"   /* (UI-02b) the chosen controller / camera, "not connected" */
 #include <string>
 #include <algorithm>
@@ -72,7 +67,6 @@
 #include "sysinfo.h"   /* the "Copy system info" text (U5) */
 #define STBI_NO_STDIO
 #include "third_party/stb/stb_image.h"   /* (its implementation: runtime/media/jpeg.c) */
-#include "prompts_png.h"                 /* third_party/kenney-prompts/prompts.png as bytes (runtime/build.py writes it) */
 #include "touch_icons_png.h"             /* v86: ui/touch_icons.png as bytes (runtime/build.py writes it; ui/make_touch_icons.py makes the PNG from Nelliel's reference sheet) */
 #include "touch_icons_gray_png.h"
 #include "settings_skin_png.h"             /* v109: ui/settings_skin.png (make_settings_skin.py from Nelliel's texture sheet + logo) */        /* v87: ui/touch_icons_gray.png as bytes (make_touch_icons_gray.py, Nelliel's grey-circle sheets) */
@@ -92,6 +86,7 @@
 #include "fb_avatar.h"
 #include "mods_classify.h"   /* v185 hierarki MODS Umum/Karakter/Kostum/Lainnya */    /* avatar daftar karakter Free Battle dari Ui/chr_icon.cat data impor pengguna (runtime, tanpa aset dibundel) */
 extern "C" int repatch_net_lobby_seq(void);   /* repatch.h: Ui/net_lobby.cat reads (Wireless Local) */
+extern "C" void repatch_yoruichi_gate_clear(const char *why);   /* repatch.h: latch gate Frantic/oren Yoruichi */
 static void menu_touch_scroll(ImGuiWindow *const *hits, ImGuiWindow *const *tgts, int nwins);   /* v148: combo popup drag-scroll */
 
 extern "C" {
@@ -100,7 +95,6 @@ int net_online(void); const char *net_online_needs(void);
 /* display.c */
 void display_set_paused(int on);
 /* window.c */
-int window_get_aspect(void); void window_set_aspect(int mode);
 int window_get_fullscreen(void); void window_set_fullscreen(int on); void window_set_size(int mult);
 int window_raw_look(void); void window_set_raw_look(int on);
 int window_controls_count(void);
@@ -136,9 +130,9 @@ const char *window_present_mode(void);   /* window.c: vsync, mailbox or immediat
 int window_framegen_on(void); int window_framegen_requested(void); int window_framegen_mult(void);
 void window_framegen_stats(float *base_fps, float *out_fps, float *ms, int *effective);
 void window_framegen_info(int *base, int *mult, int *target, float *panel_hz);   /* v90 matrix + panel cap */
-int display_native_requested_rate(void); /* display.c: requested 30 | 45 | 60, even in movie fallback */
+int display_native_requested_rate(void); /* display.c: requested 30 | 45 | 60 | 90 | 120, even in movie fallback */
 int display_frame_rate_60(void);         /* display.c: effective rate above 30 */
-int display_frame_rate(void);            /* display.c: the rate the game runs at now (30 | 60 | 120) */
+int display_frame_rate(void);            /* display.c: the rate the game runs at now (30 | 45 | 60 | 90 | 120) */
 int display_frame_rates_allowed(void);   /* display.c: the pack's allowed rates, a mask of frame_rates.h FR_* */
 int display_frame_rates_fast(void);      /* display.c: those at which the game runs faster (RECOMP_FRAME_RATES_FAST) */
 int gfx_gpu_fsr_active(void);            /* gfx_gpu.c: FSR upscales the frame */
@@ -147,7 +141,7 @@ void gfx_gpu_fence_set_wanted(int on);   /* gfx_gpu.c (Senran v14): fence marks 
 /* settings.c */
 int settings_has(const char *key);
 int settings_own_has(const char *key); void settings_set_own(const char *key, const char *v);   /* (settings.h: the game's own file -- a game with fast frame rates keeps its rate there) */
-int settings_int(const char *key, int def); int mapped_cache_default(void); /* v107 gfx_gpu.c */
+int settings_int(const char *key, int def);
 double settings_float(const char *key, double def);
 void settings_set_int(const char *key, int v);
 void settings_set_float(const char *key, double v);
@@ -241,6 +235,15 @@ struct FlowRow {
  * succeeds */
 static bool g_save_failed;
 static void save_settings(void) { g_save_failed = settings_save() == 0; }
+/* Setting yang baru berlaku setelah restart/Main berikutnya: nilainya
+ * langsung disimpan (pending), lalu prompt Restart sekarang/Nanti tampil
+ * (build_ui). Nanti = tetap tersimpan untuk Main berikutnya. Restart
+ * sekarang = keluar proses lewat jalur Quit yang sama (game sedang jeda
+ * di menu, setting sudah tersimpan, save tidak disentuh) ke launcher,
+ * lalu Main lagi. Setting live/next-scene tidak memanggil ini. */
+static bool g_restart_ask;
+static bool g_perf_ask;   /* konfirmasi menyalakan Mode performa (panas/baterai) */
+static void restart_ask(void) { g_restart_ask = true; }
 
 static ImGuiContext *g_ctx;
 static bool g_has_window;      /* overlay_init was given a real SDL_Window: the platform backend is live */
@@ -252,8 +255,8 @@ static float g_ui_scale = 1.0f; /* the scale in effect (ui_scale.h) */
  * like every other flag that crosses those threads (rscale_req, osd_level_v). g_paused: Game > Pause
  * in the menu bar -- the game held (display.c, as for the menu) with nothing but a banner on screen */
 static std::atomic<bool> g_open, g_want_quit, g_want_capture, g_paused;
-static std::atomic<bool> g_intro;                 /* the touch card is up (the game paused under it) */
-static void intro_end(void); static void build_intro(void);
+static std::atomic<bool> g_intro;                 /* v194: always false (intro card removed); kept for the overlay.h/window.c contract */
+static void intro_end(void);
 static std::atomic<bool> g_prep_card;             /* the shader prep card is up (in the menu's open state: the game paused, input to the card) */
 static int g_prep_demo[3] = {-1, 0, 0};           /* RECOMP_OVERLAY_DUMP_UI=prep: the card with these numbers (done, total, seconds left) */
 static void build_prep(void); static void build_prep_corner(float w, float hgt, int done, int total);
@@ -322,7 +325,7 @@ int overlay_is_open(void) { return g_ctx && g_open; }
  * lewat overlay) tapi guest TIDAK dipause -- boot jalan di belakang panel sampai Mulai/Kembali.
  * Panel Nirkabel/setting tetap mempause seperti biasa (fb_preload_choosing hanya saat preload). */
 static void apply_pause(void) { display_set_paused(g_paused || (g_open && !fb_preload_choosing())); }
-void overlay_open(void) { if (g_ctx && !fb_cover_visible() && !fb_preload_choosing()) { intro_end(); g_open = true; apply_pause(); } }   /* (F10 over the touch card: it's skipped; cover/preload Free Battle: menu setting tidak membuka celah/mempause boot) */
+void overlay_open(void) { if (g_ctx && !fb_cover_visible() && !fb_preload_choosing()) { intro_end(); g_open = true; apply_pause(); } }   /* (F10 over the game: it's skipped; cover/preload Free Battle: menu setting tidak membuka celah/mempause boot) */
 static void intro_end(void) {   /* the touch card, done or skipped: never again */
 	if (!g_intro) return;
 	g_intro = false; settings_set_int("touch_intro_shown", 1); save_settings();
@@ -441,9 +444,9 @@ static bool game_option(const char *name) {
 }
 static void set_frame_rate(int fr) {   /* a game with fast rates keeps its choice to itself (frame_rates.h fr_setting_for) */
 	P.fr = fr;
-	/* v90: framegen is no longer mutually exclusive (45->90, 60->120); an
-	 * invalid stored combo stays stored but inactive and labelled, never
-	 * silently rewritten here */
+	/* framegen pairs 30->45/60, 45->90, 60->120 (frame_rates.h fg_valid);
+	 * an invalid stored combo stays stored but inactive and labelled,
+	 * never silently rewritten */
 	if (display_frame_rates_fast()) { char b[8]; std::snprintf(b, sizeof b, "%d", fr); settings_set_own("frame_rate", b); } else settings_set_int("frame_rate", fr); save_settings(); }
 static void set_tcs(float v) { P.tcs = v; settings_set_float("touch_cursor_speed", v); save_settings(); }
 static void set_gyro(int on) { P.gyro = on != 0; settings_set_int("gyro", P.gyro); save_settings(); }
@@ -528,7 +531,7 @@ static int sharp_level(void) {
 	for (int i = 1; i < 6; i++) if (std::fabs(v - k_sharp_levels[i]) < std::fabs(v - k_sharp_levels[best])) best = i;
 	return best;
 }
-static void sharpness_row(const char *id) {   /* the Display and Performance pages share it (different ids) */
+static void sharpness_row(const char *id) {   /* Display > Kualitas gambar only (duplicate in Performa removed) */
 	ui::row(ui_tr("display.sharpening"), ui_tr("perf.sharpness_help"), note_flt("sharpen", sharp_effective()));
 	/* the thumb keeps its fractional place while dragged/stepped (the pad steps 0.25), the saved
 	 * level snaps to the nearest step at once, and the thumb snaps when the drag/edit ends */
@@ -559,19 +562,19 @@ static int render_scale_mode_effective(void) {
  * shows -- the preference is kept, generation resumes by itself back at 1x */
 static void framegen_row(const char *id) {
 	ui::row(ui_tr("perf.framegen"), ui_tr("perf.framegen_help"), note_int("framegen", settings_int("framegen", 0)));
-	/* v90 multiplier choice: only the pairs valid for the requested base are
-	 * offered (30: 1.5x/2x, 45/60: 2x); a stored invalid combo shows as
-	 * inactive in the status and is left stored, not rewritten. */
+	/* multiplier choice: 1.5x only at base 30 (30->45); 2x at base
+	 * 30/45/60 (30->60, 45->90, 60->120); a stored invalid combo shows
+	 * as inactive in the status and is left stored, not rewritten. */
 	{ const int base = display_native_requested_rate();
 	  const int raw = settings_int("framegen", 0);
 	  int vals[3] = {0, 150, 200}; char lab0[32], lab1[32], lab2[32];
-	  std::snprintf(lab0, sizeof lab0, "%s##fg", ui_tr("common.off"));
-	  std::snprintf(lab1, sizeof lab1, "1.5x (%d\xe2\x86\x92%d)##fg", base, base * 3 / 2);
-	  std::snprintf(lab2, sizeof lab2, "2x (%d\xe2\x86\x92%d)##fg", base, base * 2);
+	  std::snprintf(lab0, sizeof lab0, "%s##fg0", ui_tr("common.off"));
+	  std::snprintf(lab1, sizeof lab1, "1.5x (%d\xe2\x86\x92%d)##fg150", base, base * 3 / 2);
+	  std::snprintf(lab2, sizeof lab2, "2x (%d\xe2\x86\x92%d)##fg200", base, base * 2);
 	  const char *names[3]; int offer[3], n = 0, v = -1;
 	  names[n] = lab0; offer[n++] = 0;
 	  if (base == 30) { names[n] = lab1; offer[n++] = 150; }
-	  if (base == 30 || base == 45 || base == 60) { names[n] = lab2; offer[n++] = 200; }
+	  if (base == 30 || base == 45 || base == 60) { names[n] = lab2; offer[n++] = 200; }   /* 45->90, 60->120 restored */
 	  const int cur = raw == 1 && base == 30 ? 200 : raw;   /* legacy 1 = 2x at base 30 */
 	  for (int i = 0; i < n; i++) if (offer[i] == cur) v = i;
 	  (void)vals;
@@ -590,7 +593,7 @@ static void framegen_row(const char *id) {
 		char c[192]; std::snprintf(c, sizeof c, ui_tr("perf.framegen_panel"), fg_base, fg_target_v, (double)panel_hz);
 		ImGui::PushTextWrapPos(0.0f); ImGui::TextDisabled("%s", c); ImGui::PopTextWrapPos();
 	}
-	if (gfx_gpu_render_scale() >= 4 || gfx_gpu_render_scale_wanted() >= 4) {
+	if (gfx_gpu_render_scale() >= 8 || gfx_gpu_render_scale_wanted() >= 8) {   /* quarter units: >= 2x */
 		ImGui::PushTextWrapPos(0.0f); ImGui::TextColored(ui::warn, "%s", ui_tr("perf.framegen_warn2x")); ImGui::PopTextWrapPos();
 	}
 }
@@ -616,18 +619,21 @@ static void volume_slider(void) {   /* (the bar's Game menu) */
 	if (ui::slider_float("##vol", &pct, 0.0f, 100.0f, "%.0f%%")) set_volume(pct / 100.0f);
 }
 /* render scale labels: "3x  2880 x 1632" (the 960x544 frame's size at n), and the scale that matches the
- * window: the smallest whose frame is at least the window's pixel height (Vita frames are 16:9-ish, so
- * height decides in the fit aspect), capped at the backend's maximum */
-/* render scales in half units (gfx_gpu.c: 2 = 1x, 3 = 1.5x, 4 = 2x, ... 12 = 6x); the picks */
-static const int g_scale_steps[] = { 2, 3, 4, 6, 8, 10, 12 };
-static void scale_label(char *b, size_t n, int k2) { std::snprintf(b, n, "%gx   %d x %d%s", k2 * 0.5, (960 * k2 + 1) / 2, (544 * k2 + 1) / 2, k2 == 8 ? "  (4K)" : ""); }
-static int scale_for_window(void) {   /* half units */
+ * window: the smallest integer scale whose frame is at least the window's pixel height (Vita frames
+ * are 16:9-ish, so height decides), capped at the backend's maximum */
+/* Resolusi utama dalam quarter units: 1x/1,5x/2x/2,5x/3x/4x/5x/6x.
+ * 0,5x/0,75x bukan lagi pilihan Resolusi (itu Render 3D, terpisah);
+ * nilai tersimpan di bawah 1x dimigrasi ke 1x di page_display.
+ * Preset Maksimal tetap memaksa 2x dari launcher, tidak diubah di sini. */
+static const int g_scale_steps[] = { 4, 6, 8, 10, 12, 16, 20, 24 };
+static const int g_scale_n = (int)(sizeof g_scale_steps / sizeof g_scale_steps[0]);
+static void scale_label(char *b, size_t n, int q) { std::snprintf(b, n, "%gx   %d x %d", q * 0.25, (960 * q + 2) / 4, (544 * q + 2) / 4); }
+static int scale_for_window(void) {   /* quarter units */
 	uint32_t w, h; window_pixel_size(&w, &h);
 	if (!h) return 0;
-	int k = (int)((h + 543) / 544) * 2; if (k < 2) k = 2; if (k > gfx_gpu_render_scale_max()) k = gfx_gpu_render_scale_max();
+	int k = (int)((h + 543) / 544) * 4; if (k < 4) k = 4; if (k > 24) k = 24;   /* samakan jendela: maks 6x, sama seperti pilihan */
 	return k;
 }
-static const char *const g_aspect_names[3] = {"aspect.fit", "aspect.stretch", "aspect.fill"};   /* (U12b: catalog ids -- the call sites run ui_tr) */
 
 /* ---- the full menu's pages: settings rows (ui_theme.h) -- what a setting is, a line on what it does, its
  * control on the right. Each reads its live value from its owner every frame (gfx_gpu.c, window.c,
@@ -779,15 +785,24 @@ static void skin_panel_frame(ImDrawList *dl, ImVec2 p0, ImVec2 p1, float em) {
 /* v109 fullscreen layout editor state (build_editor below build_osb) */
 static bool g_editor_fs;
 static int g_editor_sel = -1, g_editor_mode;
-static char g_editor_snap_pos[OSB_N][64], g_editor_snap_scale[OSB_N][32];
+/* next: editor panel movable like Gintama (grip strip); -1 = default
+ * bottom-centre, reset on every editor entry. Rect = panel box, so
+ * build_osb's tap test excludes exactly the panel, not bottom strip. */
+static float g_editor_panel_x = -1, g_editor_panel_y = -1;
+static float g_editor_panel_rect[4] = {-1, -1, -1, -1};
+static char g_editor_snap_pos[OSB_N][64], g_editor_snap_scale[OSB_N][32], g_editor_snap_on[OSB_N][16];   /* vc200 on/off snapshot for Cancel */
 static void build_editor(void);
 static void editor_begin(int mode) {
 	g_editor_mode = mode; g_editor_sel = OSB_SQUARE;
+	g_editor_panel_x = g_editor_panel_y = -1;
+	g_editor_panel_rect[0] = g_editor_panel_rect[1] = g_editor_panel_rect[2] = g_editor_panel_rect[3] = -1;
 	for (int i = 0; i < OSB_N; i++) {
 		char k[64]; std::snprintf(k, sizeof k, "osb_pos_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(i));
 		settings_str(k, "", g_editor_snap_pos[i], sizeof g_editor_snap_pos[i]);
 		std::snprintf(k, sizeof k, "osb_scale_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(i));
 		settings_str(k, "", g_editor_snap_scale[i], sizeof g_editor_snap_scale[i]);
+		osb_on_key(k, sizeof k, mode, i);
+		settings_str(k, "", g_editor_snap_on[i], sizeof g_editor_snap_on[i]);
 	}
 	settings_set_int("osb_edit", 1); save_settings();
 	g_editor_fs = true;
@@ -798,6 +813,8 @@ static void editor_end(bool save) {
 		settings_set_str(k, g_editor_snap_pos[i]);
 		std::snprintf(k, sizeof k, "osb_scale_%s_%s", osb_touch_mode_name(g_editor_mode), osb_ctrl_name(i));
 		settings_set_str(k, g_editor_snap_scale[i]);
+		osb_on_key(k, sizeof k, g_editor_mode, i);
+		settings_set_str(k, g_editor_snap_on[i]);
 	}
 	settings_set_int("osb_edit", 0); save_settings();
 	g_editor_fs = false;
@@ -825,15 +842,25 @@ static bool group_open(const char *id, const char *title) {
 static void page_display(void) {
 	section_label(ui_tr("sec.display_picture"));
 	if (!ui::rows_begin("display")) return;
-	ui::row(ui_tr("display.resolution"), ui_tr("display.resolution_help"), note_flt("render_scale", gfx_gpu_render_scale_wanted() * 0.5, ui_tr("mark.next_scene")));
-	{	int rs = gfx_gpu_render_scale_wanted(), v = 0;   /* (a pick shows at once: it applies at the game's next scene) */
-		static char names[7][16]; const char *labels[7];
-		for (int i = 0; i < 7; i++) { std::snprintf(names[i], sizeof names[0], "%g×##rs", g_scale_steps[i] * 0.5); labels[i] = names[i]; if (g_scale_steps[i] == rs) v = i; }
-		if (ui::segmented(labels, 7, &v)) gfx_gpu_render_scale_request(g_scale_steps[v]);
+	ui::row(ui_tr("display.resolution"), ui_tr("display.resolution_help"), note_flt("render_scale", gfx_gpu_render_scale_wanted() * 0.25, ui_tr("mark.next_scene")));
+	{	/* migrasi sekali: Resolusi tersimpan 0,5x/0,75x -> 1x (Render 3D
+		 * sub-1x tidak disentuh). Preset Maksimal tetap efektif 2x. */
+		static bool migrated;
+		if (!migrated) { migrated = true;
+			const double saved = settings_float("render_scale", 1.0);
+			if (saved > 0 && saved < 1.0) { settings_set_float("render_scale", 1.0); save_settings();
+				fprintf(stderr, "settings: render_scale %.2f migrated to 1 (below-1x main resolution removed)\n", saved); } }
+		int rs = gfx_gpu_render_scale_wanted(), v = 0;   /* pilihan langsung tampil; berlaku scene berikutnya */
+		if (rs < 4) { gfx_gpu_render_scale_request(4); rs = 4; }
+		static char names[8][16]; const char *labels[8];
+		for (int i = 0; i < g_scale_n; i++) { std::snprintf(names[i], sizeof names[0], "%g×##rs", g_scale_steps[i] * 0.25); labels[i] = names[i]; if (g_scale_steps[i] <= rs) v = i; }
+		if (ui::segmented(labels, g_scale_n, &v)) gfx_gpu_render_scale_request(g_scale_steps[v]);
+		rs = gfx_gpu_render_scale_wanted();
 		char b[48]; scale_label(b, sizeof b, rs);
-		{ FlowRow fl; fl.text(b + 5); ImGui::TextDisabled("%s", b + 5);
+		if (rs > 8) { ImGui::PushTextWrapPos(0.0f); ImGui::TextColored(ui::warn, "%s", ui_tr("display.resolution_warn")); ImGui::PopTextWrapPos(); }
+		{ FlowRow fl; fl.text(b); ImGui::TextDisabled("%s", b);   /* full "0.75x   720 x 408": the active size, never cut */
 		  int mw = scale_for_window();
-		  if (mw && mw != rs) { char l[64]; std::snprintf(l, sizeof l, ui_tr("display.match_window"), mw / 2); fl.text(l); if (ImGui::TextLink(l)) gfx_gpu_render_scale_request(mw); } }
+		  if (mw && mw != rs) { char l[64]; std::snprintf(l, sizeof l, ui_tr("display.match_window"), mw / 4); fl.text(l); if (ImGui::TextLink(l)) gfx_gpu_render_scale_request(mw); } }
 	}
 	/* (Senran v13) full vs smart scaling, beside the resolution it qualifies: smart keeps effects
 	 * and 2D at 1x while the 3D world takes the render scale (render_scale_mode, next scene) */
@@ -844,22 +871,25 @@ static void page_display(void) {
 		                        tr_suf(ui_tr("display.scale_smart"), "##rsm", t1, sizeof t1)};
 		int v = render_scale_mode_effective();
 		if (ui::segmented(names, 2, &v)) { settings_set_int("render_scale_mode", v); save_settings(); } }
-	ui::row(ui_tr("display.fit"), ui_tr("display.fit_help"), note_s("aspect"));
-	{	int am = window_get_aspect();
-		const char *names[3] = {ui_tr("aspect.fit"), ui_tr("aspect.stretch"), ui_tr("aspect.fill")};
-		if (ui::segmented(names, 3, &am)) window_set_aspect(am);
-	}
-	ui::row(ui_tr("display.widescreen"), ui_tr(window_aspect_supported() ? "display.widescreen_help" : "display.widescreen_none"), note_s("aspect_ratio"));
-	{	static const char *const ids[6] = {"native", "16:10", "3:2", "21:9", "32:9", "window"};
+	/* one Hor+ setting only: picture fit is forced Pas (window.c migrates
+	 * a saved stretch/fill to aspect=fit); no crop, no squash, movie FIT */
+	ui::row(ui_tr("display.widescreen"), ui_tr(window_aspect_supported() ? "display.widescreen_help" : "display.widescreen_none"), note_s("aspect_ratio", ui_tr("mark.after_restart")));
+	{	/* v194: one screen choice, same three as the launcher (SettingsStore aspect):
+		 * Asli 16:9 = native, Fullscreen = window (Hor+ fills the screen), 21:9 Hor+.
+		 * A saved legacy ratio (16:10/3:2/32:9) is kept until a pick here replaces it. */
+		static const char *const ids[3] = {"native", "window", "21:9"};
 		char cur[16]; settings_str("aspect_ratio", "native", cur, sizeof cur);
-		int v = 0; for (int i = 0; i < 6; i++) if (!strcmp(cur, ids[i])) v = i;
-		char t0[48], t1[48], t2[48], t3[48], t4[48], t5[48];
-		const char *names[6] = {tr_suf(ui_tr("common.off"), "##ar", t0, sizeof t0), tr_suf("16:10", "##ar", t1, sizeof t1),
-		                        tr_suf("3:2", "##ar", t2, sizeof t2), tr_suf("21:9", "##ar", t3, sizeof t3),
-		                        tr_suf("32:9", "##ar", t4, sizeof t4), tr_suf(ui_tr("display.ar_window"), "##ar", t5, sizeof t5)};
+		const bool legacy = strcmp(cur, "native") && strcmp(cur, "window") && strcmp(cur, "21:9");
+		int v = !strcmp(cur, "window") ? 1 : !strcmp(cur, "21:9") || !strcmp(cur, "32:9") ? 2 : 0;
+		char t0[48], t1[48], t2[48];
+		const char *names[3] = {tr_suf(ui_tr("display.ar_native"), "##ar", t0, sizeof t0),
+		                        tr_suf(ui_tr("display.ar_fullscreen"), "##ar", t1, sizeof t1),
+		                        tr_suf("21:9", "##ar", t2, sizeof t2)};
 		ImGui::BeginDisabled(!window_aspect_supported());
-		if (ui::segmented(names, 6, &v)) { settings_set_str("aspect_ratio", ids[v]); save_settings(); }
+		if (ui::segmented(names, 3, &v)) { settings_set_str("aspect_ratio", ids[v]); save_settings(); restart_ask(); }
 		ImGui::EndDisabled();
+		if (legacy) { char lb[160]; std::snprintf(lb, sizeof lb, ui_tr("display.ar_legacy"), cur);
+			ImGui::PushTextWrapPos(0.0f); ImGui::TextDisabled("%s", lb); ImGui::PopTextWrapPos(); }
 	}
 	if (gfx_gpu_target_scale_supported()) {
 		ui::row(ui_tr("display.full_res"), ui_tr("display.full_res_help"), note_int("full_res_world", settings_int("full_res_world", 1)));
@@ -886,7 +916,7 @@ static void page_display(void) {
 		char t0[48], t1[48], t2[48];
 		const char *names[3] = {tr_suf("Vsync", "##pm", t0, sizeof t0), tr_suf("Mailbox", "##pm", t1, sizeof t1),
 		                        tr_suf(ui_tr("display.pm_immediate"), "##pm", t2, sizeof t2)};
-		if (ui::segmented(names, 3, &v)) { settings_set_str("present_mode", ids[v]); save_settings(); }
+		if (ui::segmented(names, 3, &v)) { settings_set_str("present_mode", ids[v]); save_settings(); restart_ask(); }
 	}
 	if (!window_get_fullscreen()) {
 		ui::row(ui_tr("display.window_size"), ui_tr("display.window_size_help"));
@@ -923,7 +953,7 @@ static void page_display(void) {
 		}
 	}
 	sharpness_row("##sharp");   /* (Senran v12) 0-5 over "sharpen", shared with the Performance page */
-	if (group_open("smart_enhance", "Smart Enhance")) {   /* Senran v42 Smart Enhance: a screen filter fused into post.c's CAS pass (no extra pass).
+	if (group_open("smart_enhance", ui_tr("display.smart_enhance"))) {   /* Senran v42 Smart Enhance: a screen filter fused into post.c's CAS pass (no extra pass).
 	     * Toggle + mode presets (Standar/Vivid/Sinematik write the four sliders, Kustom is the
 	     * user's own; touching a slider switches to Kustom), all saved, applied at once. */
 		ui::row(ui_tr("display.smart_enhance"), ui_tr("display.smart_enhance_help"), note_int("smart_enhance", settings_int("smart_enhance", 0)));
@@ -990,6 +1020,28 @@ static void page_display(void) {
 		int v = settings_int("shadow_mode", 0); if (v < 0 || v > 2) v = 0;
 		if (ui::segmented(names, 3, &v)) { settings_set_int("shadow_mode", v); save_settings(); }
 	}
+	{ /* vc217 Resolusi mob slider 10..100% step 5 (mob_res_pct, default
+	   * 100 = full/off): EN00 body + matched outline at pct% of scene
+	   * texels, outline kept; main/boss/playable full. While mob_res_pct
+	   * was never saved the legacy mob_low decides (1 -> 50, 0 -> 100),
+	   * mirroring gfx_gpu.c mob_res_pct(); every slider write also syncs
+	   * mob_low (pct < 100) for downgrade. Thumb keeps its fractional
+	   * place while dragged, the saved value snaps to 5% at once. */
+		int eff = settings_has("mob_res_pct") ? settings_int("mob_res_pct", 100)
+		          : settings_int("mob_low", 0) != 0 ? 50 : 100;
+		if (eff < 10) eff = 10; if (eff > 100) eff = 100;
+		eff = ((eff + 2) / 5) * 5; if (eff < 10) eff = 10; if (eff > 100) eff = 100;
+		ui::row(ui_tr("display.mob_res"), ui_tr("display.mob_res_help"), note_int("mob_res_pct", eff));
+		static float sv = -1.0f; static int committed = -1; static bool active;
+		if (sv < 0.0f || (!active && eff != committed)) { sv = (float)eff; committed = eff; }
+		ImGui::SetNextItemWidth(-FLT_MIN);
+		if (ui::slider_float("##mob_res_pct", &sv, 10.0f, 100.0f, "%.0f%%")) {
+			int nl = (int)std::lround(sv / 5.0f) * 5; if (nl < 10) nl = 10; if (nl > 100) nl = 100;
+			if (nl != committed) { committed = nl; settings_set_int("mob_res_pct", nl); settings_set_int("mob_low", nl < 100 ? 1 : 0); save_settings(); }
+		}
+		active = ImGui::IsItemActive();
+		if (ImGui::IsItemDeactivatedAfterEdit() || ui::edit_done()) { sv = (float)committed; active = false; }
+	}
 	{ /* Senran v116: sub-1x 3D layer (UI/HUD/text stays 1x) */
 		ui::row(ui_tr("display.sub3d"), ui_tr("display.sub3d_help"), note_int("sub3d_scale", settings_int("sub3d_scale", 0)));
 		char t0[48], t1[48], t2[48];
@@ -1000,23 +1052,60 @@ static void page_display(void) {
 	}
 	ui::rows_end();
 }
+/* FPS: satu-satunya baris frame rate, di Performa dekat Framegen
+ * (tidak diduplikat di tab Permainan). Berlaku langsung. */
+static void fps_row(void) {
+	prefs_load();
+	ui::row(ui_tr("game.fps"), ui_tr("game.fps_help"), note_flt("frame_rate", P.fr));
+	{	/* only the rates this game's pack allows (RECOMP_FRAME_RATES; frame_rates.h), the one it runs at selected */
+		/* five distinct labels/ids, one per rate value: the old all[3]
+		 * mapping (>=60 -> "Native 60##fr") made 60/90/120 share one
+		 * visible label and one ImGui id, so 90/120 could not be told
+		 * apart or picked reliably (screenshot 2026-12-22) */
+		static const char *const all[5] = {"30##fr30", "Native45##fr45", "Native60##fr60", "90exp##fr90", "120exp##fr120"};
+		int l[5], n = fr_list(display_frame_rates_allowed(), l), cur = fr_effective(P.fr, display_frame_rates_allowed()), v = 0;
+		const char *names[5]; for (int i = 0; i < n; i++) { names[i] = all[l[i] >= 120 ? 4 : l[i] >= 90 ? 3 : l[i] >= 60 ? 2 : l[i] >= 45 ? 1 : 0]; if (l[i] == cur) v = i; }
+		if (ui::segmented(names, n, &v)) set_frame_rate(l[v]);
+		{   /* Senran v82: requested vs effective, so movie fallback is never mistaken for native 60 */
+			DisplayNativeStats ns{}; display_native_stats(&ns);
+			char b[192];
+			if (ns.requested >= 45)
+				std::snprintf(b, sizeof b, ui_tr(ns.fallback == 1 ? "game.native60_movie" : "game.native60_status"),
+				              ns.effective, (double)ns.guest_fps, (double)ns.dt_ms, (double)ns.edges);
+			else std::snprintf(b, sizeof b, "%s", ui_tr("game.native60_off"));
+			ImGui::PushTextWrapPos(0.0f); ImGui::TextDisabled("%s", b); ImGui::PopTextWrapPos();
+		}
+		if (cur >= 90) {   /* experimental 90/120: app requests that display mode; panel Hz caps unique frames shown */
+			int fg_b = 0, fg_m = 0, fg_t = 0; float panel_hz = 60.0f;
+			window_framegen_info(&fg_b, &fg_m, &fg_t, &panel_hz);
+			char e[224]; std::snprintf(e, sizeof e, ui_tr("game.fps_exp_panel"), cur, cur, (double)panel_hz);
+			ImGui::PushTextWrapPos(0.0f); ImGui::TextDisabled("%s", e); ImGui::PopTextWrapPos();
+		}
+		/* a pack's RECOMP_FRAME_RATES_FAST: the rates still offered, with a hint that the game runs faster at them (owner 2026-11-18) */
+		char w[32]; if (fr_fast_words(display_frame_rates_fast(), ui_tr("common.and"), w, sizeof w)) {
+			char h[160]; std::snprintf(h, sizeof h, ui_tr("game.fps_fast"), w);
+			ImGui::PushTextWrapPos(0.0f); ImGui::TextColored(ui::warn, "%s", h); ImGui::PopTextWrapPos();
+		} }
+}
+
 static void page_performance(void) {
 	section_label(ui_tr("sec.perf_hud"));
 	if (!ui::rows_begin("perf")) return;
 	/* (Senran v12) the HUD's own controls replace the Off/FPS/All segmented (which desynced the
 	 * master): every change saves at once and the live preview (build_ui) shows it in this frame */
-	if (group_open("hud", "HUD")) {
+	if (group_open("hud", ui_tr("sec.perf_hud"))) {
 	ui::row(ui_tr("perf.hud_display"), ui_tr("perf.hud_display_help"), note_int("hud_display", hud_display_on() ? 1 : 0));
 	{ bool on = hud_display_on(); if (ui::toggle("hud_display", &on)) set_hud_display(on); }
 	ui::row(ui_tr("perf.hud_show"), ui_tr("perf.hud_show_help"));
 	{	static const struct { const char *key, *label; } items[7] = {
 			{"hud_cpu", "CPU"}, {"hud_gpu", "GPU"}, {"hud_power", nullptr}, {"hud_fps", "FPS"},
-			{"hud_graph", nullptr}, {"hud_ram", "RAM"}, {"hud_tmp", "TMP"}};
+			{"hud_graph", nullptr}, {"hud_ram", "RAM"}, {"hud_tmp", nullptr}};
 		const float sp = ImGui::GetStyle().ItemSpacing.x, avail = ImGui::GetContentRegionAvail().x;
 		float line_x = 0.0f;
 		for (int i = 0; i < 7; i++) {
 			const char *label = items[i].label ? items[i].label
-				: ui_tr(!std::strcmp(items[i].key, "hud_power") ? "perf.hud_power" : "perf.hud_graph");
+				: ui_tr(!std::strcmp(items[i].key, "hud_power") ? "perf.hud_power"
+					: !std::strcmp(items[i].key, "hud_tmp") ? "perf.hud_tmp" : "perf.hud_graph");
 			char id[64]; std::snprintf(id, sizeof id, "%s##%s", label, items[i].key);
 			const float w = ui::checkbox_plate_width(id) + sp;   /* v114: exact plate width, wrap before overlap */
 			if (i && line_x + w <= avail) { ImGui::SameLine(); line_x += w; }
@@ -1037,35 +1126,50 @@ static void page_performance(void) {
 		} }
 	} /* grup HUD */
 	ui::rows_end();
-	section_label(ui_tr("sec.perf_framegen"));
+	section_label(ui_tr("nav.performance"));
 	if (!ui::rows_begin("perf-framegen")) return;
-	if (group_open("perf_advanced", "Performa lanjutan")) {
-	sharpness_row("##sharp_perf");
-	framegen_row("framegen_perf");   /* (Senran v13) shared with the Display page */
-	ui::row(ui_tr("perf.log"), ui_tr("perf.log_help"));
-	{	bool on = metrics_perflog_on() != 0;
-		if (ui::toggle("perflog", &on)) { metrics_perflog_set(on); settings_set_int("perf_log", on ? 1 : 0); settings_save(); }
-		char f[96]; if (on && metrics_perflog_path(f, sizeof f)) { ImGui::PushStyleColor(ImGuiCol_Text, ui::muted); ImGui::TextWrapped(ui_tr("perf.log_writing"), f); ImGui::PopStyleColor(); } }
-	/* v146: Cache mapped + anggaran cache texture di Performa lanjutan
-	 * in-game (launcher tetap, key/nilai tersimpan sama) */
-	ui::row("Cache mapped", nullptr, note_int("mapped_cache", settings_int("mapped_cache", mapped_cache_default())));
-	{ bool on = settings_int("mapped_cache", mapped_cache_default()) != 0;
+	fps_row();   /* FPS dekat Framegen, satu-satunya */
+	framegen_row("framegen_perf");
+	/* Mode performa: default MATI (fresh/reset/tidak ada nilai tersimpan).
+	 * Menyalakan minta konfirmasi panas/baterai dulu; Batal tetap mati
+	 * dan tidak menyimpan apa pun. Nilai tersimpan dihormati. */
+	ui::row(ui_tr("perf.freq_test"), ui_tr("perf.freq_test_help"), note_int("freq_test", settings_int("freq_test", 0), ui_tr("mark.after_restart")));
+	{ bool on = settings_int("freq_test", 0) != 0;
+	  if (ui::toggle("freq_test", &on)) {
+		if (on) g_perf_ask = true;   /* belum disimpan sampai dikonfirmasi */
+		else { settings_set_int("freq_test", 0); save_settings(); restart_ask(); } } }
+	/* ADPF: auto ON di Android 12+ (vc217); toggle ini tetap bisa OFF
+	 * (adpf=0 tersimpan menang, display.c gate membaca nilai yang sama).
+	 * Berlaku restart/Main berikutnya. */
+	ui::row(ui_tr("perf.adpf"), ui_tr("perf.adpf_help"), note_int("adpf", settings_int("adpf", 1), ui_tr("mark.after_restart")));
+	{ bool on = settings_int("adpf", 1) != 0;
+	  if (ui::toggle("adpf", &on)) { settings_set_int("adpf", on ? 1 : 0); save_settings(); restart_ask(); } }
+	/* Cache mapped: default NYALA di semua HP; pilihan tersimpan menang. Live. */
+	ui::row(ui_tr("display.mapped_cache"), ui_tr("display.mapped_cache_help"), note_int("mapped_cache", settings_int("mapped_cache", 1)));
+	{ bool on = settings_int("mapped_cache", 1) != 0;
 	  if (ui::toggle("mapped_cache", &on)) { settings_set_int("mapped_cache", on ? 1 : 0); save_settings();
-		fprintf(stderr, "settings: mapped_cache=%d (v146 in-game live)\n", on); } }
-	ui::row("Anggaran cache texture", nullptr, note_int("texture_budget_mb", settings_int("texture_budget_mb", 512)));
+		fprintf(stderr, "settings: mapped_cache=%d (in-game live)\n", on); } }
+	ui::row(ui_tr("display.texture_budget"), ui_tr("display.texture_budget_help"), note_int("texture_budget_mb", settings_int("texture_budget_mb", 256), ui_tr("mark.after_restart")));   /* default 256 semua perangkat; tersimpan menang */
 	{ static const int budgets[6] = {160, 224, 256, 320, 384, 512};
 	  char t0[16],t1[16],t2[16],t3[16],t4[16],t5[16];
 	  const char *names[6] = {tr_suf("160 MB","##txb",t0,sizeof t0),tr_suf("224 MB","##txb",t1,sizeof t1),
 		tr_suf("256 MB","##txb",t2,sizeof t2),tr_suf("320 MB","##txb",t3,sizeof t3),
 		tr_suf("384 MB","##txb",t4,sizeof t4),tr_suf("512 MB","##txb",t5,sizeof t5)};
-	  int cur = settings_int("texture_budget_mb", 512), v = 5;   /* v156: default 512 = indeks terakhir budgets[] */
+	  int cur = settings_int("texture_budget_mb", 256), v = 2;   /* indeks default 256 di budgets[]; nilai tersimpan di luar daftar jatuh ke 256, bukan 512 */
 	  for (int i = 0; i < 6; i++) if (budgets[i] == cur) v = i;
 	  if (ui::segmented(names, 6, &v)) { settings_set_int("texture_budget_mb", budgets[v]); save_settings();
-		fprintf(stderr, "settings: texture_budget_mb=%d (v156 in-game)\n", budgets[v]); } }
-	ui::row(ui_tr("perf.diag_hitch"), ui_tr("perf.diag_hitch_help"), note_int("diag_hitch", settings_int("diag_hitch", 0)));
+		fprintf(stderr, "settings: texture_budget_mb=%d (in-game)\n", budgets[v]); restart_ask(); } }
+	/* Diagnosis: satu grup saja, isinya log performa + log frame lambat. */
+	if (group_open("diagnosis", ui_tr("sec.diagnosis"))) {
+	ui::row(ui_tr("perf.log"), ui_tr("perf.log_help"));
+	{	bool on = metrics_perflog_on() != 0;
+		if (ui::toggle("perflog", &on)) { metrics_perflog_set(on); settings_set_int("perf_log", on ? 1 : 0); settings_save(); }
+		char f[96]; if (on && metrics_perflog_path(f, sizeof f)) { ImGui::PushStyleColor(ImGuiCol_Text, ui::muted); ImGui::TextWrapped(ui_tr("perf.log_writing"), f); ImGui::PopStyleColor(); } }
+	/* Log frame lambat: default MATI. */
+	ui::row(ui_tr("perf.diag_hitch"), ui_tr("perf.diag_hitch_help"), note_int("diag_hitch", settings_int("diag_hitch", 0), ui_tr("mark.after_restart")));
 	{ bool on = settings_int("diag_hitch", 0) != 0;
-	  if (ui::toggle("diag_hitch", &on)) { settings_set_int("diag_hitch", on ? 1 : 0); save_settings(); } }
-	} /* grup performa lanjutan */
+	  if (ui::toggle("diag_hitch", &on)) { settings_set_int("diag_hitch", on ? 1 : 0); save_settings(); restart_ask(); } }
+	} /* grup Diagnosis */
 	ui::rows_end();
 }
 
@@ -1204,6 +1308,16 @@ static bool mods_update_on() {
 	snprintf(p, sizeof p, "%s/repatch/00-update.off", root);
 	return stat(p, &st) != 0;
 }
+static bool mods_name_has_yoruichi(const std::string &s) {
+	const char *needle = "yoruichi";
+	for (size_t i = 0; i + 8 <= s.size(); i++) {
+		size_t k = 0;
+		while (k < 8 && tolower((unsigned char)s[i + k]) == needle[k])
+			k++;
+		if (k == 8) return true;
+	}
+	return false;
+}
 static void mods_set_on(const ModRow &m, bool on) {
 	const char *root = getenv("RECOMP_FS") ? getenv("RECOMP_FS") : "fs";
 	char p[1200]; snprintf(p, sizeof p, "%s/repatch/%s.off", root, m.folder.c_str());
@@ -1212,6 +1326,33 @@ static void mods_set_on(const ModRow &m, bool on) {
 	else { FILE *f = fopen(p, "wb"); ok = f != nullptr; if (f) fclose(f); }
 	fprintf(stderr, "mods ui: \"%s\" -> %s (.off %s%s; applies at next mission load / file re-read)\n",
 	        m.folder.c_str(), on ? "ON" : "OFF", on ? "removed" : "written", ok ? "" : ", FAILED");
+	/* Gate Frantic/oren Yoruichi latch per proses: toggle OFF
+	 * berlaku load berikutnya tanpa restart, jadi bersihkan
+	 * latch sekarang kecuali mod Yoruichi lain masih ON (serve
+	 * pemenang berikutnya menyalakan lagi lewat gate_note).
+	 * Tanpa ini Ryofu stock tetap Frantic + gate oren basi. */
+	if (!on && ok && (mods_name_has_yoruichi(m.folder) ||
+	                  mods_name_has_yoruichi(m.label))) {
+		bool other_on = false;
+		char dir[1024]; snprintf(dir, sizeof dir, "%s/repatch", root);
+		if (DIR *d = opendir(dir)) {
+			while (dirent *e = readdir(d)) {
+				const char *n = e->d_name;
+				if (n[0] == '.' || !strcmp(n, m.folder.c_str()) ||
+				    !mods_name_has_yoruichi(n))
+					continue;
+				char q[1200], off[1200]; struct stat st;
+				snprintf(q, sizeof q, "%s/%s", dir, n);
+				snprintf(off, sizeof off, "%s/%s.off", dir, n);
+				if (!stat(q, &st) && S_ISDIR(st.st_mode) &&
+				    stat(off, &st) != 0)
+					other_on = true;
+			}
+			closedir(d);
+		}
+		if (!other_on)
+			repatch_yoruichi_gate_clear("toggle mod Yoruichi OFF in-game");
+	}
 }
 static bool mods_update_present() {
 	const char *root = getenv("RECOMP_FS") ? getenv("RECOMP_FS") : "fs";
@@ -1325,12 +1466,17 @@ static bool g_fb_mode_ui;   /* v150: UI mode Free Battle sendiri, bukan halaman 
  * custom rect font atlas seperti skin/touch icons -- tidak ada aset game
  * di APK. Sumber mengikuti serve game: mod ON pertama yang punya file itu
  * (mis. Miyabi mengganti ikon pl01), selain itu base Chunk; 00-update
- * dilewati (Ui/ base-coherent v169). Sidik sumber dicek 2 dtk sekali saat
- * panel terbuka; toggle/ganti mod memuat ulang (maks 4x per proses, rect
+ * dilewati (Ui/ base-coherent v169) kecuali supplement sel Sonsaku
+ * pl30/Ryofu pl31/Kan'u pl32 saja bila siap (chr_icon base/mod
+ * pl30/pl31/pl32 placeholder transparan, ikon asli hanya di
+ * patch; Daidoji/Rin/Ayame/Ayane/Naraku/Kagura sudah asli di
+ * base). Sidik sumber
+ * dicek 2 dtk sekali saat panel terbuka; toggle/ganti mod memuat ulang
+ * (maks 4x per proses, rect
  * lama tertinggal di atlas). Gagal semua = inisial dalam lingkaran, layout
  * sama persis, panel tidak bergeser. */
 static ImFontAtlasRectId g_fb_avatar_rect = ImFontAtlasRectId_Invalid;
-static unsigned g_fb_avatar_mask;
+static uint64_t g_fb_avatar_mask;
 static float g_fb_avatar_box[FB_CHAR_N][4];
 static unsigned g_fb_avatar_key;
 static int g_fb_avatar_state;   /* 0 belum, 1 ok, 2 gagal (coba lagi berkala) */
@@ -1371,16 +1517,21 @@ static void fb_avatar_ensure(void) {
 	if (g_fb_avatar_state == 1) g_fb_avatar_reloads++;
 	g_fb_avatar_state = 1;
 	g_fb_avatar_key = key;
-	int filled = 0;
-	for (int i = 0; i < FB_CHAR_N; i++) if (at.loaded_mask & (1u << i)) filled++;
-	fprintf(stderr, "freebattle avatar: %d/%d ikon karakter dimuat dari %s Ui/chr_icon.cat (runtime data pengguna, reload %d)\n",
-	        filled, 26, at.source   /* roster 0..24+Sayuri27 v171 */, g_fb_avatar_reloads);
+	int filled = 0, roster = 0;
+	for (int i = 0; i < FB_CHAR_N; i++) {
+		if (at.loaded_mask & (1ull << i)) filled++;
+		if (fb_char_ok(i)) roster++;
+	}
+	fprintf(stderr, "freebattle avatar: %d/%d ikon karakter dimuat dari %s Ui/chr_icon.cat mask=%llx (runtime data pengguna, reload %d)\n",
+	        filled, roster, at.source,
+	        (unsigned long long)at.loaded_mask, g_fb_avatar_reloads);
 }
 /* gambar avatar id memenuhi slot (bbox alpha, aspek utuh, tengah);
  * false = tidak ada ikon, pemanggil menggambar inisial. */
 static bool fb_avatar_draw(ImDrawList *dl, int id, ImVec2 slot, float slot_w, float slot_h) {
 	if (g_fb_avatar_rect == ImFontAtlasRectId_Invalid
-	    || !(g_fb_avatar_mask & (1u << id))) return false;
+	    || id < 0 || id >= FB_CHAR_N
+	    || !(g_fb_avatar_mask & (1ull << id))) return false;
 	ImFontAtlas *atlas = ImGui::GetIO().Fonts;
 	ImFontAtlasRect r;
 	if (!atlas->GetCustomRect(g_fb_avatar_rect, &r)) return false;
@@ -1646,14 +1797,18 @@ static void freebattle_rows(void) {
 		const float avatar_w = em * 1.85f;
 		int vis = 0;
 		for (int i = 0; i < FB_CHAR_N; i++) {
-			if (!fb_char_names[i]) continue;   /* pl25/26 ditahan v171 */
+			if (!fb_char_names[i]) continue;
+			/* vc211 ubin ikut ready-mask: DLC belum siap
+			 * tampil redup + label "belum siap", klik
+			 * diabaikan (bukan teks siap statis). */
+			const bool ready = fb_char_ok(i);
 			if (vis++ % 5) ImGui::SameLine();
 			char label[64]; snprintf(label, sizeof label, "##%s%d", id, i);
 			/* v140: capture selection BEFORE the click mutates *v; re-testing
 			 * *v == i after the click popped a colour never pushed when a
 			 * new character was picked (ImGui assertion, force close on
 			 * Nelliel's phone, log t820-v139-0128 session.prev). */
-			const bool sel = *v == i;
+			const bool sel = *v == i && ready;
 			if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.85f, 0.62f, 0.10f, 1.0f));
 			const bool clicked = ImGui::Button(label, ImVec2(bw, bh));
 			if (sel) ImGui::PopStyleColor();
@@ -1683,14 +1838,28 @@ static void freebattle_rows(void) {
 			ImGui::PushFont(nullptr, fs);
 			const ImVec2 ts = ImGui::CalcTextSize(fb_char_names[i]);
 			dl->AddText(ImGui::GetFont(), fs,
-			            ImVec2(name_x, p0.y + (bh - ts.y) * 0.5f),
-			            ui::u32(sel ? ui::accent_ink : ui::text),
+			            ImVec2(name_x, ready
+			                   ? p0.y + (bh - ts.y) * 0.5f
+			                   : p0.y + bh * 0.5f - ts.y),
+			            ui::u32(sel ? ui::accent_ink : ui::text,
+			                    ready ? 1.0f : 0.45f),
 			            fb_char_names[i]);
 			ImGui::PopFont();
+			if (!ready) {
+				const float sfs = em * 0.62f;
+				dl->AddRectFilled(p0, p1,
+				                  ui::u32(ui::bg, 0.45f),
+				                  ImGui::GetStyle().FrameRounding);
+				dl->AddText(ImGui::GetFont(), sfs,
+				            ImVec2(name_x,
+				                   p0.y + bh * 0.5f + em * 0.08f),
+				            ui::u32(ui::text, 0.75f),
+				            "belum siap");
+			}
 			if (sel)
 				dl->AddRect(p0, p1, ui::u32(ui::accent_hi),
 				            ImGui::GetStyle().FrameRounding, 0, em * 0.09f);
-			if (clicked) { *v = i; changed = true; }
+			if (clicked && ready) { *v = i; changed = true; }
 		}
 		return changed;
 	};
@@ -1943,60 +2112,41 @@ static void build_freebattle_mode(void) {
  * load berlaku Main/restart berikutnya supaya game membaca save dari awal). */
 static void savestate_rows(void) {
 	static char status[256] = "";
-	ui::row("SAVE STATE", "Slot snapshot save game. Simpan menyalin savedata0 ke slot; Muat mengembalikan slot ke savedata0 dan berlaku saat Main berikutnya (restart game). Bukan save state RAM di tengah battle.");
+	ui::row(ui_tr("game.savestate"), ui_tr("game.savestate_help"));
 	for (int slot = 1; slot <= 3; slot++) {
 		char label[64]; snprintf(label, sizeof label, "Slot %d", slot);
 		ui::row(label, nullptr);
-		char bl[64]; snprintf(bl, sizeof bl, "Simpan##ss%d", slot);
+		char bl[64]; snprintf(bl, sizeof bl, "%s##ss%d", ui_tr("game.savestate_save"), slot);
 		if (ImGui::Button(bl)) {
 			char src[1200], dst[1200], err[256] = "";
 			snprintf(src, sizeof src, "%s/savedata0", fb_fs_root());
 			snprintf(dst, sizeof dst, "%s/savestate/slot%d", fb_fs_root(), slot);
 			fb_delete_tree(dst);
-			if (fb_copy_tree(src, dst, err, sizeof err)) snprintf(status, sizeof status, "Save state gagal: %s", err);
-			else { snprintf(status, sizeof status, "Save state slot %d tersimpan.", slot); fprintf(stderr, "savestate: saved slot %d\n", slot); }
+			if (fb_copy_tree(src, dst, err, sizeof err)) snprintf(status, sizeof status, ui_tr("game.savestate_failed"), err);
+			else { snprintf(status, sizeof status, ui_tr("game.savestate_saved"), slot); fprintf(stderr, "savestate: saved slot %d\n", slot); }
 		}
 		ImGui::SameLine();
-		snprintf(bl, sizeof bl, "Muat##ss%d", slot);
+		snprintf(bl, sizeof bl, "%s##ss%d", ui_tr("game.savestate_load"), slot);
 		if (ImGui::Button(bl)) {
 			char src[1200], dst[1200], err[256] = "";
 			snprintf(src, sizeof src, "%s/savestate/slot%d", fb_fs_root(), slot);
 			snprintf(dst, sizeof dst, "%s/savedata0", fb_fs_root());
 			struct stat st;
-			if (stat(src, &st) || !S_ISDIR(st.st_mode)) snprintf(status, sizeof status, "Slot %d kosong.", slot);
-			else if (fb_copy_tree(src, dst, err, sizeof err)) snprintf(status, sizeof status, "Muat save state gagal: %s", err);
-			else { snprintf(status, sizeof status, "Slot %d dimuat. Keluar lalu Main lagi supaya terbaca.", slot); fprintf(stderr, "savestate: loaded slot %d (applies next Play)\n", slot); }
+			if (stat(src, &st) || !S_ISDIR(st.st_mode)) snprintf(status, sizeof status, ui_tr("game.savestate_empty"), slot);
+			else if (fb_copy_tree(src, dst, err, sizeof err)) snprintf(status, sizeof status, ui_tr("game.savestate_failed"), err);
+			else { snprintf(status, sizeof status, ui_tr("game.savestate_loaded"), slot); fprintf(stderr, "savestate: loaded slot %d (applies next Play)\n", slot); restart_ask(); }
 		}
 	}
 	if (status[0]) { ImGui::PushTextWrapPos(0.0f); ImGui::TextWrapped("%s", status); ImGui::PopTextWrapPos(); }
 }
 extern "C" int cheats_count(void); extern "C" void cheats_get(int i, char *name, int nn, char *note, int nnote, int *is_on); extern "C" void cheats_set(int i, int is_on);   /* (CHEAT-01: cheats.c) */
+static void game_general_rows(void);   /* v194: bahasa menu + info/reset, di akhir tab Game (tab Bantuan dihapus) */
 static void page_game(void) {
 	prefs_load();
 	section_label(ui_tr("sec.game_play"));
 	if (!ui::rows_begin("game")) return;
 	freebattle_rows();   /* Free Battle in-game (v146: hanya dari setting Game, bukan Nirkabel Lokal) */
 	savestate_rows();   /* v129 save state slot */
-	ui::row(ui_tr("game.fps"), ui_tr("game.fps_help"), note_flt("frame_rate", P.fr));
-	{	/* only the rates this game's pack allows (RECOMP_FRAME_RATES; frame_rates.h), the one it runs at selected */
-		static const char *const all[4] = {"30##fr", "Native 45##fr", "Native 60##fr", "120##fr"};
-		int l[4], n = fr_list(display_frame_rates_allowed(), l), cur = fr_effective(P.fr, display_frame_rates_allowed()), v = 0;
-		const char *names[4]; for (int i = 0; i < n; i++) { names[i] = all[l[i] >= 120 ? 3 : l[i] >= 60 ? 2 : l[i] >= 45 ? 1 : 0]; if (l[i] == cur) v = i; }
-		if (ui::segmented(names, n, &v)) set_frame_rate(l[v]);
-		{   /* Senran v82: requested vs effective, so movie fallback is never mistaken for native 60 */
-			DisplayNativeStats ns{}; display_native_stats(&ns);
-			char b[192];
-			if (ns.requested >= 45)
-				std::snprintf(b, sizeof b, ui_tr(ns.fallback == 1 ? "game.native60_movie" : "game.native60_status"),
-				              ns.effective, (double)ns.guest_fps, (double)ns.dt_ms, (double)ns.edges);
-			else std::snprintf(b, sizeof b, "%s", ui_tr("game.native60_off"));
-			ImGui::PushTextWrapPos(0.0f); ImGui::TextDisabled("%s", b); ImGui::PopTextWrapPos();
-		}
-		/* a pack's RECOMP_FRAME_RATES_FAST: the rates still offered, with a hint that the game runs faster at them (owner 2026-11-18) */
-		char w[32]; if (fr_fast_words(display_frame_rates_fast(), ui_tr("common.and"), w, sizeof w)) {
-			char h[160]; std::snprintf(h, sizeof h, ui_tr("game.fps_fast"), w);
-			ImGui::PushTextWrapPos(0.0f); ImGui::TextColored(ui::warn, "%s", h); ImGui::PopTextWrapPos();
-		} }
 	{	/* (GAME-LANG) the Vita system language games see (game_lang.h; apputil.c reads it once, at the game's start) */
 		char cur[16]; settings_str("game_lang", "auto", cur, sizeof cur);
 		ui::row(ui_tr("game.lang"), ui_tr("game.lang_help"), note_s("game_lang", ui_tr("mark.after_restart")));
@@ -2007,7 +2157,7 @@ static void page_game(void) {
 			snprintf(labels[i + 1], sizeof labels[i + 1], "%s##gl", game_langs[i].name); names[i + 1] = labels[i + 1];
 			if (!strcmp(cur, game_langs[i].key)) v = i + 1;
 		}
-		if (ui::segmented(names, GAME_LANG_N + 1, &v)) { settings_set_str("game_lang", v ? game_langs[v - 1].key : "auto"); save_settings(); }
+		if (ui::segmented(names, GAME_LANG_N + 1, &v)) { settings_set_str("game_lang", v ? game_langs[v - 1].key : "auto"); save_settings(); restart_ask(); }
 	}
 	if (game_option("fov")) {
 		ui::row(ui_tr("game.fov"), ui_tr("game.fov_help"));
@@ -2036,12 +2186,12 @@ static void page_game(void) {
 			const char *names[3] = {tr_suf(ui_tr("game.layout_ask"), "##cl", t0, sizeof t0), tr_suf(ui_tr("common.std"), "##cl", t1, sizeof t1),
 			                        tr_suf("PS TV", "##cl", t2, sizeof t2)};
 			int v = settings_int("controller_layout", 0); if (v < 0 || v > 2) v = 0;   /* (the setting's values: 0 ask, 1 standard (touch), 2 PS TV) */
-			if (ui::segmented(names, 3, &v)) { settings_set_int("controller_layout", v); save_settings(); } }
+			if (ui::segmented(names, 3, &v)) { settings_set_int("controller_layout", v); save_settings(); restart_ask(); } }
 	}
 	if (game_option("online")) {
 		ui::row(ui_tr("game.online"), ui_tr("game.online_help"), note_int("online", settings_int("online", 1), ui_tr("mark.after_restart")));
 		if (net_online_needs()) { char t[160]; snprintf(t, sizeof t, ui_tr("game.needs_update"), net_online_needs()); ImGui::TextWrapped("%s", t); }
-		else { bool on = settings_int("online", 1) != 0; if (ui::toggle("online", &on)) { settings_set_int("online", on ? 1 : 0); save_settings(); } }
+		else { bool on = settings_int("online", 1) != 0; if (ui::toggle("online", &on)) { settings_set_int("online", on ? 1 : 0); save_settings(); restart_ask(); } }
 		if (net_online()) {   /* how it stands (status.c), every half second */
 			static OnlineStatus st; static double at = -1; const double now = ImGui::GetTime();
 			if (at < 0 || now - at > 0.5) { online_status(&st); at = now; }
@@ -2066,12 +2216,12 @@ static void page_game(void) {
 			ImGui::SetNextItemWidth(-FLT_MIN); ImGui::InputText("##oid", oid, 11);
 			int ok = 1, n = (int)strlen(oid);
 			for (int i = 0; i < n; i++) if (!isalnum((unsigned char)oid[i]) && oid[i] != '-' && oid[i] != '_') ok = 0;
-			if (ImGui::IsItemDeactivatedAfterEdit() && ok) { settings_set_str("online_id", oid); save_settings(); }
+			if (ImGui::IsItemDeactivatedAfterEdit() && ok) { char old[32]; settings_str("online_id", "", old, sizeof old); if (strcmp(old, oid)) { settings_set_str("online_id", oid); save_settings(); restart_ask(); } }
 			if (!ok) { ImGui::PushStyleColor(ImGuiCol_Text, ui::muted); ImGui::TextUnformatted(ui_tr("game.name_invalid")); ImGui::PopStyleColor(); }
 		}
 		if (game_option("private_server")) {   /* (a game whose online needs its makers' servers) */
 			ui::row(ui_tr("game.private_server"), ui_tr("game.private_server_help"));
-			ImGui::SetNextItemWidth(-FLT_MIN); ImGui::InputText("##srv", srv, sizeof srv); if (ImGui::IsItemDeactivatedAfterEdit()) { settings_set_str("private_server", srv); save_settings(); }
+			ImGui::SetNextItemWidth(-FLT_MIN); ImGui::InputText("##srv", srv, sizeof srv); if (ImGui::IsItemDeactivatedAfterEdit()) { char old[128]; settings_str("private_server", "", old, sizeof old); if (strcmp(old, srv)) { settings_set_str("private_server", srv); save_settings(); restart_ask(); } }
 		}
 	}
 	{   /* v113: built-in PCSE00787 1.00 cheats (senran_cheats.h), default off, own-file keys */
@@ -2242,6 +2392,28 @@ static void page_game(void) {
 						}
 					}
 				}
+			{
+				static bool ryofu_open = false;
+				ui::row("    Ryofu", nullptr);
+				char rbtn[96];
+				snprintf(rbtn, sizeof rbtn, "%s##mods_char_ryofu",
+				         ui_tr(ryofu_open ? "game.mods_close" : "game.mods_open"));
+				if (ImGui::Button(rbtn)) ryofu_open = !ryofu_open;
+				if (ryofu_open) {
+					ui::row(ui_tr("game.mods_yoruichi_body"), ui_tr("game.mods_yoruichi_body_help"));
+					char t0[48], t1[48];
+					const char *names[2] = {
+						tr_suf("Ryofu", "##yoruichi_body", t0, sizeof t0),
+						tr_suf("Yoruichi", "##yoruichi_body", t1, sizeof t1)};
+					int v = settings_int("yoruichi_body", 1) ? 1 : 0;
+					if (ui::segmented(names, 2, &v)) {
+						settings_set_own("yoruichi_body", v ? "1" : "0");
+						save_settings();
+						fprintf(stderr, "mods ui: yoruichi_body=%s (saved; applies at next costume/mission load)\n",
+						        v ? "Yoruichi" : "Ryofu");
+					}
+				}
+			}
 			}
 			if (mods_update_present()) {
 				ui::row(ui_tr("game.mods_update"), nullptr);
@@ -2256,20 +2428,21 @@ static void page_game(void) {
 	ui::row(ui_tr("game.volume"), ui_tr("game.volume_help"), note_flt("volume", P.vol));
 	{ float pct = P.vol * 100.0f; ImGui::SetNextItemWidth(-FLT_MIN); if (ui::slider_float("##vol", &pct, 0.0f, 100.0f, "%.0f%%")) set_volume(pct / 100.0f); }
 	ui::row(ui_tr("game.audio_backend"), ui_tr("game.audio_backend_help"),
-		note_int("audio_backend", settings_int("audio_backend", 1), ui_tr("mark.after_restart")));
+		note_int("audio_backend", settings_int("audio_backend", 0), ui_tr("mark.after_restart")));
 	{ char t0[32], t1[32];
 		const char *names[2] = {tr_suf("SDL", "##ab", t0, sizeof t0), tr_suf("Cubeb", "##ab", t1, sizeof t1)};
-		int v = settings_int("audio_backend", 1) ? 1 : 0;
-		if (ui::segmented(names, 2, &v)) { settings_set_int("audio_backend", v); save_settings(); } }
+		int v = settings_int("audio_backend", 0) ? 1 : 0;
+		if (ui::segmented(names, 2, &v)) { settings_set_int("audio_backend", v); save_settings(); restart_ask(); } }
 	ui::row(ui_tr("game.audio_latency"), ui_tr("game.audio_latency_help"),
-		note_int("audio_latency", settings_int("audio_latency", 1), ui_tr("mark.after_restart")));
+		note_int("audio_latency", settings_int("audio_latency", 0), ui_tr("mark.after_restart")));
 	{ char t0[48], t1[48], t2[48];
 		const char *names[3] = {tr_suf(ui_tr("game.audio_latency_low"), "##al", t0, sizeof t0),
 		                        tr_suf(ui_tr("game.audio_latency_balanced"), "##al", t1, sizeof t1),
 		                        tr_suf(ui_tr("game.audio_latency_stable"), "##al", t2, sizeof t2)};
-		int v = settings_int("audio_latency", 1); if (v < 0) v = 0; if (v > 2) v = 2;
-		if (ui::segmented(names, 3, &v)) { settings_set_int("audio_latency", v); save_settings(); } }
+		int v = settings_int("audio_latency", 0); if (v < 0) v = 0; if (v > 2) v = 2;
+		if (ui::segmented(names, 3, &v)) { settings_set_int("audio_latency", v); save_settings(); restart_ask(); } }
 	ui::rows_end();
+	game_general_rows();   /* v194: bahasa menu, salin info/log, reset -- relokasi dari tab Bantuan yang dihapus */
 }
 extern "C" int camera_light(void); extern "C" void camera_light_set(int on);
 static void section_label(const char *s) {   /* v109: red banner plate like the mockup's section ribbon */
@@ -2278,13 +2451,11 @@ static void section_label(const char *s) {   /* v109: red banner plate like the 
 	const ImVec2 p = ImGui::GetCursorScreenPos(), ts = ImGui::CalcTextSize(s);
 	ImDrawList *dl = ImGui::GetWindowDrawList();
 	/* v111: text inset clear of the banner's baked border/ribbon tip */
-	const ImVec2 b0(p.x, p.y), b1(p.x + ts.x + em * 1.9f, p.y + ts.y + em * 0.62f);
-	if (!ui::plate_draw(dl, ui::PLATE_BANNER, b0, b1)) {
-		dl->AddRectFilled(b0, ImVec2(b1.x - em * 0.45f, b1.y), ui::u32(ui::plate_red), em * 0.18f);
-		dl->AddRect(b0, ImVec2(b1.x - em * 0.45f, b1.y), ui::u32(ui::accent, 0.8f), em * 0.18f, 0, 1.5f);
-		dl->AddTriangleFilled(ImVec2(b1.x - em * 0.45f, b0.y), ImVec2(b1.x, (b0.y + b1.y) * 0.5f), ImVec2(b1.x - em * 0.45f, b1.y), ui::u32(ui::plate_red));
-	}
-	dl->AddText(ImVec2(b0.x + em * 0.75f, (b0.y + b1.y - ts.y) * 0.5f), IM_COL32(255, 237, 194, 255), s);
+	const ImVec2 b0(p.x, p.y), b1(p.x + ts.x + em * 1.1f, p.y + ts.y + em * 0.55f);
+	/* v195: pill grup flat merah Senran seperti "Picture & screen" gambar */
+	dl->AddRectFilled(b0, b1, ui::u32(ui::plate_red), em * 0.28f);
+	dl->AddRect(b0, b1, ui::u32(ui::accent, 0.45f), em * 0.28f, 0, 1.0f);
+	dl->AddText(ImVec2(b0.x + em * 0.55f, (b0.y + b1.y - ts.y) * 0.5f), IM_COL32(255, 237, 194, 255), s);
 	ImGui::Dummy(ImVec2(b1.x - b0.x, b1.y - b0.y));
 }
 #ifndef __ANDROID__
@@ -2349,6 +2520,8 @@ static void osb_rows(void) {
 	ui::row(ui_tr("ctrl.osb_alpha"), ui_tr("ctrl.osb_alpha_help"), note_flt("osb_alpha", settings_float("osb_alpha", 0.5)));
 	{ static float pct = -1; static int epoch; if (pct < 0 || epoch != g_prefs_epoch) { { char av[32]; pct = osb_alpha_parse(settings_str("osb_alpha", "0.5", av, sizeof av)) * 100.0f; } epoch = g_prefs_epoch; } ImGui::SetNextItemWidth(-FLT_MIN);
 	  if (ui::slider_float("##osba", &pct, 5.0f, 100.0f, "%.0f%%")) { settings_set_float("osb_alpha", pct / 100.0f); save_settings(); } }
+	ui::row(ui_tr("ctrl.osb_labels"), ui_tr("ctrl.osb_labels_help"), note_int("osb_labels", settings_int("osb_labels", 1)));
+	{ bool lb = settings_int("osb_labels", 1) != 0; if (ui::toggle("osblabels", &lb)) { settings_set_int("osb_labels", lb ? 1 : 0); save_settings(); } }
 	ui::row(ui_tr("ctrl.osb_touch_mode"), ui_tr("ctrl.osb_touch_mode_help"), note_s("osb_touch_mode"));
 	{ char t0[48], t1[48], t2[48], cur[16];
 		const char *names[3] = {tr_suf(ui_tr("ctrl.osb_mode_emulator"), "##osbm", t0, sizeof t0), tr_suf(ui_tr("ctrl.osb_mode_macro"), "##osbm", t1, sizeof t1), tr_suf(ui_tr("ctrl.osb_mode_mobile"), "##osbm", t2, sizeof t2)};
@@ -2364,12 +2537,22 @@ static void osb_rows(void) {
 		const int preset = mode == OSB_TOUCH_MACRO ? OSB_LAYOUT_MACRO : mode == OSB_TOUCH_MOBILE ? OSB_LAYOUT_MOBILE : osb_layout_preset_parse(settings_str("osb_layout_preset", "standard", cur, sizeof cur));
 		OsbLayout L; osb_layout_ex(&L, 2400, 1080, 1.0f, 1, preset);
 		window_osb_apply_custom(&L, 2400, 1080, mode);   /* v44: active macro slots join the selector, labels as drawn */
-		static int sel = OSB_SQUARE; if (sel < 0 || sel >= OSB_N || L.c[sel].w <= 0) { sel = 0; while (sel < OSB_N && L.c[sel].w <= 0) sel++; }
+		auto selectable = [&](int i) { return i >= 0 && i < OSB_N && i != OSB_CAMERA && (L.c[i].w > 0 || (i == OSB_LIMIT && mode != OSB_TOUCH_EMULATOR)); };   /* vc200: disabled keep their box; Limit selectable to turn on */
+		static int sel = OSB_SQUARE; if (!selectable(sel)) { sel = 0; while (sel < OSB_N && !selectable(sel)) sel++; }
 		ui::row(ui_tr("ctrl.osb_btn_size"), ui_tr("ctrl.osb_btn_size_help"));
-		{ FlowRow fl; const char *sel_label = L.c[sel].label[0] ? L.c[sel].label : osb_ctrl_name(sel);
-		  fl.button("<"); if (ImGui::Button("<##osbsel")) { do { sel = (sel + OSB_N - 1) % OSB_N; } while (L.c[sel].w <= 0); }
+		{ FlowRow fl; const char *sel_label = osb_ctrl_display_name(&L, sel);
+		  fl.button("<"); if (ImGui::Button("<##osbsel")) { do { sel = (sel + OSB_N - 1) % OSB_N; } while (!selectable(sel)); }
 		  fl.text(sel_label); ImGui::TextUnformatted(sel_label);
-		  fl.button(">"); if (ImGui::Button(">##osbsel")) { do { sel = (sel + 1) % OSB_N; } while (L.c[sel].w <= 0); } }
+		  fl.button(">"); if (ImGui::Button(">##osbsel")) { do { sel = (sel + 1) % OSB_N; } while (!selectable(sel)); } }
+		/* vc200 per-button on/off for the selected button (menu excluded:
+		 * it is the recovery path; Limit default absent in Mobile) */
+		ui::row(ui_tr("ctrl.osb_btn_on"), ui_tr("ctrl.osb_btn_on_help"));
+		{ char ok[64], ov[16]; osb_on_key(ok, sizeof ok, mode, sel);
+		  int st = osb_on_parse(settings_str(ok, "", ov, sizeof ov));
+		  bool on = sel == OSB_MENU ? true : st == 0 ? false : st == 1 ? true : L.c[sel].w > 0;
+		  if (sel == OSB_MENU) ImGui::BeginDisabled();
+		  if (ui::toggle("osbbtnon", &on)) { settings_set_str(ok, on ? "1" : "0"); save_settings(); }
+		  if (sel == OSB_MENU) ImGui::EndDisabled(); }
 		char k[64]; std::snprintf(k, sizeof k, "osb_scale_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(sel));
 		float sc = (float)settings_float(k, 1.0); if (!(sc >= 0.5f)) sc = sc > 0 ? 0.5f : 1.0f; if (sc > 2.0f) sc = 2.0f;
 		ImGui::SetNextItemWidth(-FLT_MIN);
@@ -2645,18 +2828,20 @@ static void page_controls(void) {
 	reference_table("shortcuts", shortcuts_count, shortcuts_row);
 #endif
 }
-/* the version line the menu's header and About draw: "Nativ <tools version> · <title id> <game version>" with every
- * empty part skipped (missing env -> nothing, never "unknown") */
+/* the version line the menu's header draws: "<tools version> · <title id> <game version>" with every
+ * empty part skipped (missing env -> nothing, never "unknown"; v194: no heritage brand prefix) */
 static void version_line(char *out, size_t n) {
-	const char *tv = std::getenv("RECOMP_TOOLS_VERSION"), *tid = std::getenv("RECOMP_TITLE"), *gv = std::getenv("RECOMP_GAME_VERSION");
+	const char *tid = std::getenv("RECOMP_TITLE"), *gv = std::getenv("RECOMP_GAME_VERSION"); /* Nelliel: kode versi runtime tidak ditampilkan di header */
 	char right[96] = "";
 	if (tid && *tid) snprintf(right, sizeof right, "%s", tid);
 	if (gv && *gv) snprintf(right + strlen(right), sizeof right - strlen(right), "%s%s", right[0] ? " " : "", gv);
 	out[0] = 0;
-	if (tv && *tv) snprintf(out, n, "Nativ %s", tv);
 	if (right[0]) snprintf(out + strlen(out), n - strlen(out), "%s%s", out[0] ? " · " : "", right);
 }
-static void page_help(void) {
+static void game_general_rows(void) {
+	/* v194 (Nelliel, tegas): tab Bantuan HAPUS. Yang masih penting pindah ke sini, akhir
+	 * tab Game: bahasa menu, salin info sistem / buka folder log, dan reset setting.
+	 * Isi warisan (Tentang, shortcut desktop, kredit dobel) dibuang; kredit tetap di launcher. */
 	section_label(ui_tr("sec.help_lang"));
 	if (ui::rows_begin("lang")) {   /* (U12b) the language row: menu_lang, applied live (flag icons would need glyphs the font range excludes) */
 		ui::row(ui_tr("set.lang"), ui_tr("set.lang_help"), note_s("menu_lang", ui_tr("mark.default")));
@@ -2669,28 +2854,6 @@ static void page_help(void) {
 		ui::rows_end();
 	}
 	section_label(ui_tr("sec.help_info"));
-#ifndef __ANDROID__
-	section_label(ui_tr("ctrl.shortcuts"));
-	reference_table("shortcuts", shortcuts_count, shortcuts_row);
-#endif
-	section_label(ui_tr("help.about"));
-	{	ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.2f));
-		ImVec2 p = ImGui::GetCursorScreenPos(); const float h = ImGui::GetFontSize() * 1.5f;
-		ImGui::Dummy(ImVec2(ui::wordmark(ImGui::GetWindowDrawList(), p, h), h));
-	}
-	ImGui::TextWrapped("%s", ui_tr("help.about.body"));
-	const char *title = std::getenv("RECOMP_TITLE");
-	int v = SDL_GetVersion();
-	ImGui::TextDisabled("%s  ·  Dear ImGui %s  ·  SDL %d.%d.%d", title && *title ? title : ui_tr("help.unknown_title"), IMGUI_VERSION, SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
-	{	char line[192]; version_line(line, sizeof line); if (*line) ImGui::TextDisabled("%s", line); }   /* (U4) */
-	ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.3f));
-	ui::muted_wrapped(ui_tr(
-#ifdef __ANDROID__
-		"help.bar_hint_android"
-#else
-		"help.bar_hint"
-#endif
-	));
 	{	static double copied_until;   /* "Copied" shows for 2 s next to the button (U5) */
 		if (ImGui::Button(ui_tr("help.copy_sysinfo"))) {
 			MetricsSnapshot m; metrics_snapshot(&m);
@@ -2718,7 +2881,7 @@ static void page_help(void) {
 		if (ImGui::Button(ui_tr("help.open_log"))) {   /* hub.cpp's open_folder pattern */
 			char d[1024], url[1200];
 			d[0] = 0; if (char *c = SDL_GetCurrentDirectory()) { snprintf(d, sizeof d, "%s", c); SDL_free(c); }
-			for (char *p = d; *p; p++) if (*p == '\\') *p = '/';
+			for (char *q = d; *q; q++) if (*q == '\\') *q = '/';
 #ifdef _WIN32
 			snprintf(url, sizeof url, "file:///%s", d);
 #else
@@ -2727,12 +2890,6 @@ static void page_help(void) {
 			SDL_OpenURL(url);
 		}
 	}
-	/* Senran v84: build reference + background credit, tappable (browser).
-	 * Launcher SYSTEM carries the same rows; Naliylul credit stays
-	 * at the very bottom there (v132). */
-	if (ImGui::Button(ui_tr("help.build_ref"))) SDL_OpenURL("https://github.com/Luufen/nativ-SP");
-	if (ImGui::Button(ui_tr("help.background_credit"))) SDL_OpenURL("https://steamcommunity.com/sharedfiles/filedetails/?id=1778727751");
-	ui::muted_wrapped(ui_tr("help.bug_hint"));
 	if (ImGui::Button(ui_tr("help.reset_all"))) ImGui::OpenPopup(ui_tr("help.reset_all"));   /* (U6: confirmed below) */
 	if ((g_modal_open = ImGui::BeginPopupModal(ui_tr("help.reset_all"), nullptr, ImGuiWindowFlags_AlwaysAutoResize))) {
 		ImGui::TextWrapped("%s", ui_tr("help.reset_all_help"));
@@ -2745,20 +2902,18 @@ static void page_help(void) {
 			if (!settings_reset_all(settings_default_keep)) overlay_toast(ui_tr("help.not_saved"), 3.0);   /* the one keep list (settings.c): saves and the server know the player by these */
 			metrics_osd_set(hud_display_on() ? 2 : 0); g_hud_osd_seen = metrics_osd_level();   /* back to the env/default master */
 			g_prefs_epoch++; P.loaded = false; prefs_load();   /* the pages re-read the way the menu does on open */
-			ImGui::CloseCurrentPopup();
+			ImGui::CloseCurrentPopup(); restart_ask();
 		}
 		ImGui::EndPopup();
 	}
 }
 
 /* ---- the full menu (build_ui): a panel over the paused, dimmed game -- the game's name and a Paused chip, the
- * sections down the side, the page, and Resume / Capture / Quit at the foot */
-enum { TAB_DISPLAY, TAB_PERF, TAB_GAME, TAB_CONTROLS, TAB_HELP, TAB_N };
-static const char *const g_tab_names[TAB_N] = {"Display", "Performance", "Game", "Controls", "Help"};   /* (U12b: English names -- the dump's page selector matches them (:1656); the UI shows the catalog) */
-static const char *const g_tab_ids[TAB_N] = {"nav.display", "nav.performance", "nav.game", "nav.controls", "nav.help"};
-static const char *const g_tab_blurbs[TAB_N] = {"Resolution, picture and image quality", "Frame rate and on-screen stats",
-	"Frame rate, view and detail options, volume", "Keyboard, mouse, controller, gyro and camera", "Shortcuts and about"};
-static const char *const g_tab_blurb_ids[TAB_N] = {"blurb.display", "blurb.performance", "blurb.game", "blurb.controls", "blurb.help"};
+ * sections down the side, the page, and Resume / Quit at the foot (v194: no capture button) */
+enum { TAB_DISPLAY, TAB_PERF, TAB_GAME, TAB_CONTROLS, TAB_N };   /* v194: no Help tab */
+static const char *const g_tab_names[TAB_N] = {"Display", "Performance", "Game", "Controls"};   /* (U12b: English names -- the dump's page selector matches them (:1656); the UI shows the catalog) */
+static const char *const g_tab_ids[TAB_N] = {"nav.display", "nav.performance", "nav.game", "nav.controls"};
+static const char *const g_tab_blurb_ids[TAB_N] = {"blurb.display", "blurb.performance", "blurb.game", "blurb.controls"};
 static int g_select_tab = -1;   /* the bar asked for this page (open_page): selected on the menu's next frame, then -1 */
 static bool g_fb_want_top;      /* Free Battle panel dibuka dari wireless lobby: Game page mulai dari atas */
 static int g_section = TAB_DISPLAY;
@@ -2823,9 +2978,53 @@ static void menu_touch_scroll(ImGuiWindow *const *hits, ImGuiWindow *const *tgts
 }
 static void hud_preview_draw(void);   /* (Senran v12, below: the Performance page's live HUD preview + position edit) */
 static bool touch_screen_present(void);   /* (below) */
+/* Prompt Restart sekarang/Nanti + konfirmasi Mode performa. Satu modal
+ * sekali tampil; Esc/B = pilihan aman (Nanti/Batal). */
+static void setting_prompts(void) {
+	if (g_perf_ask && !ImGui::IsPopupOpen("##perfask")) ImGui::OpenPopup("##perfask");
+	if (ImGui::BeginPopupModal("##perfask", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+		g_modal_open = true;
+		ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24);
+		ImGui::TextWrapped("%s", ui_tr("perf.freq_test_warn"));
+		ImGui::PopTextWrapPos();
+		if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();   /* Batal fokus duluan */
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) { g_perf_ask = false; g_modal_open = false; ImGui::CloseCurrentPopup(); }
+		if (ImGui::Button(ui_tr("common.cancel"))) { g_perf_ask = false; g_modal_open = false; ImGui::CloseCurrentPopup(); }   /* Batal: tetap mati, tidak ada yang disimpan */
+		ImGui::SameLine();
+		if (ImGui::Button(ui_tr("perf.freq_test_enable"))) {
+			settings_set_int("freq_test", 1); save_settings();
+			g_perf_ask = false; g_modal_open = false; ImGui::CloseCurrentPopup(); restart_ask();
+		}
+		ImGui::EndPopup();
+		return;
+	}
+	if (g_restart_ask && !ImGui::IsPopupOpen("##restartask")) ImGui::OpenPopup("##restartask");
+	if (ImGui::BeginPopupModal("##restartask", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+		g_modal_open = true;
+		ImGui::PushTextWrapPos(ImGui::GetFontSize() * 24);
+		ImGui::TextWrapped("%s", ui_tr("restart.body"));
+		ImGui::PopTextWrapPos();
+		if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();   /* Nanti fokus duluan */
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) { g_restart_ask = false; g_modal_open = false; ImGui::CloseCurrentPopup(); }
+		if (ImGui::Button(ui_tr("restart.later"))) { g_restart_ask = false; g_modal_open = false; ImGui::CloseCurrentPopup(); }   /* Nanti: nilai sudah tersimpan, berlaku Main berikutnya */
+		ImGui::SameLine();
+		if (ImGui::Button(ui_tr("restart.now"))) {
+			save_settings();   /* pastikan pending tersimpan sebelum proses keluar */
+			g_restart_ask = false; g_modal_open = false; ImGui::CloseCurrentPopup();
+			g_want_quit = true;   /* jalur Quit yang sama: proses :game keluar ke launcher, save tidak disentuh */
+		}
+		ImGui::EndPopup();
+	}
+}
 static void build_ui(void) {
-	skin_register();
-	if (g_editor_fs) { build_editor(); return; }   /* v109 fullscreen layout editor */
+	/* v195 (Nelliel): tampilan setting seperti gambar Gintama -- panel
+	 * gelap flat, tab atas, grup pill, segmented -- tapi warna Senran
+	 * (cokelat-hitam/merah/emas), bukan biru Gintama. Skin ornamen
+	 * sakura tidak didaftarkan untuk menu setting (plate jatuh ke
+	 * fallback flat ui_theme); editor layout tetap skin lama.
+	 * Isi setting tidak berubah, sisanya biarin. */
+	if (g_editor_fs) { skin_register(); build_editor(); return; }
+	ui::skin_plate = nullptr;   /* v109 fullscreen layout editor */
 	ImGuiIO &io = ImGui::GetIO();
 	const float em = ImGui::GetFontSize();
 	if (g_select_tab >= 0) { g_section = g_select_tab; g_select_tab = -1; }
@@ -2864,18 +3063,16 @@ static void build_ui(void) {
 		ImDrawList *bgdl = ImGui::GetBackgroundDrawList();
 		const ImVec2 p0(io.DisplaySize.x * 0.5f - W * 0.5f, io.DisplaySize.y * 0.5f - H * 0.5f);
 		const ImVec2 p1(p0.x + W, p0.y + H);
-		bgdl->AddRectFilled(p0, p1, ui::u32(ui::surface, 0.86f), em * 0.5f);   /* v111 semi-opaque panel */
-		skin_tile(bgdl, SKIN_PANEL, p0, p1, W * 0.45f, IM_COL32(255, 255, 255, 128));
-		bgdl->AddRect(p0, p1, ui::u32(ui::accent, 0.9f), em * 0.5f, 0, 2.0f);
-		skin_panel_frame(bgdl, p0, p1, em);   /* v110 corners/rope/edge/ribbon */
+		bgdl->AddRectFilled(p0, p1, ui::u32(ui::surface, 1.0f), em * 0.45f);   /* v195 flat opak */
+		bgdl->AddRect(p0, p1, ui::u32(ui::accent, 0.55f), em * 0.45f, 0, 1.5f);
 	}
 	ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 	ImGui::SetNextWindowSize(ImVec2(W, H), ImGuiCond_Always);
-	ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::with_alpha(ui::surface, 0.30f));   /* v111: panel tile + a hint of game show through */
+	ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::with_alpha(ui::surface, 0.0f));   /* v195: panel flat digambar di belakang */
 	ImGui::Begin("##menu", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar);
 	ImGui::PopStyleColor();
 	/* header: the game, Paused, Resume */
-	{	const char *name = std::getenv("RECOMP_GAME_NAME"); if (!name || !*name) name = std::getenv("RECOMP_TITLE"); if (!name || !*name) name = "Project Nativ";
+	{	const char *name = std::getenv("RECOMP_GAME_NAME"); if (!name || !*name) name = std::getenv("RECOMP_TITLE"); if (!name || !*name) name = "Senran Kagura: Estival Versus";
 		const char *resume = ui_tr("header.resume"), *paused = ui_tr("header.paused");
 		/* v111: header widths from the plate pad rule, so the Resume plate
 		 * is never narrower than its label + ornament inset (v110 clipped
@@ -2906,7 +3103,7 @@ static void build_ui(void) {
 	/* the sections: tabs across the top (UI-03, menu_shell.h); a controller's L1 / R1 (or Ctrl+Tab, Ctrl+Shift+Tab) step them
 	 * and the new page's first row takes the focus; left / right on the tabs pick one; D-pad down from the tabs enters
 	 * the rows, up from the first row comes back */
-	static const int order[TAB_N] = {TAB_DISPLAY, TAB_PERF, TAB_GAME, TAB_CONTROLS, TAB_HELP};   /* v109 mockup order */
+	static const int order[TAB_N] = {TAB_DISPLAY, TAB_PERF, TAB_GAME, TAB_CONTROLS};   /* v109 mockup order */
 	static bool focus_page;
 	/* (U12c) Circle goes up one level -- a row: to its tab; the tabs: resumes the game, as Esc does (UI-03) -- unless it had
 	 * something to cancel: an edited slider, a combo or the reset dialog in the frame before (ImGui's nav took this
@@ -2928,7 +3125,7 @@ static void build_ui(void) {
 	if (open_frames < 2) { ImGui::SetFocusID(tab_now, menu_win); ImGui::SetNavCursorVisible(true); open_frames++; }   /* (the menu opens on the tab in use: ImGui puts the focus on a new window's first item after its first frame) */
 	ImGui::Dummy(ImVec2(0, em * 0.15f));
 	/* the page: under the tabs, the window's full width (NavFlattened: the D-pad crosses between the tabs and the rows) */
-	ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::with_alpha(ui::surface, 0.38f));   /* v111 semi-opaque */
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::with_alpha(ui::card, 0.55f));   /* v195 panel dalam flat */
 	ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, em * 0.72f);   /* v114: slimmer, still finger-sized */   /* v111: finger-sized, slimmer than v110's slab */
 	ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, em * 2.2f);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 0.85f, em * 0.55f));
@@ -2950,7 +3147,7 @@ static void build_ui(void) {
 	)); ImGui::PopStyleColor();
 	if (focus_page) { ui::focus_next_item(); focus_page = false; }   /* (the page's first control -- not taken: UI-03) */
 	ImGui::Dummy(ImVec2(0, em * 0.2f));
-	static void (*const pages[TAB_N])(void) = {page_display, page_performance, page_game, page_controls, page_help};
+	static void (*const pages[TAB_N])(void) = {page_display, page_performance, page_game, page_controls};
 	static int shown_section = -1;
 	static float tab_scroll[TAB_N] = {};   /* v80: each tab remembers its own scroll; first visit = top */
 	const bool fb_top = g_fb_want_top && g_section == TAB_GAME;
@@ -2989,6 +3186,7 @@ static void build_ui(void) {
 			dl->AddRectFilledMultiColor(ImVec2(q0.x + 1, q1.y - em * 0.95f), ImVec2(q1.x, q1.y - 1), clear, clear, solid, solid);
 	}
 	{ ImGuiWindow *hits[2] = { two_pane ? rows_win : page_win, help_win }; ImGuiWindow *tgts[2] = { two_pane ? rows_win : page_win, two_pane ? rows_win : help_win }; menu_touch_scroll(hits, tgts, 2); }   /* v80: dragging the help pane scrolls the rows list; header/footer outside both hit rects */
+	setting_prompts();
 	if (!busy_before && !g_modal_open && g_rebind < 0 && g_pad_rebind < 0 && menu_back(page_win, menu_win, tab_now)) overlay_close();   /* (UI-03) */
 	tabs_had_focus = menu_tab_focused(tab_ids, TAB_N);
 	/* the foot */
@@ -2997,13 +3195,7 @@ static void build_ui(void) {
 	const float qw = ui::plate_width(quit) + em * 1.5f;   /* v114 */   /* v111 plate pad rule */
 	const float hint_wrap = ImGui::GetWindowContentRegionMax().x - qw - em * 0.6f;   /* v80 footer guard */
 	const float foot_y = ImGui::GetCursorPosY();
-#ifdef __ANDROID__
-	if (ui::plate_button(ui_tr("foot.capture_android"), ui::PLATE_CAPTURE, ui::accent_ink,
-	                     ImVec2(ui::plate_width(ui_tr("foot.capture_android")) + em * 1.5f, em * 1.62f))) g_want_capture = true;   /* v80: no F12 on a phone */
-#else
-	if (ui::plate_button(ui_tr("foot.capture"), ui::PLATE_CAPTURE, ui::accent_ink,
-	                     ImVec2(ui::plate_width(ui_tr("foot.capture")) + em * 0.6f, em * 1.62f))) g_want_capture = true;
-#endif
+	/* v194: no capture-frame button in the foot (Nelliel); F12 on desktop still captures */
 	if (SDL_HasGamepad()) {   /* (UI-01e) the buttons as printed on the pad in use: LB / RB and B on an Xbox pad or the Deck's A/B, Circle on a PlayStation pad */
 		int n = 0; SDL_JoystickID *ids = SDL_GetGamepads(&n);
 		const int type = ids && n > 0 ? (int)SDL_GetGamepadTypeForID(ids[0]) : -1;
@@ -3015,17 +3207,19 @@ static void build_ui(void) {
 		if (ui::editing()) { if (keys) snprintf(hint, sizeof hint, "%s", ui_tr("foot.edit_key")); else snprintf(hint, sizeof hint, ui_tr("foot.edit_pad"), pn->select, pn->back); }   /* (UI-04) */
 		else if (ui::value_focused() && ui::nav_by_pad()) { if (keys) snprintf(hint, sizeof hint, "%s", ui_tr("foot.change_key")); else snprintf(hint, sizeof hint, ui_tr("foot.change_pad"), pn->select, pn->l, pn->r, pn->back); }
 		else snprintf(hint, sizeof hint, ui_tr("foot.hint_pad"), pn->l, pn->r, pn->back, pn->menu, pn->menu, pn->view);
-		ImGui::SameLine(0, em * 0.8f); ImGui::SetCursorPosY(foot_y + em * 0.32f); ImGui::PushTextWrapPos(hint_wrap); ImGui::TextDisabled("%s", hint); ImGui::PopTextWrapPos();
-	} else {   /* (no pad: the keys' words -- on Android, touch's) */
-#ifdef __ANDROID__
-		const char *h = ui_tr("foot.hint_touch");
-#else
+		ImGui::SetCursorPosY(foot_y + em * 0.32f); ImGui::PushTextWrapPos(hint_wrap); ImGui::TextDisabled("%s", hint); ImGui::PopTextWrapPos();
+#ifndef __ANDROID__
+	} else {   /* (no pad: the keys' words; v194: Android shows no foot hint text) */
 		const char *h = ui::editing() ? ui_tr("foot.edit_key") : ui::value_focused() && ui::nav_by_pad() ? ui_tr("foot.change_key") : ui_tr("foot.hint");
+		ImGui::SetCursorPosY(foot_y + em * 0.32f); ImGui::PushTextWrapPos(hint_wrap); ImGui::TextDisabled("%s", h); ImGui::PopTextWrapPos();
 #endif
-		ImGui::SameLine(0, em * 0.8f); ImGui::SetCursorPosY(foot_y + em * 0.32f); ImGui::PushTextWrapPos(hint_wrap); ImGui::TextDisabled("%s", h); ImGui::PopTextWrapPos();
 	}
 	if (g_save_failed) {   /* (U8: until a later save succeeds) */
+#ifdef __ANDROID__
+		if (SDL_HasGamepad()) ImGui::SameLine(); else ImGui::SetCursorPosY(foot_y + em * 0.32f);
+#else
 		ImGui::SameLine();
+#endif
 		ImGui::PushStyleColor(ImGuiCol_Text, ui::error);
 		ImGui::TextUnformatted(ui_tr("foot.save_failed"));
 		ImGui::PopStyleColor();
@@ -3051,7 +3245,7 @@ static void build_ui(void) {
 enum {
 	HOT_PX = 4,          /* the top-edge zone: the pointer resting within this many points of the edge opens the bar */
 };
-static const float HIDE_S = 1.0f, SLIDE_S = 0.16f, PIN_S = 4.0f, TOAST_S = 4.5f, CURSOR_HIDE_S = 3.0f;
+static const float HIDE_S = 1.0f, SLIDE_S = 0.16f, PIN_S = 4.0f, CURSOR_HIDE_S = 3.0f;
 static float g_bar_vis;                 /* 0 hidden (parked above the window's top edge) .. 1 fully down */
 static bool g_bar_want;                 /* where it's heading */
 static double g_hot_since = -1;         /* when the pointer entered the top-edge zone (-1: it isn't there) */
@@ -3083,13 +3277,6 @@ int overlay_mouse_captured(void) { return g_ctx && g_has_window && g_mouse_captu
 static void menu_game(void) {
 	if (ImGui::MenuItem(g_paused ? ui_tr("header.resume") : ui_tr("header.pause"))) overlay_set_paused(!g_paused);
 	ImGui::TextUnformatted("%s", ui_tr("game.volume")); ImGui::SameLine(); volume_slider();
-	if (ImGui::MenuItem(ui_tr("bar.capture"),
-#ifdef __ANDROID__
-		nullptr
-#else
-		"F12"
-#endif
-	)) g_want_capture = true;
 	if (ImGui::MenuItem(ui_tr("bar.full_menu"),
 #ifdef __ANDROID__
 		nullptr
@@ -3103,10 +3290,10 @@ static void menu_game(void) {
 static void menu_view(void) {
 	if (ImGui::BeginMenu(ui_tr("display.resolution"))) {
 		int rs = gfx_gpu_render_scale_wanted();
-		for (int i = 0; i < 7; i++) { char l[48]; scale_label(l, sizeof l, g_scale_steps[i]); if (ImGui::MenuItem(l, nullptr, rs == g_scale_steps[i])) gfx_gpu_render_scale_request(g_scale_steps[i]); }
+		for (int i = 0; i < g_scale_n; i++) { char l[48]; scale_label(l, sizeof l, g_scale_steps[i]); if (ImGui::MenuItem(l, nullptr, rs == g_scale_steps[i])) gfx_gpu_render_scale_request(g_scale_steps[i]); }
 		ImGui::Separator();
 		int mw = scale_for_window();
-		if (mw) { char l[48]; std::snprintf(l, sizeof l, ui_tr("bar.match_window"), mw / 2); if (ImGui::MenuItem(l)) gfx_gpu_render_scale_request(mw); }
+		if (mw) { char l[48]; std::snprintf(l, sizeof l, ui_tr("bar.match_window"), mw / 4); if (ImGui::MenuItem(l)) gfx_gpu_render_scale_request(mw); }
 		if (ImGui::MenuItem(ui_tr("bar.cycle"),
 #ifdef __ANDROID__
 			nullptr
@@ -3114,11 +3301,6 @@ static void menu_view(void) {
 			"F2"
 #endif
 		)) gfx_gpu_render_scale_cycle();
-		ImGui::EndMenu();
-	}
-	if (ImGui::BeginMenu(ui_tr("display.fit"))) {
-		int am = window_get_aspect();
-		for (int i = 0; i < 3; i++) if (ImGui::MenuItem(ui_tr(g_aspect_names[i]), nullptr, am == i)) window_set_aspect(i);
 		ImGui::EndMenu();
 	}
 #ifndef __ANDROID__
@@ -3132,11 +3314,16 @@ static void menu_view(void) {
 	if (game_option("scenery_detail")) { ImGui::TextDisabled("%s", ui_tr("game.scen")); ImGui::SetNextItemWidth(170 * g_ui_scale); if (ui::slider_float("##scen", &P.scen, 1.0f, 8.0f, "%.1fx")) set_scen(P.scen); }
 	if (game_option("character_detail")) { ImGui::TextDisabled("%s", ui_tr("game.chr")); ImGui::SetNextItemWidth(170 * g_ui_scale); if (ui::slider_float("##chr", &P.chr, 1.0f, 8.0f, "%.1fx")) set_chr(P.chr); }
 	if (ImGui::BeginMenu(ui_tr("game.fps"))) {
-		int l[4], n = fr_list(display_frame_rates_allowed(), l), cur = fr_effective(P.fr, display_frame_rates_allowed());
+		int l[5], n = fr_list(display_frame_rates_allowed(), l), cur = fr_effective(P.fr, display_frame_rates_allowed());
 		const int fast = display_frame_rates_fast();
 		for (int i = 0; i < n; i++) {
 			char fl[48]; if (fr_is_fast(l[i], fast)) std::snprintf(fl, sizeof fl, ui_tr("bar.fps_fast"), l[i]);   /* (RECOMP_FRAME_RATES_FAST: the game runs faster there) */
-			if (ImGui::MenuItem(fr_is_fast(l[i], fast) ? fl : l[i] >= 120 ? ui_tr("bar.fps120") : l[i] >= 60 ? ui_tr("bar.fps60") : l[i] >= 45 ? "Native 45" : "30", nullptr, cur == l[i])) set_frame_rate(l[i]);
+			/* distinct label + id per rate (60/90/120 all read "Native 60" before) */
+			const char *base_lbl = fr_is_fast(l[i], fast) ? fl
+				: l[i] >= 120 ? ui_tr("bar.fps120") : l[i] >= 90 ? ui_tr("bar.fps90")
+				: l[i] >= 60 ? ui_tr("bar.fps60") : l[i] >= 45 ? "Native 45" : "30";
+			char lbl[96]; std::snprintf(lbl, sizeof lbl, "%s##barfr%d", base_lbl, l[i]);
+			if (ImGui::MenuItem(lbl, nullptr, cur == l[i])) set_frame_rate(l[i]);
 		}
 		ImGui::EndMenu();
 	}
@@ -3189,12 +3376,6 @@ static void menu_controls(void) {
 	ImGui::Separator();
 	if (ImGui::MenuItem(ui_tr("bar.controls_ref"))) open_page(TAB_CONTROLS);   /* (the full menu: pauses) */
 }
-static void menu_help(void) {
-#ifndef __ANDROID__
-	if (ImGui::MenuItem(ui_tr("bar.shortcuts"))) open_page(TAB_HELP);
-#endif
-	if (ImGui::MenuItem(ui_tr("bar.about"))) open_page(TAB_HELP);
-}
 /* the bar: a window the width of the display, exactly one menu-bar high, parked above the top edge by
  * (1 - vis) of its height -- the slide. Its menus are ImGui popups below it. */
 static void build_bar(float w) {
@@ -3224,13 +3405,12 @@ static void build_bar(float w) {
 			if (!strcmp(k, "Game")) ImGui::OpenPopup(ui_tr("nav.game"));
 			else if (!strcmp(k, "View")) ImGui::OpenPopup(ui_tr("bar.view"));
 			else if (!strcmp(k, "Controls")) ImGui::OpenPopup(ui_tr("nav.controls"));
-			else if (!strcmp(k, "Help")) ImGui::OpenPopup(ui_tr("nav.help"));
+			else if (!strcmp(k, "Help")) ImGui::OpenPopup(ui_tr("nav.game"));   /* v194: Help tab gone; old dump name lands on Game */
 			else ImGui::OpenPopup(k);
 		}
 		if (ImGui::BeginMenu(ui_tr("nav.game"))) { menu_game(); ImGui::EndMenu(); }
 		if (ImGui::BeginMenu(ui_tr("bar.view"))) { menu_view(); ImGui::EndMenu(); }
 		if (ImGui::BeginMenu(ui_tr("nav.controls"))) { menu_controls(); ImGui::EndMenu(); }
-		if (ImGui::BeginMenu(ui_tr("nav.help"))) { menu_help(); ImGui::EndMenu(); }
 		ImGui::PopStyleVar(2);
 		ImGui::EndMenuBar();
 	}
@@ -3957,7 +4137,7 @@ static void build_perf_full(ImDrawList *dl) {
 	dl_[nd] = ui_tr("sys.presentation"); std::snprintf(dv[nd++], 64, "%s", window_present_mode());
 	dl_[nd] = ui_tr("sys.renderer"); std::snprintf(dv[nd++], 64, "%s", m.gpu_backend ? "GPU" : "software");
 
-	const char *title = std::getenv("RECOMP_GAME_NAME"); if (!title || !*title) title = std::getenv("RECOMP_TITLE"); if (!title || !*title) title = "Project Nativ";
+	const char *title = std::getenv("RECOMP_GAME_NAME"); if (!title || !*title) title = std::getenv("RECOMP_TITLE"); if (!title || !*title) title = "Senran Kagura: Estival Versus";
 	const float gh = fs * 2.6f;
 	const float h = pad * 2 + lh * (1 + 6) + pad + gh + pad + lh * nr + pad * 0.5f + lh * nd + pad * 0.5f + lh * 2;
 	float y = y0 + pad; const float xl = x0 + pad;
@@ -3999,7 +4179,7 @@ static bool g_force_osb;   /* RECOMP_OVERLAY_DUMP_UI=osb: shown, nothing held */
 /* v86 touch-button icon masks (ui/touch_icons.png, five 224px cells in a row:
  * katana, crossed katana, 3-/4-/8-blade shuriken -- make_touch_icons.py's
  * order): alpha coverage from Nelliel's reference sheet, tinted black over
- * the light button fill, in ImGui's font atlas like prompts_load below,
+ * the light button fill, in ImGui's font atlas,
  * with the same three mip levels (224/112/56px a cell). One textured quad
  * per button, no per-frame allocation; if the atlas add ever fails the
  * vector glyphs in build_osb draw instead, so a button is never blank. */
@@ -4012,7 +4192,7 @@ static void touch_icons_load(void) {   /* once, in a frame, before the buttons d
 	if (w != TI_N * 224 || h != 224) { stbi_image_free(px); return; }
 	ImFontAtlas *atlas = ImGui::GetIO().Fonts;
 	for (int l = 0; l < 3; l++) {
-		if (l) {   /* each level half the one before, a pixel the mean of four (in place, as prompts_load) */
+		if (l) {   /* each level half the one before, a pixel the mean of four (in place) */
 			for (int y = 0; y < h / 2; y++) for (int x = 0; x < w / 2; x++) { const unsigned char *q = px + 2 * y * w + 2 * x; px[y * (w / 2) + x] = (unsigned char)((q[0] + q[1] + q[w] + q[w + 1] + 2) / 4); }
 			w /= 2; h /= 2;
 		}
@@ -4023,14 +4203,16 @@ static void touch_icons_load(void) {   /* once, in a frame, before the buttons d
 	}
 	stbi_image_free(px);
 }
-/* v87 grey-circle artwork (ui/touch_icons_gray.png, ten 256px RGBA cells:
- * Attack, Heavy, Skill 1, Skill 2, Aerial, Jump, Dash, Secret, Henshin, D-pad --
- * make_touch_icons_gray.py's order): Nelliel's supplied grey circles and
+/* v87 grey-circle artwork (ui/touch_icons_gray.png, thirteen 256px RGBA
+ * cells: Attack, Heavy, Skill 1, Skill 2, Aerial, Jump, Dash, Secret,
+ * Henshin, D-pad, Frantic, Guard, Lock -- make_touch_icons_gray.py's
+ * order; v197 adds Nelliel's Guard shield + Lock target and normalises
+ * every circle's grey to 150, warna sama): Nelliel's supplied grey circles and
  * white artwork drawn as-is, one textured quad per button in the same font
  * atlas, three mip levels (256/128/64px a cell), no per-frame allocation.
  * If this atlas add ever fails, build_osb falls back to the v86 masks /
  * vector glyphs, so a button is never blank. */
-enum { TG_ATTACK, TG_HEAVY, TG_SKILL1, TG_SKILL2, TG_AERIAL, TG_JUMP, TG_DASH, TG_SECRET, TG_HENSHIN, TG_DPAD, TG_FRANTIC, TG_N };
+enum { TG_ATTACK, TG_HEAVY, TG_SKILL1, TG_SKILL2, TG_AERIAL, TG_JUMP, TG_DASH, TG_SECRET, TG_HENSHIN, TG_DPAD, TG_FRANTIC, TG_GUARD, TG_LOCK, TG_N };   /* v197: Guard (Block/R) + Lock (Lock-on) appended, earlier cells unchanged */
 static ImFontAtlasRectId g_touch_icons_gray[3] = {ImFontAtlasRectId_Invalid, ImFontAtlasRectId_Invalid, ImFontAtlasRectId_Invalid};
 static void touch_icons_gray_load(void) {   /* once, in a frame, before the buttons draw */
 	static bool tried; if (tried) return; tried = true;
@@ -4129,11 +4311,15 @@ static void build_osb(ImDrawList *dl, bool preview) {
 	const int touch_mode = preset == OSB_LAYOUT_MACRO ? OSB_TOUCH_MACRO : preset == OSB_LAYOUT_MOBILE ? OSB_TOUCH_MOBILE : OSB_TOUCH_EMULATOR;
 	window_osb_apply_custom(&L, ds.x, ds.y, touch_mode);
 	if (preset == OSB_LAYOUT_MOBILE && !settings_int("osb_mobile_dpad", 1) && !settings_int("osb_edit", 0)) L.c[OSB_DPAD].w = L.c[OSB_DPAD].h = 0;   /* hidden D-pad (edit shows it to drag) */
+	const bool labels_on = settings_int("osb_labels", 1) != 0;
+	const bool editing_labels = preview && settings_int("osb_edit", 0);   /* next update: Tulisan tombol off = icon only except Select/Start (osb_label_visible; editor keeps labels to identify buttons) */
 	if (preset == OSB_LAYOUT_MOBILE && !preview) { float jx, jy; if (window_osb_joy(&jx, &jy)) { L.c[OSB_LSTICK].x = jx - L.c[OSB_LSTICK].w * 0.5f; L.c[OSB_LSTICK].y = jy - L.c[OSB_LSTICK].h * 0.5f; } }   /* floating base under the thumb */
 	if (preview && settings_int("osb_edit", 0)) {   /* v109 editor: tap selects (gold ring below), drag moves with grab offset */
 		static int drag_i = -1; static float grab_dx = 0, grab_dy = 0; const ImGuiIO &io = ImGui::GetIO();
-		const float panel_top = ds.y - ImGui::GetFontSize() * 5.2f;   /* editor panel zone: its buttons own the tap */
-		if (ImGui::IsMouseClicked(0) && !(g_editor_fs && io.MousePos.y > panel_top)) {
+		const bool on_panel = g_editor_fs && g_editor_panel_rect[2] > g_editor_panel_rect[0]
+			&& io.MousePos.x >= g_editor_panel_rect[0] && io.MousePos.x < g_editor_panel_rect[2]
+			&& io.MousePos.y >= g_editor_panel_rect[1] && io.MousePos.y < g_editor_panel_rect[3];
+		if (ImGui::IsMouseClicked(0) && !on_panel) {
 			drag_i = osb_hit_edit(&L, io.MousePos.x, io.MousePos.y);
 			if (drag_i >= 0 && drag_i != OSB_MENU) {
 				g_editor_sel = drag_i;
@@ -4153,7 +4339,8 @@ static void build_osb(ImDrawList *dl, bool preview) {
 	/* v51: the camera area is drawn in the control loop below (OSB_CAMERA), with its own pos/scale/alpha/label */
 	const float u = L.unit, lw = u * 0.045f > 1.5f ? u * 0.045f : 1.5f;
 	ImFont *font = ImGui::GetFont(); const float fs = u * 0.38f;
-	auto label = [&](const OsbCtrl &c, ImU32 ink) {   /* v43: shrink to fit a scaled-down button */
+	auto label = [&](const OsbCtrl &c, ImU32 ink, bool visible) {   /* v43: shrink to fit a scaled-down button */
+		if (!visible) return;
 		float f = fs; ImVec2 ts = font->CalcTextSizeA(f, FLT_MAX, 0.0f, c.label);
 		if (ts.x > c.w * 0.92f && ts.x > 0) { f *= c.w * 0.92f / ts.x; ts = font->CalcTextSizeA(f, FLT_MAX, 0.0f, c.label); }
 		dl->AddText(font, f, ImVec2(c.x + (c.w - ts.x) * 0.5f, c.y + (c.h - ts.y) * 0.5f), ink, c.label);
@@ -4163,8 +4350,10 @@ static void build_osb(ImDrawList *dl, bool preview) {
 	 * Skill 2 8-blade shuriken, Aerial two characters, Jump character +
 	 * up arrow, Dash character + chevrons, Secret open scroll, Henshin
 	 * tied scroll -- drawn as supplied (touch_icon_gray above, one quad
-	 * each, white word label at the circle's foot). Block/Lock-on/Limit
-	 * keep the v86 black-on-light vector glyphs; the v86 masks/glyphs
+	 * each, white word label at the circle's foot). v197: Block (Guard
+	 * shield) and Lock (target) join the grey atlas in Mobile; Limit
+	 * (saved custom only, no longer in the Mobile default) keeps its
+	 * vector glyph, now white on the same grey. The v86 masks/glyphs
 	 * double as the fallback if the grey atlas ever fails to load.
 	 * Pressed feedback and hit areas are untouched; user/custom labels
 	 * keep text only, Emulator face buttons keep the Vita shapes. (v88:
@@ -4281,10 +4470,12 @@ static void build_osb(ImDrawList *dl, bool preview) {
 		case OSB_NA1: return TG_SKILL1; case OSB_NA2: return TG_SKILL2; case OSB_NA3: return TG_SECRET;
 		case OSB_AERIAL: return TG_AERIAL; case OSB_FRANTIC: return TG_FRANTIC; case OSB_CROSS: return TG_JUMP; case OSB_CIRCLE: return TG_DASH;
 		case OSB_L: return TG_HENSHIN;
+		case OSB_R: return TG_GUARD; case OSB_LOCKON: return TG_LOCK;   /* v197: round only in Mobile; Macro/Emulator R + Lock-on are boxes and never reach gray_kind */
 		default: return -1;
 		}
 	};
-	auto label_low = [&](const OsbCtrl &c, ImU32 ink, bool shadow = false) {   /* v86/v87: the word at the circle's foot */
+	auto label_low = [&](const OsbCtrl &c, ImU32 ink, bool visible, bool shadow = false) {   /* v86/v87: the word at the circle's foot */
+		if (!visible) return;
 		float f = fs * 0.58f; ImVec2 ts = font->CalcTextSizeA(f, FLT_MAX, 0.0f, c.label);
 		if (ts.x > c.w * 0.92f && ts.x > 0) { f *= c.w * 0.92f / ts.x; ts = font->CalcTextSizeA(f, FLT_MAX, 0.0f, c.label); }
 		const ImVec2 tp(c.x + (c.w - ts.x) * 0.5f, c.y + c.h - ts.y - c.h * 0.04f);
@@ -4294,17 +4485,31 @@ static void build_osb(ImDrawList *dl, bool preview) {
 	for (int i = 0; i < OSB_N; i++) {
 		const OsbCtrl &c = L.c[i]; const bool on = (held >> i) & 1u;
 		if (c.w <= 0.0f) continue;
-		const float ba = osb_alpha_edit_floor(osb_btn_alpha(alpha, c.alpha > 0.0f ? c.alpha : 1.0f), settings_int("osb_edit", 0));   /* v89: edit drag floor 35%, gameplay exact */   /* v86: global x per-button (cached in apply_custom; Aerial included) */
+		const bool editing = preview && settings_int("osb_edit", 0);
+		const bool show_label = osb_label_visible(labels_on, editing_labels, i);   /* Select/Start words always remain */
+		if (c.disabled && !editing) continue;   /* vc200 off: hidden in game + controls preview; ghosted only in the layout editor */
+		float ba = osb_alpha_edit_floor(osb_btn_alpha(alpha, c.alpha > 0.0f ? c.alpha : 1.0f), settings_int("osb_edit", 0));
+		if (c.disabled) ba *= 0.35f;   /* editor ghost */   /* v89: edit drag floor 35%, gameplay exact */   /* v86: global x per-button (cached in apply_custom; Aerial included) */
 		const auto A = [ba](int a) { return osb_alpha_byte(a, ba); };   /* v88: every layer base x ba (touch_controls.h) */
 		/* v86: action buttons are black on white/light (pressed stays light,
 		 * a grey-blue fill and a thicker black edge); sticks, D-pad, menu and
 		 * user macro slots keep their dark/teal look exactly as before. */
 		const bool cust = i >= OSB_CUSTOM0 && i < OSB_CUSTOM0 + OSB_CUSTOM_N;   /* v86 range by count: OSB_AERIAL after OSB_CAMERA is not a custom slot */
 		const bool light = !cust && i != OSB_DPAD && i != OSB_LSTICK && i != OSB_RSTICK && i != OSB_MENU;
-		const ImU32 fill = light ? IM_COL32(248, 248, 250, A(OSB_FILL_ALPHA_BASE)) : IM_COL32(18, 18, 22, A(150));
-		const ImU32 lit = light ? IM_COL32(202, 212, 226, A(OSB_LIT_ALPHA_BASE)) : IM_COL32(255, 255, 255, A(135));
-		const ImU32 edge = light ? IM_COL32(18, 18, 22, A(OSB_EDGE_ALPHA_BASE)) : IM_COL32(255, 255, 255, A(72));
-		const ImU32 ink = light ? IM_COL32(12, 12, 16, A(OSB_INK_ALPHA_BASE)) : IM_COL32(255, 255, 255, A(245));
+		/* v197 warna sama (Mobile only): every button the preview's one
+		 * grey (150, the atlas circles' normalised grey) with white
+		 * artwork/labels and no dark edge ring, all at the atlas alpha
+		 * base so one opacity slider value reads the same on every
+		 * button -- atlas circles, Guard/Lock, D-pad disc, analog disc,
+		 * Select/Start/Menu, a saved custom Limit and custom macro
+		 * slots alike. Pressed feedback stays: a lighter grey fill
+		 * (boxes/discs) or the blue-grey tint + thicker edge (circles).
+		 * Macro/Emulator colours are exactly as before. */
+		const bool mob = preset == OSB_LAYOUT_MOBILE;
+		const ImU32 fill = mob ? IM_COL32(150, 150, 150, A(OSB_GREY_ALPHA_BASE)) : light ? IM_COL32(248, 248, 250, A(OSB_FILL_ALPHA_BASE)) : IM_COL32(18, 18, 22, A(150));
+		const ImU32 lit = mob ? IM_COL32(205, 205, 205, A(OSB_GREY_ALPHA_BASE)) : light ? IM_COL32(202, 212, 226, A(OSB_LIT_ALPHA_BASE)) : IM_COL32(255, 255, 255, A(135));
+		const ImU32 edge = mob ? IM_COL32(150, 150, 150, A(OSB_GREY_ALPHA_BASE)) : light ? IM_COL32(18, 18, 22, A(OSB_EDGE_ALPHA_BASE)) : IM_COL32(255, 255, 255, A(72));
+		const ImU32 ink = mob ? IM_COL32(255, 255, 255, A(OSB_GREY_ALPHA_BASE)) : light ? IM_COL32(12, 12, 16, A(OSB_INK_ALPHA_BASE)) : IM_COL32(255, 255, 255, A(245));
 		const ImVec2 mid(c.x + c.w * 0.5f, c.y + c.h * 0.5f);
 		if (i == OSB_CAMERA) continue;   /* v57 bisect: area camera tidak digambar */
 		if (i == OSB_DPAD) {   /* v87: Nelliel's centred 4-blade shuriken; hit zones/bits unchanged */
@@ -4313,10 +4518,14 @@ static void build_osb(ImDrawList *dl, bool preview) {
 			/* v88: no under-fill and no circle body, so the shuriken's base
 			 * matches the light fill/lit bases (205/238), not the grey
 			 * circles' 255 -- at 255 it read stronger than every other
-			 * button at the same slider value. Zones/bits unchanged. */
+			 * button at the same slider value. Zones/bits unchanged.
+			 * v197 Mobile: the preview's grey-150 disc behind the
+			 * shuriken (fill above), shuriken at the atlas base like
+			 * every other Mobile button; Emulator keeps v88 exactly. */
+			/* vc200: D-pad baru Nelliel bentuk salib tanpa lingkaran plate (preview), semua mode */
 			if (touch_icon_gray(dl, TG_DPAD, mid, side,
-					dirs ? IM_COL32(178, 205, 255, A(OSB_DPAD_LIT_ALPHA_BASE))
-					     : IM_COL32(255, 255, 255, A(OSB_DPAD_ALPHA_BASE)))) {
+					dirs ? IM_COL32(178, 205, 255, A(OSB_GREY_IMAGE_ALPHA_BASE))
+					     : IM_COL32(255, 255, 255, A(OSB_GREY_IMAGE_ALPHA_BASE)))) {
 				/* pressed feedback: a lit arrowhead on each held blade */
 				const float r = side * 0.5f, s = side * 0.085f;
 				const ImU32 mark = IM_COL32(255, 214, 90, A(245));
@@ -4342,17 +4551,20 @@ static void build_osb(ImDrawList *dl, bool preview) {
 			}
 		} else if (i == OSB_LSTICK || i == OSB_RSTICK) {   /* the ring, and the knob where the finger is (clamped to the ring) */
 			const float r = c.w * 0.5f; const int k = i == OSB_RSTICK;
-			const bool mob_joy = preset == OSB_LAYOUT_MOBILE && i == OSB_LSTICK;   /* WuWa: big translucent ring */
-			dl->AddCircleFilled(mid, r, mob_joy ? IM_COL32(16, 18, 24, A(42)) : fill, 32); /* v54: 48->32 segmen */
-			dl->AddCircle(mid, r, mob_joy ? IM_COL32(255, 255, 255, A(80)) : edge, 32, lw);
+			/* Nelliel 2026-12-23: Mobile analog disc matches the other
+			 * Mobile buttons (grey 150 at the atlas image alpha base);
+			 * Macro/Emulator keep the old dark disc. Ring/knob unchanged. */
+			dl->AddCircleFilled(mid, r, mob ? IM_COL32(150, 150, 150, A(OSB_GREY_IMAGE_ALPHA_BASE)) : IM_COL32(18, 18, 22, A(150)), 32);
+			dl->AddCircle(mid, r, IM_COL32(255, 255, 255, A(72)), 32, lw);
 			ImVec2 kp = mid;
 			if (on) { float dx = knob[2 * k] - mid.x, dy = knob[2 * k + 1] - mid.y; const float d = std::sqrt(dx * dx + dy * dy), lim = r - u * 0.55f; if (d > lim && d > 0) { dx *= lim / d; dy *= lim / d; } kp = ImVec2(mid.x + dx, mid.y + dy); }
-			dl->AddCircleFilled(kp, u * 0.55f, on ? lit : IM_COL32(255, 255, 255, A(60)), 32); dl->AddCircle(kp, u * 0.55f, edge, 32, lw);
+			dl->AddCircleFilled(kp, u * 0.55f, on ? IM_COL32(255, 255, 255, A(135)) : IM_COL32(255, 255, 255, A(60)), 32);
+			dl->AddCircle(kp, u * 0.55f, IM_COL32(255, 255, 255, A(72)), 32, lw);
 		} else if (c.round) {   /* a round button with its icon */
 			const float r = c.w * 0.5f, s = u * 0.2f < r * 0.45f ? u * 0.2f : r * 0.45f;   /* v43 scaled button */
 			/* v44: a user label on a button replaces its icon/word (defaults keep the design) */
 			static const char *const def_lab[] = {"Triangle", "Circle", "Cross", "Square", "Attack", "Heavy", "Dash", "Jump", "NA1", "NA2", "NA3", "Skill 1", "Skill 2", "Secret", "Aerial", "Frantic", "Tenshin", "Block", "Lock", "L", "R"};
-			bool user_lab = c.label[0] != 0;
+			bool user_lab = show_label && c.label[0] != 0;
 			for (const char *d : def_lab) if (!std::strcmp(c.label, d)) user_lab = false;
 			const bool emu = preset != OSB_LAYOUT_MOBILE && preset != OSB_LAYOUT_MACRO;
 			/* v88: decide the grey quad before painting under it. The v87
@@ -4367,9 +4579,9 @@ static void build_osb(ImDrawList *dl, bool preview) {
 					&& !(emu && i >= OSB_TRIANGLE && i <= OSB_SQUARE) ? gray_kind(i) : -1;
 			const bool gray_ready = gk >= 0 && touch_icon_gray_ready(c.w);
 			if (osb_underfill_drawn(gray_ready))
-				dl->AddCircleFilled(mid, r, on ? lit : cust ? IM_COL32(12, 42, 40, A(165)) : fill, 32);
+				dl->AddCircleFilled(mid, r, on ? lit : cust && !mob ? IM_COL32(12, 42, 40, A(165)) : fill, 32);   /* v197: Mobile custom slots grey like the rest */
 			dl->AddCircle(mid, r, edge, 32, on && light ? lw * 1.9f : lw);   /* v86 pressed: light fill, heavier black edge */
-			if (cust || user_lab) label(c, ink);   /* user/custom labels stay text-only, exactly as before */
+			if (cust || user_lab) label(c, ink, show_label);   /* user/custom labels stay text-only, exactly as before */
 			else if (i == OSB_MENU) {
 				for (int row = -1; row <= 1; row++) {
 					const float y = mid.y + row * s * 0.75f;
@@ -4389,15 +4601,15 @@ static void build_osb(ImDrawList *dl, bool preview) {
 				 * v88: no under-fill beneath it (gray_ready above), so the
 				 * quad + white label + shadow fade at exactly ba. */
 				const bool gray = gk >= 0 && touch_icon_gray(dl, gk, mid, c.w,
-					on ? IM_COL32(178, 205, 255, A(OSB_GREY_ALPHA_BASE))
-					   : IM_COL32(255, 255, 255, A(OSB_GREY_ALPHA_BASE)));
+					on ? IM_COL32(178, 205, 255, A(OSB_GREY_IMAGE_ALPHA_BASE))
+					   : IM_COL32(255, 255, 255, A(OSB_GREY_IMAGE_ALPHA_BASE)));
 				if (!gray) {   /* v86 fallback: black mask/glyph above the label */
 					const float frac = i == OSB_SQUARE ? 0.78f : i == OSB_TRIANGLE ? 0.60f : i == OSB_AERIAL ? 0.68f : 0.76f;
 					const ImVec2 ic(mid.x, mid.y - r * (mk == TI_KATANA ? 0.10f : mk == TI_CROSSED ? 0.12f : 0.20f));
 					if (mk < 0 || !touch_icon(dl, mk, ic, c.w * frac, ink))
 						if (ik >= 0) icon(ik, ic, r * (i == OSB_SQUARE ? 0.58f : i == OSB_TRIANGLE ? 0.40f : 0.50f), ink);
 				}
-				label_low(c, gray ? IM_COL32(255, 255, 255, A(OSB_GREY_ALPHA_BASE)) : ink, gray);
+				label_low(c, gray ? IM_COL32(255, 255, 255, A(OSB_GREY_ALPHA_BASE)) : ink, show_label, gray);
 			}
 		} else {   /* L, R, Select, Start, Lock-on, Limit: light rounded box, black name, glyph at the left */
 			/* v87 Macro Henshin: the tied-scroll grey circle fitted into the
@@ -4409,7 +4621,7 @@ static void build_osb(ImDrawList *dl, bool preview) {
 			 * atlas failure / a box resized too narrow to contain the
 			 * circle keeps the plain v86/v87 box fill. */
 			static const char *const def_lab2[] = {"Tenshin", "L", "R", "Block", "Lock", "Lock-on", "Limit", "Limit Break", "Select", "Start"};
-			bool user_lab2 = c.label[0] != 0;
+			bool user_lab2 = show_label && c.label[0] != 0;
 			for (const char *d : def_lab2) if (!std::strcmp(c.label, d)) user_lab2 = false;
 			const ImVec2 hcc(c.x + c.h * 0.52f, mid.y);
 			const float hr = c.h * 0.48f;
@@ -4421,20 +4633,23 @@ static void build_osb(ImDrawList *dl, bool preview) {
 			dl->AddRect(ImVec2(c.x, c.y), ImVec2(c.x + c.w, c.y + c.h), edge, c.h * 0.45f, 0, on && light ? lw * 1.9f : lw);
 			const bool henshin = henshin_ready &&
 				touch_icon_gray(dl, TG_HENSHIN, hcc, c.h * 0.96f,
-					on ? IM_COL32(178, 205, 255, A(OSB_GREY_ALPHA_BASE))
-					   : IM_COL32(255, 255, 255, A(OSB_GREY_ALPHA_BASE)));
-			if (henshin) {
+					on ? IM_COL32(178, 205, 255, A(OSB_GREY_IMAGE_ALPHA_BASE))
+					   : IM_COL32(255, 255, 255, A(OSB_GREY_IMAGE_ALPHA_BASE)));
+			if (henshin && show_label) {
 				float f = fs; ImVec2 ts = font->CalcTextSizeA(f, FLT_MAX, 0.0f, c.label);
 				const float avail = c.w - c.h * 1.05f;
 				if (ts.x > avail && ts.x > 0) { f *= avail / ts.x; ts = font->CalcTextSizeA(f, FLT_MAX, 0.0f, c.label); }
 				dl->AddText(font, f, ImVec2(c.x + c.h * 1.05f + (avail - ts.x) * 0.5f, c.y + (c.h - ts.y) * 0.5f), ink, c.label);
 			} else {
 				const int ik = icon_kind(i);
-				if (!user_lab2 && ik >= 0 && c.w > c.h * 1.6f) icon(ik, ImVec2(c.x + c.h * 0.55f, mid.y), c.h * 0.3f, ink);
-				label(c, ink);
+				if (!henshin && !user_lab2 && ik >= 0 && c.w > c.h * 1.6f) icon(ik, ImVec2(c.x + c.h * 0.55f, mid.y), c.h * 0.3f, ink);
+				label(c, ink, show_label);   /* Select/Start reach here with show_label always true */
 			}
 		}
-		if ((i == OSB_DPAD || i == OSB_LSTICK || i == OSB_RSTICK) && c.label[0]) label(c, ink);   /* v44: their user label (default is empty) */
+		if ((i == OSB_DPAD || i == OSB_LSTICK || i == OSB_RSTICK) && c.label[0]) label(c, ink, show_label);   /* v44: their user label (default is empty) */
+		if (c.disabled && editing) {   /* vc200 editor: red X over the ghost */
+			dl->AddLine(ImVec2(c.x, c.y), ImVec2(c.x + c.w, c.y + c.h), IM_COL32(255, 70, 60, 230), lw * 1.6f);
+			dl->AddLine(ImVec2(c.x + c.w, c.y), ImVec2(c.x, c.y + c.h), IM_COL32(255, 70, 60, 230), lw * 1.6f); }
 	}
 	if (preview && g_editor_fs && g_editor_sel >= 0 && g_editor_sel < OSB_N && L.c[g_editor_sel].w > 0) {
 		const OsbCtrl &c = L.c[g_editor_sel];   /* v109 gold selection ring */
@@ -4453,6 +4668,17 @@ static void build_editor(void) {
 	ImGuiIO &io = ImGui::GetIO();
 	const float em = ImGui::GetFontSize(), dw = io.DisplaySize.x, dh = io.DisplaySize.y;
 	ImDrawList *bgdl = ImGui::GetBackgroundDrawList();
+	/* movable panel: size/pos/rect first so tap test excludes it frame 1.
+	 * Height fits grip + selector/size + on/off + Reset/Cancel/Save with
+	 * padding/spacing below (was 6.2em: bottom row clipped on phone). */
+	const float pw = em * 32.0f < dw * 0.94f ? em * 32.0f : dw * 0.94f, ph = em * 8.2f;
+	if (g_editor_panel_x < 0) { g_editor_panel_x = (dw - pw) * 0.5f; g_editor_panel_y = dh - em * 0.5f - ph; }
+	if (g_editor_panel_x > dw - pw) g_editor_panel_x = dw - pw > 0 ? dw - pw : 0;
+	if (g_editor_panel_x < 0) g_editor_panel_x = 0;
+	if (g_editor_panel_y > dh - ph) g_editor_panel_y = dh - ph > 0 ? dh - ph : 0;
+	if (g_editor_panel_y < 0) g_editor_panel_y = 0;
+	g_editor_panel_rect[0] = g_editor_panel_x; g_editor_panel_rect[1] = g_editor_panel_y;
+	g_editor_panel_rect[2] = g_editor_panel_x + pw; g_editor_panel_rect[3] = g_editor_panel_y + ph;
 	/* v111: no backdrop -- buttons are placed over the visible game */
 	build_osb(bgdl, true);
 	{	/* hint, top centre */
@@ -4466,37 +4692,56 @@ static void build_editor(void) {
 	const int preset = mode == OSB_TOUCH_MACRO ? OSB_LAYOUT_MACRO : mode == OSB_TOUCH_MOBILE ? OSB_LAYOUT_MOBILE : osb_layout_preset_parse(settings_str("osb_layout_preset", "standard", cur, sizeof cur));
 	OsbLayout L; osb_layout_ex(&L, dw, dh, (float)settings_float("osb_size", 1.0), 1, preset);
 	window_osb_apply_custom(&L, dw, dh, mode);
-	if (g_editor_sel < 0 || g_editor_sel >= OSB_N || L.c[g_editor_sel].w <= 0) { g_editor_sel = 0; while (g_editor_sel < OSB_N && L.c[g_editor_sel].w <= 0) g_editor_sel++; }
-	const char *sel_label = g_editor_sel < OSB_N && L.c[g_editor_sel].label[0] ? L.c[g_editor_sel].label : osb_ctrl_name(g_editor_sel);
+	auto ed_selectable = [&](int i) { return i >= 0 && i < OSB_N && i != OSB_CAMERA && i != OSB_MENU && (L.c[i].w > 0 || (i == OSB_LIMIT && mode != OSB_TOUCH_EMULATOR)); };
+	if (!ed_selectable(g_editor_sel)) { g_editor_sel = 0; while (g_editor_sel < OSB_N && !ed_selectable(g_editor_sel)) g_editor_sel++; }
+	const char *sel_label = osb_ctrl_display_name(&L, g_editor_sel);
 	char sk[64]; std::snprintf(sk, sizeof sk, "osb_scale_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(g_editor_sel));
 	float sc = (float)settings_float(sk, 1.0); if (!(sc >= 0.5f)) sc = sc > 0 ? 0.5f : 1.0f; if (sc > 2.0f) sc = 2.0f;
-	const float pw = em * 30.0f < dw * 0.92f ? em * 30.0f : dw * 0.92f, ph = em * 4.6f;
-	ImGui::SetNextWindowPos(ImVec2(dw * 0.5f, dh - em * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+	ImGui::SetNextWindowPos(ImVec2(g_editor_panel_x, g_editor_panel_y), ImGuiCond_Always);
 	ImGui::SetNextWindowSize(ImVec2(pw, ph), ImGuiCond_Always);
 	ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::with_alpha(ui::surface, 0.94f));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 0.7f, em * 0.55f));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(em * 0.6f, em * 0.45f));
 	ImGui::Begin("##layout_editor", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar);
+	ImGui::PopStyleVar(2);
 	ImGui::PopStyleColor();
-	{	/* - name 100% + */
+	{	/* grip strip: drag whole panel out of the way, like Gintama */
+		ImGui::Button(ui_tr("ctrl.editor_drag_panel"), ImVec2(-FLT_MIN, em * 1.35f));
+		if (ImGui::IsItemActive()) { g_editor_panel_x += io.MouseDelta.x; g_editor_panel_y += io.MouseDelta.y; }
+	}
+	{	/* < - name 100% + > (vc200 < > cycle incl. off/Limit) */
 		char mid[96]; std::snprintf(mid, sizeof mid, "%s  %d%%", sel_label, (int)lroundf(sc * 100.0f));
 		const float bw = em * 3.2f, mw = ImGui::CalcTextSize(mid).x + em * 2.0f;
-		ImGui::SetCursorPosX((pw - (bw * 2 + mw + em * 1.2f)) * 0.5f);
-		if (ImGui::Button("-##edminus", ImVec2(bw, 0))) { settings_set_float(sk, osb_editor_scale_step(sc, -1)); }
+		ImGui::SetCursorPosX((pw - (bw * 4 + mw + em * 2.4f)) * 0.5f);
+		if (ImGui::Button("<##edprev", ImVec2(bw, em * 1.35f))) { do { g_editor_sel = (g_editor_sel + OSB_N - 1) % OSB_N; } while (!ed_selectable(g_editor_sel)); }
+		ImGui::SameLine(0, em * 0.6f);
+		if (ImGui::Button("-##edminus", ImVec2(bw, em * 1.35f))) { settings_set_float(sk, osb_editor_scale_step(sc, -1)); }
 		ImGui::SameLine(0, em * 0.6f);
 		ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(mid);
 		ImGui::SameLine(0, em * 0.6f);
-		if (ImGui::Button("+##edplus", ImVec2(bw, 0))) { settings_set_float(sk, osb_editor_scale_step(sc, 1)); }
+		if (ImGui::Button("+##edplus", ImVec2(bw, em * 1.35f))) { settings_set_float(sk, osb_editor_scale_step(sc, 1)); }
+		ImGui::SameLine(0, em * 0.6f);
+		if (ImGui::Button(">##ednext", ImVec2(bw, em * 1.35f))) { do { g_editor_sel = (g_editor_sel + 1) % OSB_N; } while (!ed_selectable(g_editor_sel)); }
+	}
+	{	/* vc200 on/off for the selected button; ghost + red X while off */
+		char ok[64], ov[16]; osb_on_key(ok, sizeof ok, mode, g_editor_sel);
+		int st = osb_on_parse(settings_str(ok, "", ov, sizeof ov));
+		bool on = st == 0 ? false : st == 1 ? true : L.c[g_editor_sel].w > 0;
+		char txt[96]; std::snprintf(txt, sizeof txt, "%s: %s##edonoff", sel_label, on ? "ON" : "OFF");
+		if (ImGui::Button(txt, ImVec2(-FLT_MIN, em * 1.35f))) settings_set_str(ok, on ? "0" : "1");
 	}
 	{	/* Reset / Cancel / Save */
-		const float bw = (pw - em * 4.4f) / 3.0f;
-		if (ImGui::Button(ui_tr("ctrl.editor_reset"), ImVec2(bw, 0))) {
+		const float bw = (pw - em * 2.6f) / 3.0f;
+		if (ImGui::Button(ui_tr("ctrl.editor_reset"), ImVec2(bw, em * 1.45f))) {
 			for (int i = 0; i < OSB_N; i++) { char k[64];
 				std::snprintf(k, sizeof k, "osb_pos_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(i)); settings_set_str(k, "");
-				std::snprintf(k, sizeof k, "osb_scale_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(i)); settings_set_str(k, ""); }
+				std::snprintf(k, sizeof k, "osb_scale_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(i)); settings_set_str(k, "");
+				osb_on_key(k, sizeof k, mode, i); settings_set_str(k, ""); }   /* vc200 Reset: all on again, Limit absent */
 		}
 		ImGui::SameLine(0, em * 0.6f);
-		if (ImGui::Button(ui_tr("ctrl.editor_cancel"), ImVec2(bw, 0))) editor_end(false);
+		if (ImGui::Button(ui_tr("ctrl.editor_cancel"), ImVec2(bw, em * 1.45f))) editor_end(false);
 		ImGui::SameLine(0, em * 0.6f);
-		if (ui::primary_button(ui_tr("ctrl.editor_save"), ImVec2(bw, 0))) editor_end(true);
+		if (ui::primary_button(ui_tr("ctrl.editor_save"), ImVec2(bw, em * 1.45f))) editor_end(true);
 	}
 	ImGui::End();
 }
@@ -4516,25 +4761,7 @@ static bool touch_screen_present(void) {
 	SDL_free(t);
 	return any;
 }
-extern "C" int window_osb_mode(void);   /* (UI-02e: the hint names the off switch while they can show) */
-/* (UI-02a, HINT-01) the game's first hint: every way to open the menu, this player's first (menu_hint.h) */
-static void menu_hint_body(char *body, size_t n) {
-#ifdef __ANDROID__
-	/* (v12) the phone's ways in, in the menu's language: the on-screen menu button / Back, a controller's
-	 * pair, and where the on-screen buttons are set (menu_hint.h's keyboard/mouse lines are not the phone's) */
-	snprintf(body, n, "%s\n%s", ui_tr("hint.android_touch"), ui_tr("hint.android_pad"));
-	if (window_osb_mode() != OSB_OFF) snprintf(body + strlen(body), n > strlen(body) ? n - strlen(body) : 0, "\n%s", ui_tr("hint.android_osb"));
-	return;
-#endif
-	const bool dump = !g_has_window;   /* (a dump: as a desktop with a keyboard and a mouse) */
-	const char *dp = std::getenv("RECOMP_OVERLAY_DUMP_NOPAD");   /* (a dump as on a PC without a controller) */
-	const bool pad = SDL_HasGamepad() && !(dp && *dp == '1'), touch = touch_screen_present();
-	menu_hint_text(body, n, dump || SDL_HasKeyboard(), dump || SDL_HasMouse(), pad ? player_pad_type() : -1, steam_deck(), touch, touch && !pad && window_osb_mode() != OSB_OFF);
-}
-static void menu_hint_toast(void) {
-	char body[224]; menu_hint_body(body, sizeof body);
-	overlay_toast_titled("Menu", body, TOAST_S);
-}
+/* v194: no first-play menu-hint toast (Nelliel); only the controller-connected note below stays */
 /* (HINT-01) a controller connected while the game runs: a short note with its own buttons for the menu (window.c's
  * SDL_EVENT_GAMEPAD_ADDED; the pads already there at the start are announced in the first seconds too -- not those) */
 static std::atomic<int> g_pad_hint_req;
@@ -4571,7 +4798,7 @@ static void build_touch_badge(ImDrawList *dl) {
 	dl->AddText(font, fs * 0.75f, ImVec2(x + (bw - t2.x) * 0.5f, y + pad + t1.y + gap), IM_COL32(235, 235, 240, 230), hint);
 }
 static void build_marks(void) {
-	ImDrawList *dl = g_intro ? ImGui::GetForegroundDrawList() : ImGui::GetBackgroundDrawList();   /* over the game's frame (LOAD), under the bar and its menus; over the touch card */
+	ImDrawList *dl = g_intro ? ImGui::GetForegroundDrawList() : ImGui::GetBackgroundDrawList();   /* over the game's frame (LOAD), under the bar and its menus; over the game */
 	if (g_full) { if (hud_gamehub_on()) build_hud_gamehub(dl); else build_perf_full(dl); }
 	else if (g_nosd) {   /* the overlay: a translucent dark panel at the top-left corner with the lines, as the bitmap version drew it (metrics.c); below the bar while that's down */
 		ImFont *font = ImGui::GetFont(); float fs = ImGui::GetFontSize() * 2.0f;   /* the embedded bitmap font at an integer multiple: crisp */
@@ -4780,6 +5007,10 @@ static void fb_launcher_start_tick(bool force) {
 			fprintf(stderr,
 			        "freebattle cover: wireless seq=%d di belakang cover/panel preload diabaikan (start launcher jalan)\\n",
 			        seq);
+		} else if (!fb_panel_open_allowed(fb_session_active())) {
+			fprintf(stderr,
+			        "freebattle mode: wireless seq=%d selagi sesi battle aktif DIABAIKAN, panel tidak bocor ingame (vc219-fix; panel hanya dari Nirkabel manual di luar sesi)\n",
+			        seq);
 		} else if (!settings_int("freebattle_active", 1) ||
 		           fb_session_pending_off()) {
 			fprintf(stderr,
@@ -4812,11 +5043,12 @@ static void build_closed(void) {
 	if (fb_cover_visible()) { build_fb_cover(w, hgt); return; }
 	if (g_has_window) {
 		pad_hint_maybe(t);   /* (HINT-01) */
-		if (!g_toast_checked) {   /* the hint, once per game, on this overlay's first windowed frame */
+		if (!g_toast_checked) {   /* v194: first play shows no tutorial/intro card and no hint toast (Nelliel);
+			 * mark the legacy keys shown once, silently, so nothing else revives them */
 			g_toast_checked = true;
-			if (!settings_has("touch_intro_shown")) {   /* the player's first game: the touch card first (it says where the menu is too) */
-				g_intro = true; g_paused = true; apply_pause();   /* (HINT-01: the start hint still comes once, at the next start -- it was marked shown here, and never came) */
-			} else if (!settings_has("menu_hint_shown")) { g_toast_until = t + TOAST_S; menu_hint_toast(); settings_set_int("menu_hint_shown", 1); save_settings(); }
+			if (!settings_has("touch_intro_shown") || !settings_has("menu_hint_shown")) {
+				settings_set_int("touch_intro_shown", 1); settings_set_int("menu_hint_shown", 1); save_settings();
+			}
 		}
 		const ImVec2 m = io.MousePos;
 		const bool inside = ImGui::IsMousePosValid(&m) && m.x >= 0 && m.x < w && m.y >= 0 && m.y < hgt;   /* (focused but outside the window, e.g. on the title bar: the backend reports a position there too) */
@@ -4839,7 +5071,7 @@ static void build_closed(void) {
 		if (g_touch_cursor && g_bar_vis <= 0 && !popup_open && !io.WantCaptureMouse) ImGui::SetMouseCursor(ImGuiMouseCursor_None);   /* (the touch mark stands in for it) */
 	} else {   /* headless (the dump): no pointer; RECOMP_OVERLAY_DUMP_UI says what to show */
 		if (g_force_bar) { g_bar_vis = 1; g_bar_want = true; }
-		if (g_force_toast) { g_toast_until = t + TOAST_S; g_force_toast = false; menu_hint_toast(); overlay_toast_titled("Balance", "[A] [D] tilt left / right", TOAST_S); }
+		if (g_force_toast) { g_force_toast = false; }   /* v194: dump "toast" shows nothing -- first-play hint removed */
 	}
 	{	/* the slide, at a fixed rate either way */
 		const float target = g_bar_want ? 1.0f : 0.0f, step = dt > 0.1f ? 1.0f : dt / SLIDE_S;
@@ -4876,7 +5108,6 @@ static void build_closed(void) {
 	}
 	if (g_bar_vis > 0) build_bar(w);
 	if (g_tab_a > 0) build_tab(w, t);
-	if (g_intro) build_intro();   /* (the touch card in place of the pause banner; the markers drawn over it) */
 	build_marks();
 	if (g_has_window) savedlg_ui_build(w, hgt);
 	if (g_has_window) imedlg_ui_build(w, hgt);   /* (HLE-LIB-05) */
@@ -4979,211 +5210,6 @@ void overlay_draw_prepared_pass(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *targe
 	overlay_draw_prepared(cmd, rp);
 	SDL_EndGPURenderPass(rp);
 }
-/* ---- the touch card (this file's header): the three ways to touch, the device last used highlighted */
-enum { DEV_KBM, DEV_PAD, DEV_TOUCH };
-static int g_intro_dev = -1; static double g_intro_done = -1;   /* the device highlighted (-1: not yet chosen); when the touch was made */
-static double g_intro_since = -1;   /* (INTRO-01) when the card first showed: it ends by itself after INTRO_SKIP_S */
-static double g_intro_at = -1;   /* headless (RECOMP_OVERLAY_DUMP_UI=intro@<seconds>): the moment of the loops drawn */
-extern "C" int window_touch_contacts(int port, int *keys, int *xs, int *ys, int max);
-/* the card's input icons: Kenney's Input Prompts (CC0), third_party/kenney-prompts/make.py's ICONS in this order, white
- * masks the card tints. Each pad family has seven from P_PAD: the left and right bumpers held and up, the south button
- * pressed and up, the left stick */
-enum { P_OPTION, P_OPTION_UP, P_ALT, P_ALT_UP, P_MOUSE, P_MOUSE_LEFT, P_MOUSE_RIGHT, P_FINGER, P_PAD, P_N = P_PAD + 3 * 7 };
-enum { PAD_L, PAD_L_UP, PAD_R, PAD_R_UP, PAD_A, PAD_A_UP, PAD_STICK };
-enum { FAM_PS, FAM_XBOX, FAM_SWITCH };
-static const int P_COLS = 8;
-static ImFontAtlasRectId g_prompts[3] = {ImFontAtlasRectId_Invalid, ImFontAtlasRectId_Invalid, ImFontAtlasRectId_Invalid};   /* 128, 64 and 32 pixels a cell */
-static void prompts_load(void) {   /* once, in a frame: the masks into ImGui's own font texture, which every path already draws from */
-	static bool tried; if (tried) return; tried = true;
-	int w, h, n; unsigned char *px = stbi_load_from_memory(prompts_png, (int)sizeof prompts_png, &w, &h, &n, 1);
-	if (!px) return;
-	ImFontAtlas *atlas = ImGui::GetIO().Fonts;
-	for (int l = 0; l < 3; l++) {
-		if (l) {   /* each level half the one before, a pixel the mean of four (in place: a write never passes a read) */
-			for (int y = 0; y < h / 2; y++) for (int x = 0; x < w / 2; x++) { const unsigned char *s = px + 2 * y * w + 2 * x; px[y * (w / 2) + x] = (unsigned char)((s[0] + s[1] + s[w] + s[w + 1] + 2) / 4); }
-			w /= 2; h /= 2;
-		}
-		ImFontAtlasRect r; g_prompts[l] = atlas->AddCustomRect(w, h, &r);   /* (queues its upload: the pixels are written before the frame renders) */
-		if (g_prompts[l] == ImFontAtlasRectId_Invalid) break;
-		ImTextureData *tex = atlas->TexData;   /* (after the add: it may have grown the texture) */
-		ImFontAtlasTextureBlockConvert(px, ImTextureFormat_Alpha8, w, (unsigned char *)tex->GetPixelsAt(r.x, r.y), tex->Format, tex->GetPitch(), w, h);
-	}
-	stbi_image_free(px);
-}
-static void prompt(ImDrawList *dl, int k, ImVec2 c, float size, ImU32 col) {   /* icon k, size across, centred on c */
-	const float fb = ImGui::GetIO().DisplayFramebufferScale.y, px = size * fb;
-	int l = px > 70 ? 0 : px > 35 ? 1 : 2;   /* the smallest level about as big as the size drawn: drawn down, sharp, never up */
-	while (l > 0 && g_prompts[l] == ImFontAtlasRectId_Invalid) l--;
-	ImFontAtlas *atlas = ImGui::GetIO().Fonts; ImFontAtlasRect r;
-	if (g_prompts[l] == ImFontAtlasRectId_Invalid || !atlas->GetCustomRect(g_prompts[l], &r)) return;
-	const int rows = (P_N + P_COLS - 1) / P_COLS;
-	const ImVec2 d((r.uv1.x - r.uv0.x) / P_COLS, (r.uv1.y - r.uv0.y) / rows), uv(r.uv0.x + k % P_COLS * d.x, r.uv0.y + k / P_COLS * d.y);
-	const ImVec2 p(roundf((c.x - size * 0.5f) * fb) / fb, roundf((c.y - size * 0.5f) * fb) / fb);   /* (on whole pixels: sharp) */
-	dl->AddImage(atlas->TexRef, p, ImVec2(p.x + size, p.y + size), uv, ImVec2(uv.x + d.x, uv.y + d.y), col);
-}
-static void pad_names(const char **l, const char **r, const char **a, bool *touchpad, int *fam) {   /* the first pad's own button names and icons */
-	*l = "L1"; *r = "R1"; *a = "Cross"; *touchpad = true; *fam = FAM_PS;   /* (the Vita's own names, and a DualShock 4's or DualSense's: unless the pad says otherwise) */
-	int n = 0; SDL_JoystickID *ids = SDL_GetGamepads(&n);
-	if (ids && n > 0) {
-		const SDL_GamepadType t = SDL_GetGamepadTypeForID(ids[0]);
-		if (t == SDL_GAMEPAD_TYPE_XBOX360 || t == SDL_GAMEPAD_TYPE_XBOXONE) { *l = "LB"; *r = "RB"; *a = "A"; *touchpad = false; *fam = FAM_XBOX; }
-		else if (t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || t == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR) { *l = "L"; *r = "R"; *a = "B"; *touchpad = false; *fam = FAM_SWITCH; }
-		else if (t == SDL_GAMEPAD_TYPE_PS3) *touchpad = false;
-	}
-	SDL_free(ids);
-}
-static float ease(float x) { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); }
-/* one device's demonstration at p (its top-left), w x h: its buttons doing the touch, beside a small Vita screen whose
- * marker is the one play draws (build_marks: front blue, rear orange). Played on a loop for the highlighted device,
- * the others at rest with their buttons down; the keyboard's and the pad's loops alternate the front and the rear */
-static void intro_demo(ImDrawList *dl, int dev, bool on, int fam, ImVec2 p, float w, float h, double t) {
-	const float em = ImGui::GetFontSize(), H = h * 0.74f, sw = h * 1.12f, sh = sw * 544 / 960;
-	const ImVec2 s0(p.x + w - sw, p.y + (h - sh) * 0.5f - em * 0.35f), s1(s0.x + sw, s0.y + sh);   /* the screen; its caption below */
-	const ImU32 idle = on ? ui::u32(ui::text, 0.92f) : ui::u32(ui::muted, 0.7f), lit = on ? ui::u32(ui::accent) : ui::u32(ui::text, 0.6f);
-	const float cy = (s0.y + s1.y) * 0.5f, step = H * 0.8f;   /* the icons' centre line, the screen's; their spacing (cells have margins) */
-	const double period = dev == DEV_PAD ? 3.6 : dev == DEV_KBM ? 3.0 : 2.0;
-	const float u = on ? (float)fmod(t, period) : dev == DEV_PAD ? 2.1f : dev == DEV_KBM ? 1.3f : 0.7f;   /* (at rest: the moment the touch lands) */
-	const bool rear = on && dev != DEV_TOUCH && ((long)(t / period) & 1);
-	dl->AddRectFilled(s0, s1, ui::u32(ui::bg, 0.85f), em * 0.25f);
-	dl->AddRect(s0, s1, on ? ui::u32(ui::text, 0.35f) : ui::u32(ui::muted, 0.3f), em * 0.25f, 0, 1.0f);
-	if (dev != DEV_TOUCH) {
-		const char *cap = rear ? "rear" : "front"; const float fs = em * 0.78f;
-		const ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(fs, FLT_MAX, 0.0f, cap);
-		dl->AddText(ImGui::GetFont(), fs, ImVec2((s0.x + s1.x - ts.x) * 0.5f, s1.y + em * 0.15f), ui::u32(ui::muted, on ? 1.0f : 0.7f), cap);
-	}
-	ImVec2 m(s0.x + sw * 0.62f, s0.y + sh * 0.45f); bool shown = false, pressed = false, cursor = false; float since = -1;   /* the marker; seconds since it pressed */
-	const float ex = s0.x - H * 0.3f;   /* where the icons end */
-	if (dev == DEV_KBM) {
-#ifdef __APPLE__
-		const int key = P_OPTION;
-#else
-		const int key = P_ALT;
-#endif
-		const bool held = u >= 0.35f && u < 2.5f, click = held && u >= 1.2f && u < 1.55f;
-		const ImVec2 kc(ex - step - H * 0.5f, cy + (held ? H * 0.03f : 0)), mc(ex - H * 0.5f, cy);
-		prompt(dl, held ? key : key + 1, kc, H, held ? lit : idle);
-		prompt(dl, P_MOUSE, mc, H, idle);
-		if (click) prompt(dl, rear ? P_MOUSE_RIGHT : P_MOUSE_LEFT, mc, H, lit);
-		if (held) { shown = true; const float k = ease((u - 0.35f) / 0.75f); m = ImVec2(s0.x + sw * (0.3f + 0.32f * k), s0.y + sh * (0.62f - 0.17f * k)); }
-		pressed = click; since = u >= 1.2f && held ? u - 1.2f : -1;
-	} else if (dev == DEV_PAD) {
-		const int base = P_PAD + fam * 7;
-		const bool held = u >= 0.3f && u < 3.0f, press = held && u >= 2.0f && u < 2.35f;
-		const float mv = u >= 0.7f && u < 1.7f ? sinf((u - 0.7f) * 3.14159f) : 0;   /* the stick pushed, up and to the right, and let go */
-		const ImVec2 bc(ex - 2 * step - H * 0.5f, cy + (held ? H * 0.03f : 0)), sc(ex - step - H * 0.5f + mv * H * 0.07f, cy - mv * H * 0.04f), ac(ex - H * 0.5f, cy);
-		prompt(dl, base + (rear ? (held ? PAD_R : PAD_R_UP) : (held ? PAD_L : PAD_L_UP)), bc, H, held ? lit : idle);
-		prompt(dl, base + PAD_STICK, sc, H, idle);
-		prompt(dl, base + (press ? PAD_A : PAD_A_UP), ac, press ? H * 0.92f : H, press ? lit : idle);
-		if (held) { shown = cursor = true; const float k = ease((u - 0.7f) / 1.0f); m = ImVec2(s0.x + sw * (0.5f + 0.14f * k), s0.y + sh * (0.5f - 0.08f * k)); }
-		pressed = press; since = held && u >= 2.0f ? u - 2.0f : -1;
-	} else {   /* a finger over the screen, coming down onto it */
-		const float down = u < 0.6f ? ease(u / 0.6f) : u < 0.95f ? 1 : 1 - ease((u - 0.95f) / 0.4f);
-		pressed = u >= 0.6f && u < 0.95f; shown = pressed; since = u >= 0.6f ? u - 0.6f : -1;
-		const float fh = H * 1.45f * (1.12f - 0.12f * down);   /* (the finger's icon is small in its cell; it shrinks as it comes down) */
-		prompt(dl, P_FINGER, ImVec2(m.x + fh * 0.02f, m.y + fh * 0.07f + (1 - down) * H * 0.18f), fh, idle);   /* (the fingertip sits at 0.48, 0.43 of the cell) */
-	}
-	const ImU32 mc = rear ? IM_COL32(255, 170, 60, 230) : IM_COL32(80, 200, 255, 230);
-	const float r = sh * (cursor ? 0.15f : 0.11f);
-	if (on && since >= 0 && since < 0.6f) dl->AddCircle(m, r * (1 + since * 3.0f), (mc & 0x00ffffff) | ((ImU32)(200 * (1 - since / 0.6f)) << 24), 0, 1.5f);   /* the touch's ripple */
-	if (shown) {
-		if (pressed) dl->AddCircleFilled(m, r, (mc & 0x00ffffff) | IM_COL32(0, 0, 0, 120));
-		dl->AddCircle(m, r, mc, 0, 1.6f);
-		if (cursor) { dl->AddLine(ImVec2(m.x - r * 1.5f, m.y), ImVec2(m.x + r * 1.5f, m.y), mc, 1.0f); dl->AddLine(ImVec2(m.x, m.y - r * 1.5f), ImVec2(m.x, m.y + r * 1.5f), mc, 1.0f); }
-	}
-}
-static void build_intro(void) {
-	const double t = g_intro_at >= 0 ? g_intro_at : ImGui::GetTime();
-	prompts_load();
-	if (g_has_window && (g_intro_dev < 0 || g_intro_done < 0))
-#ifdef __ANDROID__
-		g_intro_dev = SDL_HasGamepad() ? DEV_PAD : DEV_TOUCH;
-#else
-		g_intro_dev = window_kbm_active() ? DEV_KBM : DEV_PAD;   /* (the device last used, as play sees it; headless, the one asked for) */
-#endif
-	if (g_intro_done < 0 && g_has_window) {   /* a real touch on either panel, through the in-game path: done (its input says which device) */
-		int keys[8], xs[8], ys[8];
-		for (int port = 0; port < 2 && g_intro_done < 0; port++) {
-			const int n = window_touch_contacts(port, keys, xs, ys, 8);
-			if (n > 0) { const int k = keys[0]; g_intro_dev = k == 1 ? DEV_KBM : k >= 20 ? DEV_TOUCH : (k >= 4 && k <= 6) ? (window_kbm_active() ? DEV_KBM : DEV_PAD) : DEV_PAD; g_intro_done = t; }
-		}
-	} else if (g_has_window && g_intro_done >= 0 && t - g_intro_done > 1.2) intro_end();   /* (a moment to see it worked, then the game) */
-	if (g_has_window && g_intro_at < 0) {   /* (INTRO-01) untouched: it ends by itself */
-		if (g_intro_since < 0) g_intro_since = t;
-		if (g_intro_done < 0 && intro_timed_out(g_intro_since, t)) { intro_end(); return; }
-	}
-	const double left = g_intro_since >= 0 ? INTRO_SKIP_S - (t - g_intro_since) : INTRO_SKIP_S;
-	const char *pl, *pr, *pa; bool tp; int fam; pad_names(&pl, &pr, &pa, &tp, &fam);
-#ifdef __APPLE__
-	const char *alt = "Option";
-#else
-	const char *alt = "Alt";
-#endif
-	char kbm[200], padb[240];
-	snprintf(kbm, sizeof kbm, "Hold %s and click to touch the screen. Right-click instead to touch the rear pad.", alt);
-	snprintf(padb, sizeof padb, "Hold %s and steer the cursor with a stick, then press %s to touch. %s does the same on the rear pad.%s", pl, pa, pr, tp ? " The touchpad works too." : "");
-	const struct { const char *name, *how; } devs[3] = {{"With keyboard and mouse", kbm}, {"With a controller", padb}, {"On a touch screen", "Touch the picture, as you would the Vita's own screen."}};   /* (INTRO-01: "With ..." -- three ways to touch, not a choice of what to play with) */
-	const ImGuiViewport *vp = ImGui::GetMainViewport(); const float em = ImGui::GetFontSize();
-	ImGui::GetBackgroundDrawList()->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), ui::u32(ui::bg, 0.55f));   /* (the paused game, dimmed behind it) */
-	const float cw = fminf(vp->Size.x - 2 * em, 38 * em);
-	ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-	ImGui::SetNextWindowSizeConstraints(ImVec2(cw, 0), ImVec2(cw, vp->Size.y - 2 * em));
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.4f, em * 1.2f));
-	ImGui::Begin("##touchcard", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);   /* (a click anywhere, the card too, is a touch) */
-	ui::heading(g_intro_done < 0 ? "How to touch the screen" : "That's it", em * 1.35f);
-	ui::muted_wrapped("Vita games are played with the touch screen as well as buttons. Here's how to touch it:");
-	ImGui::Dummy(ImVec2(0, em * 0.2f));
-	const float dh = em * 3.8f, dw = dh * 3.3f;   /* each row's demonstration strip (intro_demo), at its right */
-	for (int d =
-#ifdef __ANDROID__
-		1   /* (v12: no keyboard-and-mouse row on the phone) */
-#else
-		0
-#endif
-		; d < 3; d++) {
-		const bool on = d == g_intro_dev;
-		ImGui::PushStyleColor(ImGuiCol_ChildBg, on ? ui::with_alpha(ui::accent, 0.13f) : ui::card);
-		ImGui::PushStyleColor(ImGuiCol_Border, on ? ui::with_alpha(ui::accent, 0.55f) : ui::border);
-		ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, em * 0.4f);
-		char id[16]; snprintf(id, sizeof id, "##dev%d", d);
-		ImGui::BeginChild(id, ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders);
-		const ImVec2 at = ImGui::GetCursorScreenPos(); const float avail = ImGui::GetContentRegionAvail().x;
-		ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + avail - dw - em);
-		ImGui::BeginGroup();
-		ImGui::PushStyleColor(ImGuiCol_Text, on ? ui::accent : ui::text); ImGui::TextUnformatted(devs[d].name); ImGui::PopStyleColor();
-		ImGui::PushStyleColor(ImGuiCol_Text, on ? ui::text : ui::muted); ImGui::TextWrapped("%s", devs[d].how); ImGui::PopStyleColor();
-		ImGui::EndGroup(); ImGui::PopTextWrapPos();
-		const float th = ImGui::GetItemRectSize().y;
-		if (th < dh) ImGui::Dummy(ImVec2(0, fmaxf(0, dh - th - ImGui::GetStyle().ItemSpacing.y)));
-		intro_demo(ImGui::GetWindowDrawList(), d, on, fam, ImVec2(at.x + avail - dw, at.y + (fmaxf(th, dh) - dh) * 0.5f), dw, dh, t);
-		ImGui::EndChild();
-		ImGui::PopStyleVar(); ImGui::PopStyleColor(2);
-	}
-	ImGui::Dummy(ImVec2(0, em * 0.2f));
-	if (g_intro_done < 0) {
-		char go[96]; snprintf(go, sizeof go,
-#ifdef __ANDROID__
-			"Try a touch now to start playing (by itself in %d s)."
-#else
-			"Try a touch now, or press any key or button to start playing (by itself in %d s)."
-#endif
-			, (int)ceil(left > 0 ? left : 0));
-		ImGui::PushStyleColor(ImGuiCol_Text, ui::accent); ImGui::TextWrapped("%s", go); ImGui::PopStyleColor();
-	} else ImGui::TextUnformatted("Back to the game.");
-	ui::muted_wrapped("You don't choose anything here: every way works whenever you like.");
-	{	/* (HINT-01) every way to open the menu, as the start hint says it -- the ways this player has now first */
-		char body[224]; menu_hint_body(body, sizeof body);
-		ImGui::Dummy(ImVec2(0, em * 0.15f));
-		ImGui::TextUnformatted("The menu, with every control:");
-		for (char *l = body; l && *l;) {
-			char *nl = strchr(l, '\n'); if (nl) *nl = 0;
-			std::string plain; for (const char *c = l; *c; c++) if (*c != '[' && *c != ']') plain += *c;   /* (no key caps here) */
-			ImGui::Bullet(); ui::muted_wrapped(plain.c_str());
-			l = nl ? nl + 1 : nullptr;
-		}
-	}
-	ImGui::End();
-	ImGui::PopStyleVar();
-}
 /* ---- the shader prep card and its corner line (this file's header) */
 static void fmt_count(char *out, size_t n, int v) {   /* 5837 -> "5,837" */
 	char d[16]; snprintf(d, sizeof d, "%d", v); const int len = (int)strlen(d); size_t o = 0;
@@ -5191,7 +5217,7 @@ static void fmt_count(char *out, size_t n, int v) {   /* 5837 -> "5,837" */
 	out[o] = 0;
 }
 static void build_prep_corner(float w, float hgt, int done, int total) {
-	char line[64]; snprintf(line, sizeof line, "Building shaders %d%%", total ? (int)(100.0 * done / total) : 0);
+	char line[64]; snprintf(line, sizeof line, "Kompilasi shader %d%%", total ? (int)(100.0 * done / total) : 0);
 	ImFont *font = ImGui::GetFont(); const float fs = ImGui::GetFontSize(), pad = fs * 0.5f;
 	const ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, line);
 	const ImVec2 p0(w - sz.x - 3 * pad, hgt - sz.y - 3 * pad), p1(w - pad, hgt - pad);
@@ -5218,25 +5244,25 @@ static void build_prep(void) {
 	ImGui::SetNextWindowSizeConstraints(ImVec2(cw, 0), ImVec2(cw, vp->Size.y - 2 * em));
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.4f, em * 1.2f));
 	ImGui::Begin("##prepcard", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
-	ui::heading("Preparing shaders", em * 1.35f);
+	ui::heading("Menyiapkan semua shader", em * 1.35f);
 	const char *game = std::getenv("RECOMP_GAME_NAME"); char body[256];
-	snprintf(body, sizeof body, "Building %s's shaders for this computer, so it plays without pauses. This happens once: later starts are quick.", game && *game ? game : "the game");
+	snprintf(body, sizeof body, "Pertama kali main: semua shader %s dari file game dikompilasi dulu supaya main tidak jeda-jeda. Ini sekali saja, start berikutnya langsung.", game && *game ? game : "game");
 	ImGui::TextWrapped("%s", body);
 	ImGui::Dummy(ImVec2(0, em * 0.3f));
-	char a[16], b[16], over[48]; fmt_count(a, sizeof a, done); fmt_count(b, sizeof b, total); snprintf(over, sizeof over, "%s of %s", a, b);
+	char a[16], b[16], over[48]; fmt_count(a, sizeof a, done); fmt_count(b, sizeof b, total); snprintf(over, sizeof over, "%s dari %s", a, b);
 	ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ui::accent);
 	ImGui::ProgressBar(total ? (float)done / (float)total : 0.0f, ImVec2(-1, em * 1.4f), over);
 	ImGui::PopStyleColor();
 	char left[64];
-	if (eta < 0) snprintf(left, sizeof left, "Working out the time left");
-	else if (eta < 60) snprintf(left, sizeof left, "Less than a minute left");
-	else snprintf(left, sizeof left, "About %d minute%s left", (int)ceil(eta / 60), eta > 60 ? "s" : "");
+	if (eta < 0) snprintf(left, sizeof left, "Menghitung sisa waktu");
+	else if (eta < 60) snprintf(left, sizeof left, "Kurang dari semenit lagi");
+	else snprintf(left, sizeof left, "Sekitar %d menit lagi", (int)ceil(eta / 60));
 	ui::muted_wrapped(left);
 	ImGui::Dummy(ImVec2(0, em * 0.4f));
 	if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-	if (ImGui::Button("Skip")) overlay_close();   /* (closing is Skip: overlay_close) */
+	if (ImGui::Button("Lewati")) overlay_close();   /* (closing is Skip: overlay_close) */
 	ImGui::Dummy(ImVec2(0, em * 0.2f));
-	ui::muted_wrapped("Skipping starts the game now. You may see short pauses until the shaders are built: they keep building while you play.");
+	ui::muted_wrapped("Lewati langsung main sekarang. Shader tetap dikompilasi di belakang, mungkin ada jeda singkat sampai selesai.");
 	ImGui::End();
 	ImGui::PopStyleVar();
 }
@@ -5378,8 +5404,8 @@ int overlay_prepare(SDL_GPUCommandBuffer *cmd, uint32_t w, uint32_t h, double dt
 /* RECOMP_OVERLAY_DUMP (window.c): deliberately bypasses overlay_is_open() -- this must never be the
  * thing that makes the rest of the host think the menu is open (display.c's pause gate, window.c's
  * input routing and audio mute all key off that flag, not off anything here). `ui` (overlay.h): NULL
- * or "menu" the full menu; "bar" the menu bar down; "Game"/"View"/"Controls"/"Help" the bar with that
- * menu open; "toast" the first-launch hint and the pull tab. */
+ * or "menu" the full menu; "bar" the menu bar down; "Game"/"View"/"Controls" the bar with that
+ * menu open; "toast" nothing since v194 (first-play hint removed). */
 /* one headless frame of `build`, on a command buffer of its own when drawn (the SDLGPU3 backend keeps one
  * vertex/index buffer set and one texture-upload path per frame: one drawn frame per command buffer, as
  * the interactive present loop does, keeps a later frame's uploads out of an earlier frame's draws) */
@@ -5396,7 +5422,8 @@ void overlay_render_forced(SDL_GPUDevice *device, SDL_GPUTexture *target, uint32
 	g_nmarks = 0; g_rear[2] = 0; g_nosd = 0; g_nft = 0; g_full = false;
 	if (!ui || !*ui || !strncmp(ui, "menu", 4)) {
 		/* "menu:<tab>" opens the full menu on that page (the tab bar applies a selection on its next layout) */
-		if (ui && ui[4] == ':') for (int i = 0; i < TAB_N; i++) if (!strcmp(ui + 5, g_tab_names[i])) g_select_tab = i;
+		if (ui && ui[4] == ':') { for (int i = 0; i < TAB_N; i++) if (!strcmp(ui + 5, g_tab_names[i])) g_select_tab = i;
+			if (!strcmp(ui + 5, "Help")) g_select_tab = TAB_GAME; }   /* v194: old dump name; language/info/reset live at the end of Game */
 		/* three frames, the last one drawn: a window ImGui has never seen before (every window here, this
 		 * context's first and only frame otherwise) renders nothing on its own first Begin/End -- auto-fit
 		 * sizing and the font atlas's GPU texture both need one full frame to settle before anything is
@@ -5419,13 +5446,6 @@ void overlay_render_forced(SDL_GPUDevice *device, SDL_GPUTexture *target, uint32
 	if (!strcmp(ui, "quit")) { for (int i = 0; i < 3; i++) forced_frame(device, target, w, h, i == 2, build_quit); return; }   /* (the quit card) */
 	if (!strcmp(ui, "layout")) { for (int i = 0; i < 3; i++) forced_frame(device, target, w, h, i == 2, build_layout); return; }   /* (the layout card: RECOMP_GAME_NAME names the game) */
 	if (!strcmp(ui, "prep")) { g_prep_demo[0] = 1240; g_prep_demo[1] = 5837; g_prep_demo[2] = 372; for (int i = 0; i < 3; i++) forced_frame(device, target, w, h, i == 2, build_prep); g_prep_demo[0] = -1; return; }   /* (the shader prep card, example numbers) */
-	if (!strncmp(ui, "intro", 5)) {   /* "intro", "intro:pad", "intro:touch": the touch card with that device highlighted; "@<seconds>" after it, that moment of its loop */
-		const char *at = strchr(ui, '@');
-		g_intro_dev = !strncmp(ui, "intro:pad", 9) ? DEV_PAD : !strncmp(ui, "intro:touch", 11) ? DEV_TOUCH : DEV_KBM; g_intro_done = -1; g_intro_at = at ? atof(at + 1) : 0;
-		for (int i = 0; i < 3; i++) forced_frame(device, target, w, h, i == 2, build_intro);
-		g_intro_dev = -1; g_intro_at = -1;
-		return;
-	}
 	if (!strncmp(ui, "touch:", 6)) { g_force_touch_badge = !strcmp(ui + 6, "rear") ? 2 : 1; for (int i = 0; i < 3; i++) forced_frame(device, target, w, h, i == 2, build_closed); g_force_touch_badge = 0; return; }   /* (UI-02d) the touch badge */
 	if (!strcmp(ui, "osb")) { g_force_osb = true; for (int i = 0; i < 3; i++) forced_frame(device, target, w, h, i == 2, build_closed); g_force_osb = false; return; }   /* (UI-01n) the on-screen buttons */
 	if (!strcmp(ui, "toast")) g_force_toast = true;

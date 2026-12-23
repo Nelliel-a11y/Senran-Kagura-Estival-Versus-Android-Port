@@ -39,6 +39,60 @@ int main(void) {
 		       (unsigned long long)jobs[i].elapsed_us);
 		failed |= jobs[i].completed != ITERATIONS || jobs[i].wrong != 0;
 	}
+	/* by_work TLS cache: hit serves the same Obj; delete+recreate at the
+	 * same work area must serve the NEWEST incarnation, never the cached
+	 * deleted one; a duplicate create without delete also wins. */
+	{
+		uint64_t h0, m0, h1, m1;
+		test_waitstats_on = 1;   /* vc203: hit/miss counters are Diagnostik-only */
+		kernel_by_work_stats(&h0, &m0);
+		Obj *a = by_work(0x2000, LWMUTEX);
+		if (!a) { Obj *t = new_obj_at(LWMUTEX, 0, 2, 0x2000); obj_put(t); a = by_work(0x2000, LWMUTEX); }
+		Obj *a2 = by_work(0x2000, LWMUTEX);
+		failed |= !a || a2 != a;
+		kernel_by_work_stats(&h1, &m1);
+		printf("bywork cache: hits +%llu misses +%llu\n",
+		       (unsigned long long)(h1 - h0), (unsigned long long)(m1 - m0));
+		failed |= h1 <= h0;   /* second lookup was a hit (cache on by default) */
+		obj_put(a2);
+		obj_delete(a); unlink_work(a); obj_put(a);
+		Obj *b = new_obj_at(LWMUTEX, 0, 2, 0x2000); obj_put(b);
+		Obj *b2 = by_work(0x2000, LWMUTEX);
+		failed |= !b2 || b2 == a || b2->deleted;
+		Obj *dup = new_obj_at(LWMUTEX, 0, 2, 0x2000); obj_put(dup);
+		Obj *d2 = by_work(0x2000, LWMUTEX);
+		failed |= d2 != dup;   /* newest-first, cache invalidated by create */
+		obj_put(b2); obj_put(d2);
+		/* vc203 wider cache: cycling 16 work areas (CRI lock-pair shape)
+		 * must mostly hit on the second cycle; the old 4-entry cache
+		 * missed nearly all of them. Per-kind generation: LWCOND churn
+		 * must not invalidate a cached LWMUTEX entry. */
+		Obj *many[16];
+		for (int i = 0; i < 16; i++) { many[i] = new_obj_at(LWMUTEX, 0, 2, 0x3000 + (uint32_t)i * 0x40); obj_put(many[i]); }
+		for (int i = 0; i < 16; i++) { Obj *o = by_work(0x3000 + (uint32_t)i * 0x40, LWMUTEX); failed |= o != many[i]; obj_put(o); }
+		kernel_by_work_stats(&h0, &m0);
+		for (int i = 0; i < 16; i++) { Obj *o = by_work(0x3000 + (uint32_t)i * 0x40, LWMUTEX); failed |= o != many[i]; obj_put(o); }
+		kernel_by_work_stats(&h1, &m1);
+		printf("bywork 16-cycle: hits +%llu misses +%llu\n",
+		       (unsigned long long)(h1 - h0), (unsigned long long)(m1 - m0));
+		failed |= (h1 - h0) < 12;
+		Obj *keep = by_work(0x2000, LWMUTEX); obj_put(keep);
+		for (int i = 0; i < 8; i++) { Obj *cd = new_obj_at(LWCOND, 0, 0, 0x8000); unlink_work(cd); obj_delete(cd); obj_put(cd); }
+		kernel_by_work_stats(&h0, &m0);
+		Obj *again = by_work(0x2000, LWMUTEX);
+		kernel_by_work_stats(&h1, &m1);
+		failed |= again != keep || (h1 - h0) != 1;   /* cond churn did not evict the mutex entry */
+		obj_put(again);
+		test_waitstats_on = 0;
+		/* vc203 objev lock-free counter: exact count, no klock */
+		for (int i = 0; i < 1000; i++) objev_count(0x4002f001u);
+		uint64_t evn = 0;
+		for (int i = 0; i < OBJEV; i++)
+			if (__atomic_load_n(&objev[i].uid, __ATOMIC_RELAXED) == 0x4002f001u)
+				evn = __atomic_load_n(&objev[i].n, __ATOMIC_RELAXED);
+		printf("objev lock-free: n=%llu\n", (unsigned long long)evn);
+		failed |= evn != 1000;
+	}
 	/* Exercise the real handlers: disabled counters stay zero, enabled counters
 	 * count both an entry and its return once per completed lookup. */
 	Cpu c = {0};

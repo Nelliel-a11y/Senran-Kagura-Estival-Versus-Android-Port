@@ -14,4 +14,21 @@ static inline int audio_pace_margin(int depth, int buffer_bytes, int device_byte
 	if (m < device_bytes + buffer_bytes) m = device_bytes + buffer_bytes;
 	return m;
 }
+/* How long the pacing wait may sleep before re-checking the queue, instead
+ * of polling every 1 ms (CRI audit, G85: the Atom thread shares cpu7 with
+ * window/CpuFunc at nice -16, so ~1000 wakeups/s preempt them for nothing;
+ * a 256-sample grain at 48 kHz only needs a decision every 5.3 ms). The
+ * device drains in real time, so the queue crosses `target` after
+ * excess/bytes_per_ms; sleeping to that crossing (then 1 ms polls if the
+ * device pulls in chunks) returns no later than the old 1 ms poll did, and the queue target
+ * itself is unchanged -- continuity and A/V delay are exactly as before,
+ * only the wakeup count drops (~5x per grain). Capped at 5 ms so a pause
+ * or a stalled device is still noticed promptly; never below the old 1 ms. */
+static inline int audio_pace_sleep_ms(int queued, int target, int bytes_per_ms) {
+	if (bytes_per_ms <= 0 || queued <= target) return 1;
+	int ms = (queued - target - 1) / bytes_per_ms;   /* wake at the crossing ms, as the 1 ms poll returned then */
+	if (ms < 1) ms = 1;
+	if (ms > 5) ms = 5;
+	return ms;
+}
 #endif

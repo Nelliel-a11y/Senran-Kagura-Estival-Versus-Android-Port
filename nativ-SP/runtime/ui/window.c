@@ -66,9 +66,14 @@
 #include "intro_skip.h"   /* (INTRO-01) which press ends the first-start touch card */
 #include "kb_bind.h"
 #include "present_grid.h"   /* Senran v91: absolute present slot grid + full-rect snap */   /* (KB-MAP) the keyboard's bindings: the table, Vita3K's default keys */
+#include "chain_stats.h"   /* vc215-fix2: acquire wait split (fence/lock/sweep/swap/relock) */
 #include "pad_rows.h"   /* (MAP-UI) the controller rows as the menus show them */
 #include "stick_curve.h"
 #include "frame_rates.h"   /* Senran v90: Native 45 + framegen multiplier matrix (fg_*) */   /* (UI-04b) each stick's sensitivity and dead zone */
+#ifdef __ANDROID__
+#include <jni.h>   /* panel_refresh_hz: actual display Hz from NativActivity.displayRefreshHz */
+#include <SDL3/SDL_system.h>
+#endif
 
 enum { SELECT = 0x1, START = 0x8, UP = 0x10, RIGHT = 0x20, DOWN = 0x40, LEFT = 0x80, LTRIG = 0x100, RTRIG = 0x200,
        TRIANGLE = 0x1000, CIRCLE = 0x2000, CROSS = 0x4000, SQUARE = 0x8000,
@@ -248,7 +253,7 @@ void window_osb_apply_custom(OsbLayout *L, float w, float h, int mode) {
 	 * Any settings write (drag edit, sliders, reset) bumps the gen and the next
 	 * apply re-reads, so editing stays live. */
 	struct OsbCustom { unsigned gen; int valid; unsigned macro_bits[OSB_CUSTOM_N];
-		char label[OSB_N][32]; float scale[OSB_N]; float alpha[OSB_N]; double fx[OSB_N], fy[OSB_N]; };   /* v86: per-button opacity back (v49 keys, cached here like pos/scale/label, so drawing pays no per-frame settings lookup) */
+		char label[OSB_N][32]; float scale[OSB_N]; float alpha[OSB_N]; double fx[OSB_N], fy[OSB_N]; int on[OSB_N]; };   /* vc200 on: -1 unset, 0 off, 1 explicit on */   /* v86: per-button opacity back (v49 keys, cached here like pos/scale/label, so drawing pays no per-frame settings lookup) */
 	static struct OsbCustom cache[3];
 	if (mode < 0 || mode > 2) mode = 0;
 	struct OsbCustom *C = &cache[mode];
@@ -260,7 +265,7 @@ void window_osb_apply_custom(OsbLayout *L, float w, float h, int mode) {
 			C->macro_bits[n] = (unsigned)strtoul(settings_str(k, "", v, sizeof v), NULL, 16) & 0xF3F9u;
 		}
 		for (int i = 0; i < OSB_N; i++) {
-			if (i == OSB_CAMERA) { C->label[i][0] = 0; C->scale[i] = 1.0f; C->alpha[i] = 1.0f; C->fx[i] = C->fy[i] = -1; continue; }   /* v57 bisect */
+			if (i == OSB_CAMERA) { C->label[i][0] = 0; C->scale[i] = 1.0f; C->alpha[i] = 1.0f; C->fx[i] = C->fy[i] = -1; C->on[i] = -1; continue; }   /* v57 bisect */
 			char lk[64], lv[32]; snprintf(lk, sizeof lk, "osb_label_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(i));
 			const char *t = settings_str(lk, "", lv, sizeof lv);
 			int j = 0; for (; t[j] && j < 24; j++) C->label[i][j] = (t[j] < 32 || t[j] == 127) ? ' ' : t[j];
@@ -270,12 +275,18 @@ void window_osb_apply_custom(OsbLayout *L, float w, float h, int mode) {
 			C->scale[i] = sc;
 			char ak[64]; osb_alpha_key(ak, sizeof ak, mode, i);   /* v86: osb_alpha_<mode>_<name>, Aerial included via osb_ctrl_name */
 			{ char av[32]; C->alpha[i] = osb_alpha_parse(settings_str(ak, "1", av, sizeof av)); }
+			char ok[64], ov[16]; osb_on_key(ok, sizeof ok, mode, i);   /* vc200 osb_on_<mode>_<name> */
+			C->on[i] = osb_on_parse(settings_str(ok, "", ov, sizeof ov));
 			char k[64], v[64]; double fx = -1, fy = -1;
 			snprintf(k, sizeof k, "osb_pos_%s_%s", osb_touch_mode_name(mode), osb_ctrl_name(i));
 			if (sscanf(settings_str(k, "", v, sizeof v), "%lf,%lf", &fx, &fy) != 2) fx = fy = -1;
 			C->fx[i] = fx; C->fy[i] = fy;
 		}
 	}
+	{ static unsigned said_gen[3]; if (said_gen[mode] != gen + 1) { said_gen[mode] = gen + 1;   /* vc200 log proof, once per settings change */
+		char off[256]; int n = 0; off[0] = 0;
+		for (int i = 0; i < OSB_N; i++) if (C->on[i] == 0 && osb_on_toggleable(i)) n += snprintf(off + n, sizeof off - n, "%s%s", n ? "," : "", osb_ctrl_name(i));
+		fprintf(stderr, "    controls: osb_on %s off=[%s]\n", osb_touch_mode_name(mode), off); } }
 	/* v44 custom macro slots: activated here (the one place draw + hit both pass
 	 * through) with a default box top-centre; pos/scale/label below then apply. */
 	for (int n = 0; n < OSB_CUSTOM_N; n++) {
@@ -287,8 +298,16 @@ void window_osb_apply_custom(OsbLayout *L, float w, float h, int mode) {
 		c->x = w * (0.38f + 0.08f * (n % 4)) - sz * 0.5f;
 		c->y = h * (n < 4 ? 0.16f : 0.30f) - sz * 0.5f;
 	}
+	/* v197: the Mobile default hides Limit (fresh/reset); a saved custom
+	 * Limit (its own pos/scale keys) is restored first so the loop below
+	 * applies its saved label/scale/centre/opacity exactly as before.
+	 * No saved Limit placement = no button; nothing written or deleted. */
+	if (mode == OSB_TOUCH_MOBILE && C->on[OSB_LIMIT] != 0)
+		osb_mobile_limit_restore_ex(L, C->fx[OSB_LIMIT], C->fy[OSB_LIMIT],
+					 C->scale[OSB_LIMIT], C->on[OSB_LIMIT] == 1);   /* vc200: explicit ON restores Limit; OFF hides even a saved custom one */
 	for (int i = 0; i < OSB_N; i++) {
 		L->c[i].alpha = C->alpha[i];   /* v86: drawing only; hit-testing never reads it */
+		L->c[i].disabled = C->on[i] == 0 && osb_on_toggleable(i);   /* vc200 off: box kept for editor/settings, draw+hit skip it (menu/camera never) */
 		if (L->c[i].w <= 0) continue;
 		if (C->label[i][0]) L->c[i].label = C->label[i];
 		/* v43 per-button size around the centre; Menu stays fixed. */
@@ -341,10 +360,12 @@ static void osb_macro_tick(void);   /* v123: defined after osb_dlg_feed; the loo
 static void osb_update(void) {   /* the fingers on them -> the buttons, the sticks, what's drawn pressed */
 	unsigned bits = 0, held = 0; int on[2] = {0, 0};
 	int frantic_held = 0, aerial_held = 0;   /* v123: two-step macros, bits from the sequences below, not osb_bits */
+	if (joy_active && osb_L.c[OSB_LSTICK].disabled) { joy_active = joy_pending = 0; }   /* vc200 analog off mid-drag */
 	if (joy_active) { OsbCtrl *jc = &osb_L.c[OSB_LSTICK]; jc->x = joy_bx - jc->w * 0.5f; jc->y = joy_by - jc->h * 0.5f; }   /* v41: the floating base, wherever the layout was recomputed since */
 	for (int i = 0; i < ST_FINGERS; i++) {
 		if (!osb_fdown[i]) continue;
-		const int c = osb_fctl[i]; held |= 1u << c;
+		const int c = osb_fctl[i]; if (c >= 0 && c < OSB_N && osb_L.c[c].disabled) continue;   /* vc200 turned off mid-hold */
+		held |= 1u << c;
 		if (c == OSB_FRANTIC) { frantic_held = 1; continue; }
 		if (c == OSB_AERIAL) { aerial_held = 1; continue; }
 		if (c == OSB_LSTICK || c == OSB_RSTICK) {
@@ -515,21 +536,23 @@ static void raw_look_toggle(void) {
 }
 static int kb_find(SDL_Keycode k) { for (int i = 0; i < KB_N; i++) if (kb_binds[i].kc == k && k != SDLK_UNKNOWN) return i; return -1; }
 
-/* ---- aspect modes (the overlay's Display page, settings key "aspect"): how the Vita's 960x544
- * picture meets a window of any other shape. fit (today's default): letterbox, the whole picture
- * visible, bars where it doesn't reach. stretch: fills the window, non-uniform scale, no bars, the
- * picture distorted. fill: uniform scale to cover the window with no bars, cropping whatever
- * overhangs on one axis, centred. One function computes both rects (the window.c present loop's
- * blit source/destination AND mouse_to_touch's inverse of it) so a touch always lands under the
- * pixel it looks like it's under, in every mode -- see present_rect's own comment. */
-enum { ASPECT_FIT, ASPECT_STRETCH, ASPECT_FILL };
+/* ---- picture fit: forced Pas (fit) only. The old Penyesuaian gambar
+ * (fit/stretch/fill) and Widescreen rows are one Hor+ setting now
+ * (aspect_ratio below: Mati/16:10/3:2/21:9/32:9/Jendela, default
+ * native/Asli). Stretch (squash) and fill (crop) are gone: present_rect
+ * always letterboxes the whole picture, Hor+ widens the view instead,
+ * and a movie/cutscene always presents FIT at its native ratio.
+ * A saved aspect=stretch/fill migrates to aspect=fit at startup
+ * (window_open, logged). One function computes both rects (the present
+ * loop's blit AND mouse_to_touch's inverse) so a touch always lands
+ * under the pixel it looks like it's under. */
+enum { ASPECT_FIT };
 static int aspect_mode = ASPECT_FIT;
-static const char *aspect_name(int m) { return m == ASPECT_STRETCH ? "stretch" : m == ASPECT_FILL ? "fill" : "fit"; }
+static const char *aspect_name(int m) { (void)m; return "fit"; }
 int window_get_aspect(void) { return aspect_mode; }
-void window_set_aspect(int mode) {
-	if (mode < ASPECT_FIT || mode > ASPECT_FILL) return;
-	aspect_mode = mode;
-	settings_set_str("aspect", aspect_name(mode)); settings_save();
+void window_set_aspect(int mode) {   /* kept for callers: fit is forced */
+	(void)mode; aspect_mode = ASPECT_FIT;
+	settings_set_str("aspect", "fit"); settings_save();
 }
 int window_fullscreen_flag = -1;   /* (RECOMPLAUNCHER-01 L4) the game's --fullscreen 1 / --windowed 0 (main.c), -1 the setting */
 static int fs_flag_pending;
@@ -584,30 +607,20 @@ float window_aspect_widen(void) { float a = aspect_k_applied; return a > 0 ? a :
 float window_aspect_present_k(void) { return aspect_movie_native ? 1.0f : window_aspect_widen(); } /* v78 */
 float window_aspect_apply_from_hook(void) { float k = window_aspect_desired(); aspect_k_applied = k; return k; }
 void window_aspect_seed_applied(void) { aspect_k_applied = window_aspect_desired(); }
-/* the visible source sub-rect (sx,sy,sw,sh: fit/stretch show it all; fill crops it, centred, to the
- * window's own aspect) and where it lands in the window (dx,dy,dw,dh) -- source and window sizes in
+/* the visible source sub-rect (sx,sy,sw,sh: Pas shows it all, never cropped)
+ * and where it lands in the window (dx,dy,dw,dh) -- source and window sizes in
  * any consistent unit (window points for mouse_to_touch's 960x544; actual texture pixels, which may
  * be render-scaled, for the present loop's blit): the aspect ratio is the same either way (960:544),
  * so both callers get the same rects as fractions of their own inputs. */
 static void present_rect_ex(float ww, float wh, float sw, float sh, float k, int movie,
                           float *sx, float *sy, float *sw_out, float *sh_out,
                           float *dx, float *dy, float *dw, float *dh) {
-	/* v80: a movie frame (16:9 source) always presents FIT at its native ratio,
-	 * whatever picture mode (stretch/fill) the player picked -- never stretched,
-	 * never cropped, never flapping with the live global. */
-	switch (movie ? ASPECT_FIT : aspect_mode) {
-	case ASPECT_STRETCH:
-		*sx = 0; *sy = 0; *sw_out = sw; *sh_out = sh;
-		*dx = 0; *dy = 0; *dw = ww; *dh = wh;
-		break;
-	case ASPECT_FILL: {
-		float wa = ww / wh, sa = (960.0f / 544.0f) * k;   /* the picture's shape, whatever the frame's pixel ratio (gfx_gpu.c may render it wider) */
-		if (wa > sa) { *sw_out = sw; *sh_out = sh * sa / wa; *sx = 0; *sy = (sh - *sh_out) * 0.5f; }
-		else { *sh_out = sh; *sw_out = sw * wa / sa; *sy = 0; *sx = (sw - *sw_out) * 0.5f; }
-		*dx = 0; *dy = 0; *dw = ww; *dh = wh;
-		break;
-	}
-	default: {   /* ASPECT_FIT: the whole frame, letterboxed, shown window_aspect_widen() times wider than native */
+	/* Pas (fit) always, movie included: the whole frame, letterboxed,
+	 * shown k times wider than native under Hor+ -- never stretched,
+	 * never cropped. (k is this frame's own tagged widen factor; a
+	 * movie frame's k is 1, so it presents FIT at 16:9.) */
+	(void)movie;   /* k already carries the movie tag (1 = FIT 16:9) */
+	{
 		/* Senran v37: Nelliel compared v20 (top) with v36 (bottom) and chose the
 		 * v20 layout, so the v36 exact-16:9 base (dw 1920, dx 240 at 2400x1080)
 		 * is reverted to the pre-v36/v20 native base 960:544 = 1.7647
@@ -626,7 +639,6 @@ static void present_rect_ex(float ww, float wh, float sw, float sh, float k, int
 		 * Same rect for picture and touch (present_rect). */
 		present_rect_snap_full(ww, wh, dx, dy, dw, dh);
 	}
-	}
 }
 static void shown_tag(float *k, int *movie) {
 	const int sl = shown_slot;
@@ -640,8 +652,8 @@ static void present_rect(float ww, float wh, float sw, float sh,
 	float k; int movie; shown_tag(&k, &movie);   /* touch lands under the shown frame's own rect */
 	present_rect_ex(ww, wh, sw, sh, k, movie, sx, sy, sw_out, sh_out, dx, dy, dw, dh);
 }
-/* the mouse (window points) as a front-panel position, through present_rect's own picture (fit,
- * stretch or filled and cropped). Outside the visible picture: 0, unless clamping a drag to its
+/* the mouse (window points) as a front-panel position, through present_rect's own picture (Pas).
+ * Outside the visible picture: 0, unless clamping a drag to its
  * edge. present_rect's source rect is in 960x544 "screen" points; the touch panel is exactly double
  * that in both axes (1920x1088), as the hardware's panel is to its screen. */
 static int mouse_to_touch(float mx, float my, int clamp, int *tx, int *ty) {
@@ -837,7 +849,7 @@ static int osb_finger(const SDL_Event *e, float mx, float my, int w, int h, int 
 		if (e->type == SDL_EVENT_FINGER_DOWN && !joy_pending && !joy_active) {
 			osb_layout_now(&osb_L, (float)w, (float)h, menu);
 			const int c = osb_hit(&osb_L, mx, my);
-			if (osb_finger_route(osb_touch_mode, camera_area, shown, c, 1, mx, my, (float)w, (float)h) == OSB_ROUTE_JOYSTICK) {   /* v108 route: buttons keep priority; free left area = joystick */
+			if (osb_finger_route_ex(osb_touch_mode, camera_area, shown, c, 1, mx, my, (float)w, (float)h, !osb_L.c[OSB_LSTICK].disabled) == OSB_ROUTE_JOYSTICK) {   /* v108 route: buttons keep priority; free left area = joystick */
 				joy_pending = 1; joy_id = e->tfinger.fingerID;
 				joy_ring_r = osb_L.c[OSB_LSTICK].w * 0.5f; joy_unit = osb_L.unit;
 				/* v110: fresh read at landing (persisted value, in-game or
@@ -946,7 +958,7 @@ static void screen_finger(const SDL_Event *e) {
 			const int shown = window_osb_shown();
 			int hit = -1;
 			if (shown) { osb_layout_now(&osb_L, (float)w, (float)h, OSB_PLATFORM_MENU && !overlay_intro_up()); hit = osb_hit(&osb_L, mx, my); }
-			if (osb_finger_route(osb_touch_mode, camera_area, shown, hit, !joy_pending && !joy_active, mx, my, (float)w, (float)h) == OSB_ROUTE_CAMERA) {
+			if (osb_finger_route_ex(osb_touch_mode, camera_area, shown, hit, !joy_pending && !joy_active, mx, my, (float)w, (float)h, !osb_L.c[OSB_LSTICK].disabled) == OSB_ROUTE_CAMERA) {
 				cam_pending = 1; cam_id = e->tfinger.fingerID; cam_px = mx; cam_py = my; return;
 			}
 		}
@@ -992,8 +1004,11 @@ static int av_last_extra[8] = {-1, -1, -1, -1, -1, -1, -1, -1};   /* the delay b
  * own remainder. Any Cubeb failure falls back to the exact SDL v6 path.
  * v103 tuning from the v102 T612 log (20 ms stream latency, 60 ms bank,
  * 225 short callbacks, crackle less severe but present): setting
- * audio_latency 0 Rendah 20/60 (=v102), 1 Seimbang 40/90 (default),
+ * audio_latency 0 Rendah 20/60 (default fresh sejak 2026-12-22,
+ * SDL low latency: backend default 0 + latency default 0, nilai
+ * tersimpan dihormati), 1 Seimbang 40/90,
  * 2 Stabil 40/120 (Reset ke Lowest writes it); RECOMP_AUDIO_LATENCY wins.
+ * Profil latency hanya jalur Cubeb; SDL hint 256 frame di audio_open.
  * Shortfall tails fade out and the resume fades in (~5 ms, real samples
  * only), producer waits with 20 ms hysteresis in <=20 ms slices, and a
  * 5 s stats line logs short calls/frames, ring min/median and wait. */
@@ -1001,7 +1016,7 @@ static int audio_latency_mode(void) {
 	static int v = -1;
 	if (v < 0) {
 		const char *e = getenv("RECOMP_AUDIO_LATENCY");
-		v = e && *e ? atoi(e) : settings_int("audio_latency", 1);
+		v = e && *e ? atoi(e) : settings_int("audio_latency", 0); /* default Rendah fresh; tersimpan menang */
 		if (v < 0) v = 0; if (v > 2) v = 2;
 	}
 	return v;
@@ -1011,7 +1026,7 @@ static int audio_backend_cubeb(void) {
 	if (v < 0) {
 		const char *e = getenv("RECOMP_AUDIO_BACKEND");
 		if (e && *e) v = !strcmp(e, "cubeb") || !strcmp(e, "1");
-		else v = settings_int("audio_backend", 1) != 0;
+		else v = settings_int("audio_backend", 0) != 0; /* default SDL fresh; tersimpan menang */
 #ifndef RECOMP_CUBEB
 		v = 0;
 #endif
@@ -1488,8 +1503,16 @@ void audio_output(int dev, const void *buf, uint32_t bytes) {
 		}
 	}
 	if (SDL_GetAudioStreamQueued(s) > margin + extra) {
+		/* CRI audit: sleep until the queue is about to cross the target
+		 * (audio_pace_sleep_ms) instead of polling every 1 ms -- the Atom
+		 * thread is nice -16 on the window core, so its ~1000 wakeups/s
+		 * preempted window/CpuFunc; the target and return timing are
+		 * unchanged, only wakeups drop. RECOMP_AUDIO_PACE_POLL=1: old poll. */
+		static int pace_poll = -1; if (pace_poll < 0) { const char *e = getenv("RECOMP_AUDIO_PACE_POLL"); pace_poll = e && *e && *e != '0'; }
 		int b = sched_block_begin();
-		while (SDL_GetAudioStreamQueued(s) > margin + extra) SDL_Delay(1);
+		int q;
+		while ((q = SDL_GetAudioStreamQueued(s)) > margin + extra)
+			SDL_Delay(pace_poll ? 1 : (uint32_t)audio_pace_sleep_ms(q, margin + extra, (int)afreq[dev - 1] * (int)achan[dev - 1] * 2 / 1000));
 		if (b) sched_block_end();
 	}
 }
@@ -1510,6 +1533,7 @@ static uint64_t pace_hist[9];   /* submit interval ms: <4 4-8 8-12 12-16 16-20 2
 static uint64_t pace_risk, pace_waits, pace_wait_us, pace_wait_max_us, pace_bypass;
 static uint64_t pace_age_n, pace_age_sum_us, pace_age_max_us, pace_age_stale, pace_age_jit;
 static uint64_t pace_last_dropped, pace_last_repeat;
+static AcqSplit acq_split;   /* vc215-fix2: what acquire_ms/present_ms really waited on, per pacing log window */
 /* Senran v91 present grid (present_grid.h): due slots anchored at
  * anchor + k*period instead of last_submit + period + margin, so submit
  * jitter cannot drift the phase vs scanout (v90 1.5x: waits 6.49 ms avg
@@ -1533,6 +1557,39 @@ static int64_t present_margin_us(void) {   /* v90: default -1000 (v84 period-1ms
 	return v;
 }
 static float panel_refresh_hz(void) {
+#ifdef __ANDROID__
+	/* SDL's Android mode is frozen at surface creation (SDLSurface reads
+	 * Display.getRefreshRate() in surfaceChanged only), i.e. usually the
+	 * pre-vote 60 Hz even after NativActivity's refresh vote switched a
+	 * 120 Hz panel up for Native/framegen 90/120. Ask Java for the actual
+	 * current mode instead, cached 500 ms (this runs per present via the
+	 * pacing period; the JNI call itself is at most twice a second).
+	 * Falls back to SDL's mode when Java has no answer. */
+	{
+		static float cached_hz; static uint64_t cached_at; static int java_dead;
+		uint64_t now = now_us();
+		if (!java_dead && (!cached_at || now - cached_at > 500000)) {
+			cached_at = now;
+			JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+			jobject act = env ? (jobject)SDL_GetAndroidActivity() : 0;
+			if (env && act) {
+				static jmethodID mid;
+				if (!mid) {
+					jclass cls = (*env)->GetObjectClass(env, act);
+					if (cls) { mid = (*env)->GetMethodID(env, cls, "displayRefreshHz", "()F"); (*env)->DeleteLocalRef(env, cls); }
+					if (!mid) java_dead = 1;
+				}
+				if (mid) {
+					float hz = (*env)->CallFloatMethod(env, act, mid);
+					if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); java_dead = 1; }
+					else if (hz > 1) cached_hz = hz;
+				}
+				(*env)->DeleteLocalRef(env, act);
+			}
+		}
+		if (cached_hz > 1) return cached_hz;
+	}
+#endif
 	const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win));
 	return dm && dm->refresh_rate > 1 ? dm->refresh_rate : 60.0f;
 }
@@ -1579,7 +1636,7 @@ static int fg_env(void) {   /* -1 unset, else RECOMP_FRAMEGEN's raw value (cache
 	if (v == -2) { const char *e = getenv("RECOMP_FRAMEGEN"); v = e && *e ? atoi(e) : -1; }
 	return v;
 }
-int display_frame_rate(void);            /* display.c: effective 30 | 45 | 60 | 120 */
+int display_frame_rate(void);            /* display.c: effective 30 | 45 | 60 | 90 | 120 */
 int display_native_requested_rate(void); /* display.c: requested rate, even in movie fallback */
 int display_native_fallback(void);       /* display.c: 1 = movie fallback holds 30 */
 int window_framegen_mult(void) {   /* 0 | 150 | 200 as requested (legacy 1 judged against the requested base) */
@@ -1599,7 +1656,7 @@ int window_framegen_blocked(void) {   /* on, but auto-disabled at render scale >
 	if (block2x < 0) { const char *e = getenv("RECOMP_FRAMEGEN_BLOCK_2X"); block2x = e && *e && *e != '0'; }
 	if (!block2x) return 0;
 	extern int gfx_gpu_render_scale(void);
-	return window_framegen_on() && fg_env() < 0 && gfx_gpu_render_scale() >= 4;
+	return window_framegen_on() && fg_env() < 0 && gfx_gpu_render_scale() >= 8;   /* quarter units: >= 2x */
 }
 int window_framegen_active(void) { return window_framegen_on() && !window_framegen_blocked(); }   /* effective: blends can happen */
 float window_framegen_base_fps(void) { return fg_base_fps_v; }       /* the game's own frame rate (EMA of flip intervals) */
@@ -1700,6 +1757,10 @@ void window_present_gpu(void *src, uint32_t w, uint32_t h, uint32_t src_w, int r
 		SDL_GPUTextureCreateInfo ci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
 			.width = w, .height = h, .layer_count_or_depth = 1, .num_levels = levels, .sample_count = SDL_GPU_SAMPLECOUNT_1 };
 		gtex[n] = SDL_CreateGPUTexture(gpu, &ci); gtw[n] = w; gth[n] = h; gtl[n] = levels;
+		if (!gtex[n]) {   /* frame-sized slot (5760x3264+mips at 6x): hold the previous frame, step the render scale down next scene instead of retrying this allocation every present */
+			extern void gfx_gpu_render_scale_alloc_failed(const char *, uint32_t, uint32_t);
+			gfx_gpu_render_scale_alloc_failed("present slot", w, h);
+		}
 	}
 	/* the overlay is off here by default (RECOMP_OSD=0, metrics.c's own comment says why): without
 	 * a blending shader of its own in gfx_gpu.c (not written yet), the only way to blend a
@@ -2086,7 +2147,11 @@ void window_run(void *(*fn)(void *), void *arg) {
 	 * (gfx_gpu.c) reads "render_scale": the environment doesn't override these two, there being no
 	 * scripted test that cares what the window looks like */
 	{ char b[16]; settings_str("aspect", "fit", b, sizeof b);
-	  aspect_mode = !strcmp(b, "stretch") ? ASPECT_STRETCH : !strcmp(b, "fill") ? ASPECT_FILL : ASPECT_FIT; }   /* window_set_aspect also saves: read it in directly instead, nothing changed yet */
+	  aspect_mode = ASPECT_FIT;
+	  if (strcmp(b, "fit")) {   /* migration: stretch/fill -> Pas, once, logged */
+		fprintf(stderr, "    window: aspect %s -> fit (Pas dipaksa; Hor+ is the one aspect setting)\n", b);
+		settings_set_str("aspect", "fit"); settings_save();
+	  } }
 #ifdef __ANDROID__
 	SDL_SetWindowFullscreen(win, true);   /* (a device: the whole screen, the system bars hidden -- no window to have) */
 #else
@@ -2606,8 +2671,7 @@ void window_run(void *(*fn)(void *), void *arg) {
 			if (held) continue;   /* the fg wait presents the held blend at its due time */
 		}
 		if (self_paced && fg_pending_idx < 0) {   /* no vsync wait paces this loop: a present once the game has a new frame, else once a refresh (menus, the overlay); spinning presented ~1200 times a second and slowed the game (a pending framegen original waits on its due time just below instead) */
-			const SDL_DisplayMode *dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win));
-			const uint64_t period = (uint64_t)(1e6 / (dm && dm->refresh_rate > 1 ? dm->refresh_rate : 60.0f));
+			const uint64_t period = (uint64_t)(1e6 / panel_refresh_hz());   /* actual Hz (Java on Android): SDL's mode is frozen pre-vote at 60 on a 120 Hz panel */
 			/* Senran v84 anti-flicker pacing (mailbox): at GPU 95-100% a stall+burst could
 			 * submit two presents inside one refresh; mailbox then replaces the first
 			 * queued image before scanout (never displayed) and the next is held longer
@@ -2623,6 +2687,14 @@ void window_run(void *(*fn)(void *), void *arg) {
 			uint64_t pace_period = period;
 			if (window_framegen_active()) { uint64_t op = fg_out_period_us(display_frame_rate(), window_framegen_mult());
 				if (op && op < pace_period) pace_period = op; }
+			/* vc217 Native 90/120 experimental (restored 2026-12-22): pace_period
+			 * is min(panel period, framegen output period, native period) -- the
+			 * same for the native rate itself, or present pacing would throttle
+			 * submits to the panel period and a 90/120 Hz panel could never show them.
+			 * On a slower panel the submits still go out at 90/120 and mailbox keeps the newest -- the
+			 * panel caps unique frames displayed at its refresh (pacing log: panel Hz + base rate). */
+			{ const int nr = display_frame_rate();
+			  if (nr > 60) { uint64_t op = 1000000ull / (uint64_t)nr; if (op < pace_period) pace_period = op; } }
 			if (present_pacing_on() && last_submit_us && pace_period > 2000
 			    && (__atomic_load_n(&gnew, __ATOMIC_ACQUIRE) || __atomic_load_n(&new_frame, __ATOMIC_ACQUIRE))
 			    && !overlay_is_open() && !overlay_dialog_active() && !overlay_intro_up()) {
@@ -2665,7 +2737,7 @@ void window_run(void *(*fn)(void *), void *arg) {
 			 * as they do in the vsync acquire. */
 			if (window_framegen_requested() && !window_framegen_on()) {
 				if (!fg_blocked_logged) { fg_blocked_logged = 1;
-					fprintf(stderr, "    framegen: inactive (mult %d at base %d%s: valid pairs 30->45/60, 45->90, 60->120)\n",
+					fprintf(stderr, "    framegen: inactive (mult %d at base %d%s: valid pairs 30->45/60, 45->90, 60->120 saja)\n",
 					        window_framegen_mult(), display_frame_rate(), display_native_fallback() ? ", movie fallback" : ""); }
 			} else if (window_framegen_blocked()) {
 				if (!fg_blocked_logged) { fg_blocked_logged = 1; fprintf(stderr, "    framegen: on but auto-disabled at render scale >= 2 (RECOMP_FRAMEGEN_BLOCK_2X=1)\n"); }
@@ -2696,6 +2768,7 @@ void window_run(void *(*fn)(void *), void *arg) {
 		static SDL_GPUFence *frame_fence[3]; static int frame_fi;
 		{ int k = (frame_fi + 3 - frames_in_flight) % 3;   /* the submit SDL's acquire will look at: frames_in_flight back */
 		  if (frame_fence[k]) { SDL_WaitForGPUFences(gpu, true, &frame_fence[k], 1); SDL_ReleaseGPUFence(gpu, frame_fence[k]); frame_fence[k] = 0; } }
+		const uint64_t t_fence = now_us();   /* vc215-fix2 split: t_blit1->t_fence = fif fence wait (GPU behind?) */
 		/* this loop's SDL_GPU calls under the renderer's lock (gfx_dispatch.c), with Vulkan: SDL's Vulkan backend (3.4.16) isn't
 		 * safe against this thread recording and submitting while the renderer creates, records and submits on others. With
 		 * GPU transfers and snapshots on (gfx_gpu.c), which make and copy more each frame, Killzone crashed inside SDL in this
@@ -2712,7 +2785,9 @@ void window_run(void *(*fn)(void *), void *arg) {
 		static int acq_locked = -1; if (acq_locked < 0) { const char *e = getenv("RECOMP_WINDOW_ACQUIRE_LOCKED"); acq_locked = e && *e && *e != '0'; }
 		const int acq_unlock = wlock && !(self_paced && acq_locked);
 		if (wlock) gfx_lock_enter();
+		const uint64_t t_lock = now_us();   /* vc215-fix2: t_fence->t_lock = gfx_lock wait (aq batch holding it?) */
 		gpu_sweep(gpu);
+		const uint64_t t_sweep = now_us();
 		if (acq_unlock) gfx_lock_leave();   /* (the acquire may wait a refresh: outside the lock) */
 		SDL_GPUTexture *swap = 0;
 		uint32_t ww = 0, wh = 0;
@@ -2724,6 +2799,9 @@ void window_run(void *(*fn)(void *), void *arg) {
 		uint64_t t_blit2 = now_us();
 		metrics_add_window_acquire(t_blit2 - t_blit1);   /* (the performance log's acquire_ms: what the swapchain made this loop wait) */
 		if (acq_unlock) gfx_lock_enter();
+		/* vc215-fix2: relock wait is inside present_ms, not acquire_ms; split all five segments */
+		acq_split_add(&acq_split, t_fence - t_blit1, wlock ? t_lock - t_fence : 0,
+		              t_sweep - t_lock, t_blit2 - t_sweep, acq_unlock ? now_us() - t_blit2 : 0);
 		if (got_swap && ww && wh) { win_pw = ww; win_ph = wh; }
 		/* the frame to show, picked after the drawable wait: whatever the game flipped while this loop
 		 * waited for vsync goes out now, not a refresh later */
@@ -2747,6 +2825,10 @@ void window_run(void *(*fn)(void *), void *arg) {
 			 * Correlate with perf pass_ms/render_ms on the same seconds: at 1x
 			 * Native 60 the GPU was 78% busy yet dropped rose ~341 with fast 0
 			 * (mailbox supersede from uneven guest/CPU submission, not GPU). */
+			{ double as[5]; acq_split_avg_ms(&acq_split, as);   /* vc215-fix2: fence=GPU behind, lock/relock=aq lock, swap=compositor */
+			  fprintf(stderr, "    acqsplit: fence %.2f lock %.2f sweep %.2f swap %.2f relock %.2f ms/present (n %llu)\n",
+			          as[0], as[1], as[2], as[3], as[4], (unsigned long long)acq_split.n);
+			  memset(&acq_split, 0, sizeof acq_split); }
 			fprintf(stderr, "    pacing v95: panel %.1f Hz mode %s fif %d margin %lld us pacing %d base %d fg %d->%d | iv<4 %llu 4-8 %llu 8-12 %llu 12-16 %llu 16-20 %llu 20-25 %llu 25-33 %llu 33-50 %llu 50+ %llu risk<period %llu | dropped+%llu repeat+%llu | waits %llu avg %.2f max %.2f ms bypass %llu | age avg %.2f max %.2f ms stale %llu jit %llu | grid %d resync+%llu\n",
 			        panel_refresh_hz(), present_mode_v, frames_in_flight, (long long)present_margin_us(), present_pacing_on(),
 			        display_frame_rate(), window_framegen_mult(), window_framegen_active() ? window_framegen_target() : 0,

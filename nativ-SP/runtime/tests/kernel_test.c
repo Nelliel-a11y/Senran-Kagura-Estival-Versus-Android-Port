@@ -42,12 +42,15 @@ void plat_random(void *buf, size_t n) { for (size_t i = 0; i < n; i++) ((unsigne
 static uint64_t test_slack_us;
 uint64_t plat_timedwait_slack_us(void) { return test_slack_us; }
 void plat_sleep_ns(uint64_t ns) { struct timespec ts = { (time_t)(ns / 1000000000u), (long)(ns % 1000000000u) }; while (nanosleep(&ts, &ts) && errno == EINTR) ; }
-/* waitstats.c (RECOMP_WAIT_STATS): off here */
-int waitstats_on(void) { return 0; }
+/* waitstats.c (RECOMP_WAIT_STATS): off here unless a test enables it
+ * (object_lookup_contention_test: by_work counters are Diagnostik-only) */
+static int test_waitstats_on;
+int waitstats_on(void) { return test_waitstats_on; }
 uint64_t waitstats_now(void) { return 0; }
 void waitstats_begin(uint64_t t0) { (void)t0; }
 void waitstats_wait(uint64_t t0, uint64_t woken_at) { (void)t0; (void)woken_at; }
 void waitstats_sleep(uint64_t t0) { (void)t0; }
+void waitstats_queue_edge(const char *a,const char *b,uint32_t c,int d,const char *e,uint32_t f,uint32_t g,uint32_t h,uint32_t i,int j,uint64_t k){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;}
 void waitstats_name(const char *n) { (void)n; }
 /* "recompiled" guest functions the thread tests start: a table of C functions by fake address */
 static GuestFn guest_fns[32];

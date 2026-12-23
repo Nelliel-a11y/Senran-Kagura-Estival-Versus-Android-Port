@@ -112,6 +112,7 @@ int main(void) {
 	 * global slider, a per-button slider, and both together. */
 	CHECK(OSB_FILL_ALPHA_BASE == 205 && OSB_LIT_ALPHA_BASE == 238);
 	CHECK(OSB_EDGE_ALPHA_BASE == 215 && OSB_INK_ALPHA_BASE == 250 && OSB_GREY_ALPHA_BASE == 255);
+	CHECK(OSB_GREY_IMAGE_ALPHA_BASE == 128 && osb_alpha_byte(OSB_GREY_IMAGE_ALPHA_BASE, osb_btn_alpha(1.0f, 1.0f)) == 128 && osb_alpha_byte(OSB_GREY_IMAGE_ALPHA_BASE, osb_btn_alpha(0.5f, 1.0f)) == 64);   /* vc200 gambar tombol 50% saat setting 100%; default slider 50% -> efektif 64/255=25% */
 	CHECK(!osb_underfill_drawn(1) && osb_underfill_drawn(0));   /* grey drawn: no under-fill; atlas failed: v86 stack */
 	{ const float slider[3] = {1.0f, 0.5f, 0.15f};
 	  for (int k = 0; k < 3; k++) {
@@ -218,6 +219,14 @@ int main(void) {
 	CHECK(osb_visible(OSB_ON, 0, 1));    /* (on: shown with a pad too) */
 	CHECK(!osb_visible(OSB_OFF, 1, 1));
 	CHECK(osb_visible(OSB_AUTO, 1, 0));  /* (the pad unplugged, then a touch: shown again) */
+	/* next update "Tulisan tombol": on = every word; off = icon only
+	 * for all buttons except Select/Start (always labelled, custom
+	 * label included); the layout editor keeps every word. */
+	for (int i = 0; i < OSB_N; i++) {
+		CHECK(osb_label_visible(1, 0, i));
+		CHECK(osb_label_visible(0, 1, i));
+		CHECK(osb_label_visible(0, 0, i) == (i == OSB_SELECT || i == OSB_START));
+	}
 
 	/* (Senran v41) Mobile: action cluster right, small D-pad above joystick home, NA bits together */
 	{
@@ -229,6 +238,53 @@ int main(void) {
 		CHECK(cxof(&M.c[OSB_SQUARE]) > 1200 && M.c[OSB_SQUARE].w > M.c[OSB_TRIANGLE].w);   /* big Attack */
 		CHECK(osb_bits(&M, OSB_NA1, 0, 0) == (OSB_BIT_L | OSB_BIT_SQUARE));
 		CHECK(osb_bits(&M, OSB_LOCKON, 0, 0) == OSB_BIT_UP && osb_bits(&M, OSB_LIMIT, 0, 0) == OSB_BIT_DOWN);
+		/* v197: no Limit in the Mobile default (fresh/reset); the control
+		 * and its bit/name stay, Macro Limit Break keeps its box, and a
+		 * saved custom Limit placement (pos or scale) restores the old
+		 * box for window_osb_apply_custom to apply the saved values over.
+		 * Other buttons' positions / label / opacity alone never do. */
+		CHECK(M.c[OSB_LIMIT].w == 0 && M.c[OSB_LIMIT].h == 0);
+		CHECK(!strcmp(M.c[OSB_LIMIT].label, "Limit") && !strcmp(osb_ctrl_name(OSB_LIMIT), "limit"));
+		CHECK(osb_hit(&M, 0.4f * M.unit + 10, 0.4f * M.unit + 10) != OSB_LIMIT);
+		{ OsbLayout G; osb_layout_ex(&G, 2400, 1080, 1.0f, 1, OSB_LAYOUT_MACRO);
+		  CHECK(G.c[OSB_LIMIT].w > 0 && !strcmp(G.c[OSB_LIMIT].label, "Limit Break"));
+		  CHECK(!osb_mobile_limit_restore(&G, 0.5, 0.5, 1.0f)); }   /* Macro never restored/hidden here */
+		CHECK(!osb_limit_saved_custom(-1, -1, 1.0f));
+		CHECK(osb_limit_saved_custom(0.5, 0.5, 1.0f) && osb_limit_saved_custom(-1, -1, 1.5f));
+		CHECK(!osb_limit_saved_custom(1.5, 0.5, 1.0f) && !osb_limit_saved_custom(0.5, -1, 1.0f));
+		{ OsbLayout R; osb_layout_ex(&R, 2400, 1080, 1.0f, 1, OSB_LAYOUT_MOBILE);
+		  CHECK(!osb_mobile_limit_restore(&R, -1, -1, 1.0f) && R.c[OSB_LIMIT].w == 0);   /* fresh/reset */
+		  CHECK(osb_mobile_limit_restore(&R, 0.5, 0.5, 1.0f));
+		  CHECK(R.c[OSB_LIMIT].w > 1.6f * R.unit && R.c[OSB_LIMIT].w < 1.8f * R.unit);
+		  CHECK(R.c[OSB_LIMIT].bit == OSB_BIT_DOWN && !strcmp(R.c[OSB_LIMIT].label, "Limit"));
+		  CHECK(osb_hit(&R, cxof(&R.c[OSB_LIMIT]), cyof(&R.c[OSB_LIMIT])) == OSB_LIMIT);
+		  CHECK(!osb_mobile_limit_restore(&R, 0.5, 0.5, 1.0f)); }   /* already restored: no-op */
+		{ OsbLayout R; osb_layout_ex(&R, 2400, 1080, 1.0f, 1, OSB_LAYOUT_MOBILE);
+		  CHECK(osb_mobile_limit_restore(&R, -1, -1, 0.5f) && R.c[OSB_LIMIT].w > 0); }   /* scale-only saved */
+		/* vc200 per-button on/off: default on, off = no hit/no bits but
+		 * editor hit still selects it; analog off kills joystick route;
+		 * explicit Limit ON restores it, menu/camera not toggleable. */
+		{ char k[64]; osb_on_key(k, sizeof k, OSB_TOUCH_MOBILE, OSB_LSTICK); CHECK(!strcmp(k, "osb_on_mobile_lstick"));
+		  osb_on_key(k, sizeof k, OSB_TOUCH_MACRO, OSB_DPAD); CHECK(!strcmp(k, "osb_on_macro_dpad")); }
+		CHECK(osb_on_parse("") == -1 && osb_on_parse("junk") == -1 && osb_on_parse(NULL) == -1);
+		CHECK(osb_on_parse("0") == 0 && osb_on_parse("off") == 0 && osb_on_parse("1") == 1 && osb_on_parse("on") == 1);
+		CHECK(osb_on_toggleable(OSB_SQUARE) && osb_on_toggleable(OSB_LSTICK) && osb_on_toggleable(OSB_DPAD) && osb_on_toggleable(OSB_LIMIT));
+		CHECK(!osb_on_toggleable(OSB_MENU) && !osb_on_toggleable(OSB_CAMERA));
+		{ OsbLayout R; osb_layout_ex(&R, 2400, 1080, 1.0f, 1, OSB_LAYOUT_MOBILE);
+		  for (int i = 0; i < OSB_N; i++) CHECK(!R.c[i].disabled);   /* defaults on */
+		  CHECK(osb_mobile_limit_restore_ex(&R, -1, -1, 1.0f, 1) && R.c[OSB_LIMIT].w > 0);   /* explicit ON */
+		  R.c[OSB_SQUARE].disabled = 1; R.c[OSB_DPAD].disabled = 1; R.c[OSB_LSTICK].disabled = 1;
+		  CHECK(osb_hit(&R, cxof(&R.c[OSB_SQUARE]), cyof(&R.c[OSB_SQUARE])) != OSB_SQUARE);
+		  CHECK(osb_hit_edit(&R, cxof(&R.c[OSB_SQUARE]), cyof(&R.c[OSB_SQUARE])) == OSB_SQUARE);
+		  CHECK(osb_bits(&R, OSB_SQUARE, 0, 0) == 0 && osb_bits(&R, OSB_DPAD, cxof(&R.c[OSB_DPAD]) + R.unit, cyof(&R.c[OSB_DPAD])) == 0);
+		  CHECK(osb_hit(&R, cxof(&R.c[OSB_DPAD]), cyof(&R.c[OSB_DPAD])) != OSB_DPAD);
+		  CHECK(osb_finger_route_ex(OSB_TOUCH_MOBILE, OSB_CAM_AREA_FULL, 1, -1, 1, 300, 900, 2400, 1080, 0) == OSB_ROUTE_CAMERA);
+		  CHECK(osb_finger_route_ex(OSB_TOUCH_MOBILE, OSB_CAM_AREA_FULL, 1, -1, 1, 300, 900, 2400, 1080, 1) == OSB_ROUTE_JOYSTICK);
+		  R.c[OSB_SQUARE].disabled = 0;   /* back on restores hit+bits */
+		  CHECK(osb_hit(&R, cxof(&R.c[OSB_SQUARE]), cyof(&R.c[OSB_SQUARE])) == OSB_SQUARE);
+		  CHECK(osb_bits(&R, OSB_SQUARE, 0, 0) == OSB_BIT_SQUARE);
+		  CHECK(!strcmp(osb_ctrl_display_name(&R, OSB_LSTICK), "Analog"));
+		  CHECK(!strcmp(osb_ctrl_display_name(&R, OSB_DPAD), "D-pad")); }
 		for (int i = 0; i < OSB_N; i++) { const OsbCtrl *c = &M.c[i]; if (c->w <= 0) continue;
 			CHECK(c->x >= 0 && c->y >= 0 && c->x + c->w <= 2400.01f && c->y + c->h <= 1080.01f);
 			if (i == OSB_CAMERA) { CHECK(osb_hit(&M, cxof(c), cyof(c)) == -1); CHECK(osb_hit_edit(&M, cxof(c), cyof(c)) == OSB_CAMERA); CHECK(!strcmp(osb_ctrl_name(i), "camera")); continue; }

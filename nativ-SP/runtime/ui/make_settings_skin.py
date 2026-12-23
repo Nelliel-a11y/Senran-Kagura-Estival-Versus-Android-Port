@@ -13,7 +13,7 @@ No seigaiha/wave/cloud backdrop cells (v110 clean dark behind panel).
 """
 from PIL import Image
 import numpy as np, os
-SRC='settings_skin_source.jpg'  # sheet UI sumber (tidak disertakan)
+SRC='/home/hatch/workspace/user/files/1000255666_10_bloj.jpg'
 src=Image.open(SRC).convert('RGB'); assert src.size==(2048,1152), src.size
 def key_dark(im, thresh=26, soft=50):
     a=np.asarray(im).astype(np.float32)
@@ -65,7 +65,7 @@ cells[18]=cell(key_dark(src.crop((1325,965,1705,1015))))
 cells[19]=cell(key_dark(src.crop((1865,1005,2000,1105))),'contain')
 atlas=Image.new('RGBA',(2048,1280),(0,0,0,0))
 for i,c in enumerate(cells): atlas.alpha_composite(c,((i%4)*512,(i//4)*256))
-out='settings_skin.png'
+out='/home/hatch/workspace/senran-kagura-android/nativ-SP/runtime/ui/settings_skin.png'
 atlas.quantize(colors=256,method=Image.FASTOCTREE).save(out,optimize=True)
 print(out,os.path.getsize(out))
 prev=Image.new('RGBA',atlas.size,(18,14,10,255)); prev.alpha_composite(atlas); prev.thumbnail((1024,640)); prev.save('/tmp/skin_preview110.png')

@@ -1,6 +1,7 @@
 /* thread_dyn_test.c: v109 dynamic placement hysteresis (pure logic). */
 #include <stdio.h>
 #include "../core/thread_dyn.h"
+#include "../debug/perf_duty.h"
 static int checks, fails;
 #define CHECK(x) do { checks++; if (!(x)) { fails++; printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #x); } } while (0)
 int main(void) {
@@ -34,6 +35,29 @@ int main(void) {
 	CHECK(thread_dyn_audio_nice(3) == -16);
 	CHECK(thread_dyn_audio_nice(2) == -5);
 	CHECK(thread_dyn_audio_nice(0) == 0 && thread_dyn_audio_nice(1) == 0);
+	/* vc203 job fibers: named Deploy/Load/ADV only, exactly 2 big only */
+	CHECK(thread_dyn_fiber_job_critical("DeployThread", 2));
+	CHECK(thread_dyn_fiber_job_critical("LoadThread", 2));
+	CHECK(thread_dyn_fiber_job_critical("ADV_CAST_THREAD", 2));
+	CHECK(!thread_dyn_fiber_job_critical("DeployThread", 4));
+	CHECK(!thread_dyn_fiber_job_critical("CThread", 2));
+	CHECK(!thread_dyn_fiber_job_critical("Cast_Thread", 2));
+	CHECK(!thread_dyn_fiber_job_critical(0, 2));
+	CHECK(thread_dyn_job_critical("CThread", 2) && !thread_dyn_job_critical("CThread", 4));
+	/* vc203 frame-chain nice: Dynamic 2-big only, CRI untouched (not listed) */
+	CHECK(thread_dyn_frame_nice("aq_worker", 3, 2) == -10);
+	CHECK(thread_dyn_frame_nice("window/present", 3, 2) == -10);
+	CHECK(thread_dyn_frame_nice("GpuFunc", 3, 2) == -10);
+	CHECK(thread_dyn_frame_nice("CpuFunc", 3, 2) == -10);
+	CHECK(thread_dyn_frame_nice("SceGxmDisplayQueue", 3, 2) == -10);
+	CHECK(thread_dyn_frame_nice("main", 3, 2) == -6);
+	CHECK(thread_dyn_frame_nice("CThread", 3, 2) == -6);
+	CHECK(thread_dyn_frame_nice("DeployThread", 3, 2) == -6);
+	CHECK(thread_dyn_frame_nice("CRI Server Manager", 3, 2) == 0);
+	CHECK(thread_dyn_frame_nice("CRI Atom AudioOut", 3, 2) == 0);
+	CHECK(thread_dyn_frame_nice("GpuFunc", 3, 4) == 0);   /* T820 untouched */
+	CHECK(thread_dyn_frame_nice("GpuFunc", 0, 2) == 0);   /* Normal untouched */
+	CHECK(thread_dyn_frame_nice("GpuFunc", 2, 2) == 0);   /* audio-stabil untouched */
 
 	/* v112 exactly 2 big cores (aq cpu7, other cpu6, window shares cpu6):
 	 * busiest movable stranded on little cpu2, light threads on cpu6,
@@ -172,6 +196,17 @@ int main(void) {
 		th[2].cpu = 7; th[2].pinned_cpu = -1;
 		p = thread_dyn_plan(th, 9, big, slight, 2, 6, 7, 6);
 		CHECK(p.rebalance < 0);
+		/* vc203 flap: 20-21 point swings moved GpuFunc cpu6<->cpu7 in
+		 * the log; limited rebalance now needs >25 points */
+		int flap[2] = {43, 64};
+		p = thread_dyn_plan(th, 9, big, flap, 2, 6, 7, 6);
+		CHECK(p.rebalance < 0);
+		int flap25[2] = {39, 64};   /* exactly 25: still no move */
+		p = thread_dyn_plan(th, 9, big, flap25, 2, 6, 7, 6);
+		CHECK(p.rebalance < 0);
+		int real[2] = {38, 64};     /* 26 points: moves */
+		p = thread_dyn_plan(th, 9, big, real, 2, 6, 7, 6);
+		CHECK(p.rebalance == 2 && p.rebalance_cpu == 6);
 		/* already pinned to the cooler core: not a candidate */
 		th[2].pinned_cpu = 6; th[3].load_pct = 5;   /* CpuFunc too light to move */
 		p = thread_dyn_plan(th, 9, big, big_load, 2, 6, 7, 6);
@@ -228,6 +263,41 @@ int main(void) {
 		CHECK(p.rebalance < 0);
 	}
 
+	/* vc215 2-big fixes: all gated Dynamic exactly-2-big; T820 normal
+	 * (mode 0, 4 big) and T612 v104 audio-stabil (mode 2) untouched */
+	CHECK(thread_dyn_display_bigset("SceGxmDisplayQueue", 3, 2));
+	CHECK(!thread_dyn_display_bigset("SceGxmDisplayQueue", 3, 4));
+	CHECK(!thread_dyn_display_bigset("SceGxmDisplayQueue", 2, 2));   /* v104 preserved */
+	CHECK(!thread_dyn_display_bigset("SceGxmDisplayQueue", 0, 2));
+	CHECK(!thread_dyn_display_bigset("OS_Thread [GpuFunc]", 3, 2));
+	CHECK(!thread_dyn_display_bigset(0, 3, 2));
+	CHECK(!thread_dyn_limited_pin_allowed(3, 2, 0));   /* pin suppressed, big set kept */
+	CHECK(thread_dyn_limited_pin_allowed(3, 2, 1));    /* RECOMP_DYN_REBALANCE=1 restores */
+	CHECK(thread_dyn_limited_pin_allowed(3, 4, 0));
+	CHECK(thread_dyn_limited_pin_allowed(0, 2, 0));
+	CHECK(thread_dyn_helper_little_2big(3, 2));
+	CHECK(!thread_dyn_helper_little_2big(3, 4));
+	CHECK(!thread_dyn_helper_little_2big(2, 2));
+	CHECK(!thread_dyn_helper_little_2big(0, 4));
+	/* vc215 duty: ratio maxed 3 ticks -> duty 0; sag <0.95 -> table back
+	 * the same tick; 0.95..0.98 holds state; unreadable -> table */
+	{
+		PerfDuty2Big s = {0, 0, 0};
+		CHECK(perf_duty_2big_step(&s, 1000, 50, 1) == 50);
+		CHECK(perf_duty_2big_step(&s, 990, 50, 1) == 50);
+		CHECK(perf_duty_2big_step(&s, 980, 50, 1) == 0);   /* 3rd hi tick */
+		CHECK(s.duty0 && s.duty0_ticks == 1);
+		CHECK(perf_duty_2big_step(&s, 1000, 50, 1) == 0);
+		CHECK(perf_duty_2big_step(&s, 960, 50, 1) == 0);   /* hold band */
+		CHECK(perf_duty_2big_step(&s, 949, 100, 1) == 100); /* sag: table back */
+		CHECK(!s.duty0);
+		CHECK(perf_duty_2big_step(&s, 1000, 50, 1) == 50); /* streak rebuilds */
+		CHECK(perf_duty_2big_step(&s, 970, 50, 1) == 50);  /* hold band resets streak */
+		CHECK(perf_duty_2big_step(&s, 1000, 50, 1) == 50);
+		CHECK(perf_duty_2big_step(&s, -1, 50, 1) == 50);   /* unreadable: old table */
+		CHECK(perf_duty_2big_step(&s, 1000, 50, 0) == 50); /* kill switch */
+		CHECK(perf_duty_2big_step(&s, 800, 200, 1) == 200);/* low ratio: full table */
+	}
 	/* v114 /proc stat parse: comm with spaces and parens */
 	{
 		int cpu = -1;
@@ -235,6 +305,22 @@ int main(void) {
 		CHECK(thread_dyn_parse_stat(line, &cpu) == 200 && cpu == 7);
 		CHECK(thread_dyn_parse_stat("garbage", &cpu) == 0);
 	}
+	/* vc216 Claude patch: Dynamic 2-big -> Normal; mode1/mode2 (v104)
+	 * preserved; >=4 big and A/B env keep Dynamic */
+	CHECK(thread_dyn_effective_mode(3, 2, 0) == 0);
+	CHECK(thread_dyn_effective_mode(3, 2, 1) == 3);
+	CHECK(thread_dyn_effective_mode(3, 4, 0) == 3);
+	CHECK(thread_dyn_effective_mode(3, 3, 0) == 3);
+	CHECK(thread_dyn_effective_mode(2, 2, 0) == 2);   /* T612 v104 preserved */
+	CHECK(thread_dyn_effective_mode(1, 2, 0) == 1);   /* g80-2big preserved */
+	CHECK(thread_dyn_effective_mode(0, 2, 0) == 0);
+	/* vc216: perf busy off below 4 big, on >=4, A/B env restores */
+	CHECK(!perf_busy_allowed(1, 2, 0));
+	CHECK(!perf_busy_allowed(1, 3, 0));
+	CHECK(perf_busy_allowed(1, 4, 0));
+	CHECK(perf_busy_allowed(1, 2, 1));
+	CHECK(!perf_busy_allowed(0, 4, 0));
+	CHECK(!perf_busy_allowed(0, 2, 1));
 	printf("thread_dyn: %d checks, %d failed\n", checks, fails);
 	return fails != 0;
 }
