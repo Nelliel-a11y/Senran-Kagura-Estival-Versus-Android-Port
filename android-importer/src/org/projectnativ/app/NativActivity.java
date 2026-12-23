@@ -19,18 +19,25 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.content.res.AssetManager;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.system.Os;
+import android.view.Display;
+import android.view.Surface;
 import android.util.Log;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Locale;
 
 import org.libsdl.app.SDLActivity;
 
@@ -127,7 +134,7 @@ public class NativActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus) applyGameImmersiveSoon();
+        if (hasFocus) { applyGameImmersiveSoon(); applyRefreshVote(true); }
     }
 
     @Override
@@ -176,12 +183,290 @@ public class NativActivity extends SDLActivity {
         Toast.makeText(this, "Driver GPU kustom tidak tersedia" + (driver != null ? " (" + driver.label + ")" : "") + ". Memakai driver sistem. / Custom GPU driver unavailable" + (driver != null ? " (" + driver.label + ")" : "") + ". Using the system driver.", Toast.LENGTH_LONG).show();
     }
 
+    private volatile PerfHint perfHint;
+
     @Override
     protected void onResume() {
         super.onResume();
+        // ADPF Java API ada di Android 12+; Android 11 (G85) melewati
+        // PerfHint sama sekali. prepare() sudah membaca launch.txt di
+        // onCreate, jadi auto ON Android 12+ / toggle adpf=0 sudah berlaku.
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (perfHint == null) perfHint = new PerfHint(this);
+            perfHint.start();
+        }
         // Kembali dari background/menu tetap landscape + immersive penuh.
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         applyGameImmersiveSoon();
+        startRefreshVotePoll();
+    }
+
+    @Override
+    protected void onPause() {
+        if (Build.VERSION.SDK_INT >= 31 && perfHint != null) perfHint.stop();
+        stopRefreshVotePoll();
+        super.onPause();
+    }
+
+    private boolean perfHintNullSaid;
+
+    /** Called from native code (display.c) once per presented guest frame.
+     * producers: "main:tid,CThread:tid,..." host TID produsen dari registry
+     * kernel saat berubah, null bila tidak berubah (vc240). Returns queued
+     * adpf: event lines (or null) for native to write to session.log;
+     * Java stderr does not reach that file. */
+    public String perfFrame(String producers) {
+        PerfHint hint = perfHint;
+        if (hint != null) return hint.frame(producers);
+        if (!perfHintNullSaid) {
+            perfHintNullSaid = true;
+            return "    adpf: native gate ON but PerfHint not created "
+                    + "(SDK " + Build.VERSION.SDK_INT + ", onResume not run yet?)\n";
+        }
+        return null;
+    }
+
+    /* Refresh-rate vote (panel 120 Hz terkunci 60 di Native/framegen
+     * 90/120): guest + pacing native submit 90/120, tetapi tanpa vote
+     * banyak OEM menahan app tak dikenal di mode 60 Hz walau panelnya
+     * 120 Hz, jadi SurfaceFlinger hanya latch 60 frame unik/detik.
+     * Saat target output >60 (frame_rate 90/120, atau framegen
+     * 45->90 / 60->120) minta mode resolusi-sama terkecil >= target
+     * (tidak ada: tertinggi resolusi-sama, log jujur) lewat
+     * preferredDisplayModeId + preferredRefreshRate +
+     * Surface.setFrameRate. Target <=60: vote dibersihkan persis
+     * perilaku lama (hemat). Setting LIVE: poll 1 detik selama
+     * resumed; apply ulang saat target/surface berubah (+ resume/
+     * fokus/+3 detik sesudah resume agar log refresh: mendarat di
+     * session.log sesudah redirect stderr native; log vc219 nol baris
+     * refresh: karena apply onResume mendahului redirect).
+     * Poll juga re-apply (maks sekali/3 detik) bila target >60 tetapi
+     * Hz aktual mode sekarang jatuh di bawah vote terapan -0,5
+     * (OEM reset/jatuh 60 sesudah freeze, log vc219: panel sempat
+     * 120 Hz di base120 lalu 60 Hz di base90) -- tanpa ini vote yang
+     * sudah terpasang tidak pernah dipasang ulang karena target dan
+     * surface tidak berubah. */
+    private Handler refreshHandler;
+    private SettingsStore refreshStore;
+    private int refreshAppliedTarget = -1;
+    private Surface refreshAppliedSurface;
+    private float refreshAppliedVoteHz;   // vote Hz terapan terakhir (0 = dibersihkan)
+    private float refreshExpectedHz;      // Hz aktual yang diharapkan dari vote (0 = tak ada/tak terjangkau resolusi-sama)
+    private long refreshLastApplyMs;      // elapsedRealtime apply terakhir: rate-limit re-apply poll
+    private int refreshGeneration;
+    private final Runnable refreshPoll = new Runnable() {
+        @Override public void run() {
+            applyRefreshVote(false);
+            if (refreshHandler != null) refreshHandler.postDelayed(this, 1000);
+        }
+    };
+
+    private void startRefreshVotePoll() {
+        if (refreshHandler == null) refreshHandler = new Handler(Looper.getMainLooper());
+        refreshHandler.removeCallbacks(refreshPoll);
+        applyRefreshVote(true);
+        /* ulangi sekali sesudah native redirect stderr: log vc219 nol
+         * baris refresh: karena apply onResume mendahului redirect */
+        refreshHandler.postDelayed(() -> applyRefreshVote(true), 3000);
+        refreshHandler.postDelayed(refreshPoll, 1000);
+    }
+
+    private void stopRefreshVotePoll() {
+        if (refreshHandler != null) refreshHandler.removeCallbacks(refreshPoll);
+    }
+
+    private static void refreshSay(String text) {
+        Log.i(TAG, "refresh: " + text);
+        byte[] b = ("    refresh: " + text + "\n").getBytes(StandardCharsets.UTF_8);
+        try { Os.write(FileDescriptor.err, b, 0, b.length); }
+        catch (Exception ignored) { }   // session.log
+    }
+
+    private static int snapFrameRate(int v) {
+        return v >= 120 ? 120 : v >= 90 ? 90 : v >= 60 ? 60 : v >= 45 ? 45 : 30;
+    }
+
+    /* Target output yang benar-benar disubmit window loop: frame_rate
+     * native, atau target framegen bila pasangan sah (frame_rates.h:
+     * 30->45/60, 45->90, 60->120; legacy 1 = 200 hanya di base 30). */
+    private int refreshOutputTarget() {
+        if (refreshStore == null) refreshStore = new SettingsStore(this);
+        int base = snapFrameRate(refreshStore.getInt("frame_rate", 30));
+        int mult = refreshStore.getInt("framegen", 0);
+        if (mult == 1) mult = base == 30 ? 200 : 0;
+        boolean valid = (base == 30 && (mult == 150 || mult == 200))
+                || ((base == 45 || base == 60) && mult == 200);
+        int fgTarget = valid ? base * mult / 100 : 0;
+        return Math.max(base, fgTarget);
+    }
+
+    private Display gameDisplay() {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) return getDisplay();
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            return wm != null ? wm.getDefaultDisplay() : null;
+        } catch (Exception e) { return null; }
+    }
+
+    /** Hz aktual mode layar sekarang (0 = tak diketahui). Dipanggil
+     *  native (window.c panel_refresh_hz, cache 500 ms): mode SDL basi
+     *  (refresh saat surface dibuat, sebelum vote), jadi log pacing /
+     *  overlay harus membaca ini agar tidak terus bilang 60 Hz. */
+    public float displayRefreshHz() {
+        try {
+            Display d = gameDisplay();
+            if (d == null) return 0f;
+            Display.Mode m = d.getMode();
+            return m != null ? m.getRefreshRate() : d.getRefreshRate();
+        } catch (Exception e) { return 0f; }
+    }
+
+    private Surface gameSurface() {
+        try {
+            if (mSurface == null || mSurface.getHolder() == null) return null;
+            Surface s = mSurface.getHolder().getSurface();
+            return s != null && s.isValid() ? s : null;
+        } catch (Exception e) { return null; }
+    }
+
+    private void applyRefreshVote(boolean force) {
+        try {
+            int target = refreshOutputTarget();
+            Surface surface = gameSurface();
+            boolean reapply = false;
+            float reapplyActual = 0f;
+            if (!force && target == refreshAppliedTarget && surface == refreshAppliedSurface) {
+                /* Target/surface sama: diam, kecuali vote >60 sudah
+                 * terpasang tetapi Hz aktual jatuh di bawahnya (OEM
+                 * reset/jatuh 60 sesudah freeze) -- pasang ulang,
+                 * maks sekali per 3 detik supaya switch mode async
+                 * yang sedang jalan tidak diulang tiap poll (flicker).
+                 * Target <=60 / vote tak terjangkau: selalu diam. */
+                if (target <= 60 || refreshExpectedHz <= 0f) return;
+                Display d0 = gameDisplay();
+                if (d0 == null) return;
+                Display.Mode m0 = d0.getMode();
+                float actual = m0 != null ? m0.getRefreshRate() : d0.getRefreshRate();
+                if (actual >= refreshExpectedHz - 0.5f) return;
+                if (SystemClock.elapsedRealtime() - refreshLastApplyMs < 3000) return;
+                reapply = true;
+                reapplyActual = actual;
+            }
+            Display display = gameDisplay();
+            Window window = getWindow();
+            if (display == null || window == null) return;   // poll berikutnya coba lagi
+            Display.Mode current = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            StringBuilder list = new StringBuilder();
+            float panelMax = 0f;
+            if (modes != null) for (Display.Mode m : modes) {
+                if (list.length() > 0) list.append(' ');
+                list.append(m.getModeId()).append(':')
+                    .append(m.getPhysicalWidth()).append('x').append(m.getPhysicalHeight())
+                    .append('@').append(String.format(Locale.US, "%.1f", m.getRefreshRate()));
+                if (m.getRefreshRate() > panelMax) panelMax = m.getRefreshRate();
+            }
+            float actualBefore = current != null ? current.getRefreshRate() : display.getRefreshRate();
+            WindowManager.LayoutParams lp = window.getAttributes();
+            if (target <= 60) {
+                /* Hemat seperti sebelumnya: tidak ada vote sama sekali. */
+                lp.preferredDisplayModeId = 0;
+                lp.preferredRefreshRate = 0f;
+                window.setAttributes(lp);
+                if (surface != null && Build.VERSION.SDK_INT >= 30)
+                    surface.setFrameRate(0f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                refreshAppliedVoteHz = 0f;
+                refreshExpectedHz = 0f;
+                refreshSay("target " + target + " FPS <=60: vote dibersihkan (hemat, perilaku lama)"
+                        + ", panel maks " + String.format(Locale.US, "%.1f", panelMax)
+                        + " Hz, aktual " + String.format(Locale.US, "%.1f", actualBefore)
+                        + " Hz, modes [" + list + "]");
+            } else {
+                /* Mode resolusi-sama (rotasi tertukar tetap sama) terkecil
+                 * yang >= target; tidak ada -> tertinggi resolusi-sama
+                 * (panel 60 Hz: tetap 60 unik, jujur di log). Resolusi
+                 * tidak pernah diganti: swapchain/Hor+ tidak boleh pecah. */
+                Display.Mode chosen = null, highestSameRes = null;
+                if (modes != null && current != null) for (Display.Mode m : modes) {
+                    boolean sameRes = (m.getPhysicalWidth() == current.getPhysicalWidth()
+                                    && m.getPhysicalHeight() == current.getPhysicalHeight())
+                            || (m.getPhysicalWidth() == current.getPhysicalHeight()
+                                    && m.getPhysicalHeight() == current.getPhysicalWidth());
+                    if (!sameRes) continue;
+                    if (highestSameRes == null || m.getRefreshRate() > highestSameRes.getRefreshRate())
+                        highestSameRes = m;
+                    if (m.getRefreshRate() >= target - 0.5f
+                            && (chosen == null || m.getRefreshRate() < chosen.getRefreshRate()))
+                        chosen = m;
+                }
+                if (chosen == null) chosen = highestSameRes;
+                /* Vote Hz: target persis bila mode/alternatif seamless-nya
+                 * memuat target; bila mode terpilih di atas target tanpa
+                 * alternatif target (mis. target 90, mode 60/120 saja),
+                 * vote Hz mode itu -- vote 90 fixed-source bisa membuat
+                 * SurfaceFlinger turun ke alternatif 60. */
+                float voteHz = target;
+                if (chosen != null) {
+                    boolean hasTarget = Math.abs(chosen.getRefreshRate() - target) < 0.5f;
+                    if (!hasTarget && Build.VERSION.SDK_INT >= 31) {
+                        float[] alt = chosen.getAlternativeRefreshRates();
+                        if (alt != null) for (float a : alt)
+                            if (Math.abs(a - target) < 0.5f) hasTarget = true;
+                    }
+                    if (!hasTarget) voteHz = chosen.getRefreshRate();
+                    lp.preferredDisplayModeId = chosen.getModeId();
+                }
+                lp.preferredRefreshRate = voteHz;
+                window.setAttributes(lp);
+                if (surface != null && Build.VERSION.SDK_INT >= 31)
+                    surface.setFrameRate(voteHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                            Surface.CHANGE_FRAME_RATE_ALWAYS);
+                else if (surface != null && Build.VERSION.SDK_INT >= 30)
+                    surface.setFrameRate(voteHz, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                refreshAppliedVoteHz = voteHz;
+                refreshExpectedHz = chosen != null ? voteHz : 0f;
+                refreshSay("target " + target + " FPS >60: minta mode "
+                        + (chosen != null ? chosen.getModeId() + " ("
+                            + chosen.getPhysicalWidth() + "x" + chosen.getPhysicalHeight()
+                            + "@" + String.format(Locale.US, "%.1f", chosen.getRefreshRate()) + " Hz)"
+                            : "tidak ada resolusi-sama")
+                        + ", vote " + String.format(Locale.US, "%.1f", voteHz) + " Hz"
+                        + ", panel maks " + String.format(Locale.US, "%.1f", panelMax)
+                        + " Hz, aktual sebelum " + String.format(Locale.US, "%.1f", actualBefore)
+                        + " Hz, modes [" + list + "]"
+                        + (panelMax < target - 0.5f
+                            ? " -- panel di bawah target: frame unik maks Hz panel" : "")
+                        + (reapply
+                            ? " -- re-apply: aktual " + String.format(Locale.US, "%.1f", reapplyActual)
+                                + " Hz < vote " + String.format(Locale.US, "%.1f", voteHz)
+                                + " Hz (target " + target + " FPS, OEM reset/jatuh?)"
+                            : ""));
+            }
+            refreshAppliedTarget = target;
+            refreshAppliedSurface = surface;
+            refreshLastApplyMs = SystemClock.elapsedRealtime();
+            final int generation = ++refreshGeneration;
+            final int appliedTarget = target;
+            Handler h = refreshHandler != null ? refreshHandler
+                    : new Handler(Looper.getMainLooper());
+            for (long delay : new long[] {800, 2500}) {
+                h.postDelayed(() -> {
+                    if (generation != refreshGeneration) return;
+                    try {
+                        Display d = gameDisplay();
+                        Display.Mode m = d != null ? d.getMode() : null;
+                        refreshSay("aktual " + (m != null
+                                ? m.getModeId() + " " + m.getPhysicalWidth() + "x"
+                                    + m.getPhysicalHeight() + "@"
+                                    + String.format(Locale.US, "%.1f", m.getRefreshRate()) + " Hz"
+                                : "tak diketahui")
+                                + " (target " + appliedTarget + " FPS, sesudah vote)");
+                    } catch (Exception ignored) { }
+                }, delay);
+            }
+        } catch (Exception e) {
+            refreshSay("vote gagal: " + e);
+        }
     }
 
     @Override
@@ -283,19 +568,23 @@ public class NativActivity extends SDLActivity {
         boolean renderPintar = !maksimal && !vita3k && "2x_pintar".equals(render);
         boolean renderPenuh = maksimal || vita3k || "2x_penuh".equals(render);
         boolean render15 = !maksimal && !vita3k && "1_5x".equals(render);
-        String scaleEnv = (renderPenuh || renderPintar) ? "2" : render15 ? "1.5" : "1";
+        String manualScale = "2_5x".equals(render) ? "2.5" : "3x".equals(render) ? "3"
+                : "4x".equals(render) ? "4" : "5x".equals(render) ? "5" : "6x".equals(render) ? "6" : null;
+        String scaleEnv = (renderPenuh || renderPintar) ? "2" : render15 ? "1.5"
+                : (!maksimal && !vita3k && manualScale != null) ? manualScale : "1";
         /* v47 sinkron: skala tersimpan (in-game/launcher) menang; env hanya
          * default awal dari pref, kecuali preset Maksimal/Vita3K-like memaksa. */
         SettingsStore settingsStore = new SettingsStore(this);
-        settingsStore.migrateTextureBudgetV156(this);   /* v156 baseline texture 512 (Lowest tetap 256) */
+        settingsStore.importRenderChoice(this);   /* migrasi resolusi utama lama 0,5x/0,75x -> 1x */
+        settingsStore.migrateTextureBudgetV156(this);   /* migrasi v156 pensiun: default texture 256 semua perangkat, nilai tersimpan dihormati */
         if (maksimal || vita3k || !settingsStore.has("render_scale"))
             Os.setenv("RECOMP_RENDER_SCALE", scaleEnv, true);
         else unsetEnv("RECOMP_RENDER_SCALE");   // v81: env launch lama tidak boleh menang atas nilai tersimpan
         if (!settingsStore.has("render_scale_mode"))
             Os.setenv("RECOMP_MIXED_2D", renderPintar ? "1" : "0", true);
         else unsetEnv("RECOMP_MIXED_2D");
-        Log.i(TAG, "render " + (renderPintar ? "2x Pintar (3D 2x + efek 1x)"
-                : renderPenuh ? "2x Penuh" : render15 ? "1,5x (1440x816)" : "1x")
+        Log.i(TAG, "render " + (renderPintar ? "2x Smart (3D 2x + efek 1x)"
+                 : renderPenuh ? "2x Full" : render15 ? "1,5x (1440x816)" : manualScale != null ? manualScale + "x manual" : "1x")
                 + (maksimal ? " (Preset Maksimal menimpa pilihan Render \"" + render + "\")" : "")
                 + " (RECOMP_RENDER_SCALE=" + scaleEnv
                 + ", RECOMP_MIXED_2D=" + (renderPintar ? "1" : "0")
@@ -345,15 +634,18 @@ public class NativActivity extends SDLActivity {
             Os.setenv("RECOMP_EFFECTS_MODE", "0", true);
             Os.setenv("RECOMP_SHADOW_MODE", "0", true);
             Os.setenv("RECOMP_SUB3D_SCALE", "0", true);   // v116: Maksimal tanpa pangkas, sub-1x mati
+            Os.setenv("RECOMP_MOB_RES_PCT", "100", true);   // vc217: Maksimal/Vita3K-like resolusi mob penuh, slider tersimpan tidak ditimpa
         } else {
             unsetEnv("RECOMP_EFFECTS_MODE");
             unsetEnv("RECOMP_SHADOW_MODE");
             unsetEnv("RECOMP_SUB3D_SCALE");
+            unsetEnv("RECOMP_MOB_RES_PCT");
         }
         Log.i(TAG, "effects_mode=" + settingsStore.get("effects_mode")
                 + " shadow_mode=" + settingsStore.get("shadow_mode")
                 + " sub3d_scale=" + settingsStore.get("sub3d_scale")
-                + ((maksimal || vita3k) ? " (ditimpa preset: Efek Penuh + Bayangan Asli)" : ""));
+                + " mob_res_pct=" + settingsStore.mobResPct()
+                + ((maksimal || vita3k) ? " (ditimpa preset: Efek Penuh + Bayangan Asli + Resolusi mob 100%)" : ""));
         // Preset Performa (opsional, kompromi kualitas): post dimatikan, render mengikuti pilihan Render.
         if ("performa".equals(getIntent().getStringExtra("senran_preset"))) {
             Os.setenv("RECOMP_POST_AA", "0", true);
@@ -385,11 +677,11 @@ public class NativActivity extends SDLActivity {
             Os.setenv("RECOMP_ANISO", "16", true);
             Os.setenv("RECOMP_SHADOW_FILTER", "0", true);
             // v73: framegen mengikuti setting in-game, termasuk di 2x (default tetap mati)
-            Log.i(TAG, "preset Maksimal (tanpa pangkas): render 2x Penuh (RECOMP_RENDER_SCALE=2,"
+            Log.i(TAG, "preset Maksimal (tanpa pangkas): render 2x Full (RECOMP_RENDER_SCALE=2,"
                     + " RECOMP_MIXED_2D=0, menimpa pilihan Render), FXAA penuh (RECOMP_POST_AA=1),"
                     + " sharpen 0.35, aniso 16x, Bayangan Asli + Efek Penuh dipaksa env (pilihan tersimpan tidak dihapus), Post cepat mati,"
-                    + " framegen/Native 45/60 mengikuti setting (bisa digabung)"
-                    + " (2x tidak direkomendasikan untuk Native 60; preset tidak menimpa frame rate);"
+                    + " framegen/Native 45/60/90/120 mengikuti setting (bisa digabung)"
+                    + " (2x tidak direkomendasikan untuk Native 60/90/120; preset tidak menimpa frame rate);"
                     + " Layar Hor+ tetap pilihan terpisah");
         }
         // Preset Vita3K-like v16: meniru jalur terbukti Vita3K di log Nelliel (2x, texture
@@ -403,15 +695,16 @@ public class NativActivity extends SDLActivity {
             Os.setenv("RECOMP_ANISO", "1", true);
             Os.setenv("RECOMP_SHADOW_FILTER", "0", true);
             // v73: framegen mengikuti setting in-game, termasuk di 2x (default tetap mati)
-            Log.i(TAG, "preset Vita3K-like: render 2x Penuh, present bilinear (FXAA/sharpen off), aniso 1, Bayangan Asli + Efek Penuh dipaksa env, framegen/Native 45/60 mengikuti setting (bisa digabung)");
+            Log.i(TAG, "preset Vita3K-like: render 2x Full, present bilinear (FXAA/sharpen off), aniso 1, Bayangan Asli + Efek Penuh dipaksa env, framegen/Native 45/60/90/120 mengikuti setting (bisa digabung)");
         }
-        /* v81: item Lowest yang konsumennya env dibaca dari setting
-         * tersimpan satu-satu tiap Main (bukan dipaksa preset), jadi
-         * override Nelliel persisten. Texture budget menimpa launch.txt
-         * 256 hanya bila nilainya memang diganti dari default katalog;
-         * default tetap 256 persis v80. Thread mode diteruskan ke
-         * thread_place.c. */
-        int texBudget = settingsStore.getInt("texture_budget_mb", 512);   /* v156 baseline */
+        /* Texture budget dibaca dari setting tersimpan tiap Main (bukan
+         * dipaksa preset mana pun, termasuk Maksimal/Vita3K-like):
+         * belum pernah tersimpan -> default katalog 256 MB di semua
+         * perangkat; tersimpan 512 (atau nilai lain 160-512) tetap
+         * dihormati. Nilai aktif diteruskan ke env dan dicatat di log
+         * preset Lowest di bawah + log aktivasi native gfx_gpu.c.
+         * Thread mode diteruskan ke thread_place.c. */
+        int texBudget = settingsStore.getInt("texture_budget_mb", 256);   /* default 256 semua perangkat */
         if (texBudget < 160) texBudget = 160; if (texBudget > 512) texBudget = 512;
         Os.setenv("RECOMP_GPU_TEX_BUDGET_MB", Integer.toString(texBudget), true);
         int threadMode = settingsStore.getInt("thread_mode", 0); if (threadMode < 0 || threadMode > 3) threadMode = 0;   // v112: 3 = Dinamis penuh termasuk tepat 2 inti besar
@@ -439,7 +732,7 @@ public class NativActivity extends SDLActivity {
                     + ", anisotropy=" + settingsStore.get("anisotropy")
                     + ", shadow_filter=" + settingsStore.get("shadow_filter")
                     + ", framegen=" + settingsStore.get("framegen")
-                    + ", frame_rate=" + settingsStore.get("frame_rate") + " (Native 45/60 tidak diubah Lowest)"
+                    + ", frame_rate=" + settingsStore.get("frame_rate") + " (Native 45/60/90/120 tidak diubah Lowest)"
                     + ", aspect_ratio=" + settingsStore.get("aspect_ratio")
                     + ", texture_budget_mb=" + texBudget
                     + ", thread_mode=" + threadMode + ")");

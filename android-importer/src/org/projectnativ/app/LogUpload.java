@@ -47,29 +47,47 @@ import java.util.zip.ZipOutputStream;
  *    pemilik Drive). App POST bundle zip (base64 JSON) + metadata;
  *    endpoint yang membuat logs/<chipset>/<versi>/, menulis bundle, dan
  *    menghapus bundle lama device-hash yang sama. Tidak ada kredensial
- *    Google di APK. Endpoint pemilik dikonfigurasi lewat LOG_UPLOAD_ENDPOINT_URL di bawah;
- *    di source publik ini kosong (placeholder), jadi jalur SAF yang dipakai.
+ *    Google di APK. Endpoint pemilik sudah ter-deploy (v98) dan URL-nya
+ *    ada di LOG_UPLOAD_ENDPOINT_URL di bawah.
  *  - Fallback pemilik: SAF ACTION_OPEN_DOCUMENT_TREE ke folder logs
  *    (hanya akun pemilik/writer yang bisa), izin URI persisten, subfolder
  *    chipset/versi dibuat via DocumentsContract, bundle lama se-HP
  *    dihapus sesudah upload baru sukses.
  *
- * Bundle: metadata.json + session.log + session.prev.log (disanitasi
- * seperti DiagnosticsExport) + perf CSV terbaru (maks 2) dari perflog/.
- * Tanpa data game/PKG/work.bin/save/kredensial. Device hash = ID acak
- * app-private (bukan IMEI/serial/Android ID), di-hash SHA-256 10 hex. */
+ * Bundle: metadata.json + session.log + session.prev.log + fulllog.log
+ * + fulllog.prev.log (semua disanitasi seperti DiagnosticsExport) +
+ * perf CSV terbaru (maks 2) dari perflog/. fulllog ditulis native di
+ * folder data game yang sama; ekor fulllog terbaru diprioritaskan dan
+ * dipotong bertahap (penanda di dalam file + metadata.json) supaya
+ * bundle tidak ditolak endpoint gara-gara fulllog (zip <= 5 MiB,
+ * isi <= 24 MiB). Tanpa data game/PKG/work.bin/save/kredensial.
+ * Device hash = ID acak app-private (bukan IMEI/serial/Android ID),
+ * di-hash SHA-256 10 hex. */
 final class LogUpload {
-    /* Endpoint upload log pemilik (mis. Google Apps Script web app).
-     * Kosong = upload otomatis nonaktif, Kirim log memakai SAF/manual.
-     * Jangan commit URL endpoint privatmu ke repository. */
-    static final String LOG_UPLOAD_ENDPOINT_URL = "";  // placeholder: isi endpoint milikmu sendiri untuk mengaktifkan upload otomatis
-    static final String LOGS_FOLDER_URL = "";  // placeholder: URL folder log milikmu sendiri (opsional)
+    /* Endpoint pemilik ter-deploy (Apps Script "Senran Log Upload",
+     * Execute as owner, Anyone). URL ini bukan kredensial. */
+    static final String LOG_UPLOAD_ENDPOINT_URL =
+            "[REDACTED-LOG-ENDPOINT]";
+    static final String LOGS_FOLDER_URL =
+            "[REDACTED-DRIVE-FOLDER]";
 
     private static final String PREFS = "log_upload";
     private static final Pattern IDENTITY =
             Pattern.compile("^([ \\t]*(?:open_psid|online_id|np_[a-z_]*)[ \\t]*=[ \\t]*).*$");
     private static final int MAX_PERF = 2;
-    private static final long MAX_BUNDLE_BYTES = 5L << 20;   // batas endpoint pemilik
+    private static final long MAX_BUNDLE_BYTES = 5L << 20;   // batas endpoint pemilik (zip)
+    private static final long MAX_UNZIPPED_BYTES = 24L << 20; // batas endpoint pemilik (isi)
+    /* Target isi awal di bawah batas endpoint: sisa ruang untuk
+     * metadata/penanda dan pengembangan sanitasi baris tidak valid. */
+    private static final long UNZIPPED_BUDGET_BYTES = 23L << 20;
+    /* Ekor log yang diambil pada percobaan pertama. fulllog terbaru
+     * paling besar: itu log penuh untuk membaca apa yang salah.
+     * Bila zip hasil ternyata > 5 MiB, BundlePlan.shrink memotong
+     * bertahap dari yang paling tidak penting (fulllog.prev dulu,
+     * fulllog terbaru terakhir) lalu bundle ditulis ulang. */
+    static final long SESSION_TAIL_BYTES = 3_000_000L;
+    static final long FULLLOG_TAIL_BYTES = 12_000_000L;
+    static final long FULLLOG_PREV_TAIL_BYTES = 3_000_000L;
 
     static final class Result {
         final String path;      // logs/<chipset>/<versi>/<file>
@@ -170,9 +188,35 @@ final class LogUpload {
 
     static String versionFolder(String versionName, long versionCode) {
         String v = versionName == null ? "" : versionName;
-        int i = v.indexOf("importer");
-        String base = i >= 0 ? v.substring(i) : sanitize(v);
-        return sanitize(base + "-vc" + versionCode);
+        /* vc200 fix: endpoint pemilik hanya menerima ^importer\d+-vc\d+$
+         * (Code.gs), jadi label tes "1.00-importer196-test" ditolak
+         * "invalid app version" dan Kirim log selalu gagal di APK tes.
+         * Folder log memakai nomor importer saja: importer196-vc200
+         * (vc membedakan dari v196 vc198; stamp di session.log tetap
+         * importer196-test vc200). Endpoint tidak diubah. */
+        java.util.regex.Matcher m = Pattern.compile("importer(\\d+)").matcher(v);
+        if (m.find()) return "importer" + m.group(1) + "-vc" + versionCode;
+        return sanitize(v + "-vc" + versionCode);
+    }
+
+    /* Alasan gagal yang jelas untuk toast/dialog (bukan cuma "Gagal").
+     * Pesan server diteruskan apa adanya di akhir bila tidak dikenal. */
+    static String failureReason(Exception e) {
+        String m = e == null ? "" : String.valueOf(e.getMessage());
+        if (m.contains("no-logs")) return "belum ada log (main dulu sekali)";
+        if (m.contains("no-perf")) return "belum ada perf CSV (main dulu sampai masuk game)";
+        if (m.contains("bundle-too-large")) return "bundle log terlalu besar (>5 MB)";
+        if (m.contains("upload too soon")) return "terlalu cepat, tunggu 1 menit lalu coba lagi";
+        if (m.contains("daily upload limit")) return "batas upload harian server tercapai";
+        if (m.contains("invalid app version")) return "versi aplikasi ditolak server (" + m + ")";
+        if (m.contains("busy")) return "server sibuk, coba lagi";
+        if (e instanceof java.net.UnknownHostException
+                || e instanceof java.net.ConnectException)
+            return "tidak ada koneksi internet";
+        if (e instanceof java.net.SocketTimeoutException)
+            return "koneksi timeout, coba lagi";
+        if (m.startsWith("endpoint")) return "server: " + m;
+        return m.isEmpty() || "null".equals(m) ? e.getClass().getSimpleName() : m;
     }
 
     static String bundleName(String deviceHash, long whenMs) {
@@ -192,10 +236,169 @@ final class LogUpload {
         String name = bundleName(hash, System.currentTimeMillis());
         File out = new File(c.getCacheDir(), name);
         List<File> perfs = latestPerfs(dataDir);
-        boolean hasLog = new File(dataDir, "session.log").isFile()
-                || new File(dataDir, "session.prev.log").isFile();
+        File session = new File(dataDir, "session.log");
+        File sessionPrev = new File(dataDir, "session.prev.log");
+        File fulllog = new File(dataDir, "fulllog.log");
+        File fulllogPrev = new File(dataDir, "fulllog.prev.log");
+        boolean hasLog = session.isFile() || sessionPrev.isFile()
+                || fulllog.isFile() || fulllogPrev.isFile();
         if (!hasLog) throw new IOException("no-logs");
         if (perfs.isEmpty()) throw new IOException("no-perf");   // endpoint mewajibkan perf CSV
+        // vc217: shader recipes (hashes + draw state only, no game bytes) so
+        // a shipped set can be merged for every phone, not just this one.
+        File recipes = new File(dataDir, "shader_cache/recipes.txt");
+        long recipesBytes = recipes.isFile() && recipes.length() > 0
+                && recipes.length() < 2_000_000 ? recipes.length() : 0;
+        long perfBytes = 0;
+        for (File perf : perfs) perfBytes += perf.length();
+        // vc242 PGO-use bukan build rekam: profraw vc241 lama di HP
+        // sengaja TIDAK ikut bundle (431 MB, menggagalkan Kirim log).
+        BundlePlan plan = new BundlePlan(
+                lengthOf(session), lengthOf(sessionPrev),
+                lengthOf(fulllog), lengthOf(fulllogPrev), recipesBytes);
+        /* Perf + metadata tidak dipotong; log yang menyesuaikan diri
+         * supaya total isi tidak melewati anggaran endpoint. */
+        long planned = plan.totalTailBytes() + (plan.recipes ? recipesBytes : 0)
+                + perfBytes + 4096;
+        if (planned > UNZIPPED_BUDGET_BYTES) plan.shrink(planned - UNZIPPED_BUDGET_BYTES);
+        /* Tulis, ukur zip sungguhan, potong, tulis ulang. Kompresi teks
+         * log tidak bisa ditebak dari ukuran mentah, jadi batas 5 MiB
+         * ditegakkan pada hasil akhir, bukan perkiraan: fulllog tidak
+         * pernah jadi alasan bundle ditolak selama sisa bundle (perf +
+         * metadata) sendiri muat. Paling buruk fulllog tinggal penanda
+         * "tidak disertakan" dan metadata mencatat ukuran aslinya. */
+        for (int attempt = 0; attempt < 8; attempt++) {
+            long unzipped = writeBundle(out, c, dataDir, settingsSummary, hash,
+                    session, sessionPrev, fulllog, fulllogPrev, recipes, perfs, plan);
+            if (out.length() <= MAX_BUNDLE_BYTES && unzipped <= MAX_UNZIPPED_BYTES)
+                return out;
+            if (!plan.shrink(rawCutNeeded(out.length(), unzipped))) break;
+        }
+        out.delete();
+        throw new IOException("bundle-too-large");
+    }
+
+    private static long lengthOf(File f) { return f.isFile() ? f.length() : 0; }
+
+    /* Berapa byte mentah yang harus dipotong dari rencana log supaya
+     * percobaan berikutnya muat. Rasio isi/zip hasil percobaan ini
+     * dipakai sebagai taksiran kompresi, plus margin; minimal 10%
+     * isi supaya selalu ada kemajuan dan loop pasti berhenti. */
+    static long rawCutNeeded(long zipBytes, long unzippedBytes) {
+        long cut = Math.max(262_144L, unzippedBytes / 10);
+        if (zipBytes > MAX_BUNDLE_BYTES) {
+            double ratio = Math.max(1.0,
+                    (double) unzippedBytes / Math.max(1L, zipBytes));
+            cut = Math.max(cut, (long) Math.ceil(
+                    (zipBytes - MAX_BUNDLE_BYTES) * ratio * 1.15) + 65_536L);
+        }
+        if (unzippedBytes > MAX_UNZIPPED_BYTES)
+            cut = Math.max(cut, unzippedBytes - MAX_UNZIPPED_BYTES + 65_536L);
+        return cut;
+    }
+
+    /* Field metadata fulllog: ada/tidak, ukuran asli, byte ekor yang
+     * disertakan pada rencana ini, dan apakah dipotong. */
+    static java.util.Map<String, Object> fulllogMetadata(
+            File fulllog, long fulllogIncluded, File fulllogPrev, long fulllogPrevIncluded) {
+        java.util.Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("fulllogPresent", fulllog.isFile());
+        m.put("fulllogBytes", lengthOf(fulllog));
+        m.put("fulllogIncludedTailBytes", fulllog.isFile() ? fulllogIncluded : 0L);
+        m.put("fulllogTruncated", fulllog.isFile() && fulllogIncluded < fulllog.length());
+        m.put("fulllogPrevPresent", fulllogPrev.isFile());
+        m.put("fulllogPrevBytes", lengthOf(fulllogPrev));
+        m.put("fulllogPrevIncludedTailBytes", fulllogPrev.isFile() ? fulllogPrevIncluded : 0L);
+        m.put("fulllogPrevTruncated",
+                fulllogPrev.isFile() && fulllogPrevIncluded < fulllogPrev.length());
+        return m;
+    }
+
+    /* Rencana ekor log satu bundle. shrink() memotong dari yang paling
+     * tidak penting: fulllog.prev habis dulu, lalu session.prev,
+     * shader-recipes, session.log, dan ekor fulllog terbaru paling
+     * akhir dipertahankan (lantai bertahap, terakhir penanda saja). */
+    static final class BundlePlan {
+        static final int SESSION = 0, SESSION_PREV = 1, FULLLOG = 2, FULLLOG_PREV = 3;
+        /* {field, lantai byte} berurutan; field -1 = shader-recipes. */
+        private static final long[][] SHRINK_STAGES = {
+                {FULLLOG_PREV, 0},
+                {SESSION_PREV, 128_000},
+                {-1, 0},
+                {SESSION, 1_000_000},
+                {FULLLOG, 2_000_000},
+                {SESSION_PREV, 0},
+                {SESSION, 256_000},
+                {FULLLOG, 512_000},
+                {SESSION, 64_000},
+                {FULLLOG, 128_000},
+                {SESSION, 0},
+                {FULLLOG, 0},
+        };
+        final long[] tail = new long[4];
+        boolean recipes;
+        final long recipesBytes;
+
+        BundlePlan(long sessionLen, long sessionPrevLen,
+                   long fulllogLen, long fulllogPrevLen, long recipesBytes) {
+            tail[SESSION] = Math.min(sessionLen, SESSION_TAIL_BYTES);
+            tail[SESSION_PREV] = Math.min(sessionPrevLen, SESSION_TAIL_BYTES);
+            tail[FULLLOG] = Math.min(fulllogLen, FULLLOG_TAIL_BYTES);
+            tail[FULLLOG_PREV] = Math.min(fulllogPrevLen, FULLLOG_PREV_TAIL_BYTES);
+            this.recipesBytes = recipesBytes;
+            this.recipes = recipesBytes > 0;
+        }
+
+        long totalTailBytes() {
+            long total = 0;
+            for (long t : tail) total += t;
+            return total;
+        }
+
+        /* Potong total ~cut byte mentah. Mengembalikan false bila sudah
+         * tidak ada yang bisa dipotong (semua log penanda saja). */
+        boolean shrink(long cut) {
+            if (cut <= 0) return false;
+            long remaining = cut;
+            boolean changed = false;
+            for (long[] stage : SHRINK_STAGES) {
+                if (remaining <= 0) break;
+                int field = (int) stage[0];
+                if (field < 0) {
+                    /* Recipes dibuang utuh hanya bila potongan yang
+                     * dibutuhkan memang besar; untuk kelebihan kecil
+                     * lebih baik memangkas ekor log sedikit. Bila
+                     * tahap lain habis, recipes tetap dibuang di bawah. */
+                    if (recipes && remaining >= Math.max(1L, recipesBytes / 2)) {
+                        recipes = false;
+                        remaining -= recipesBytes;
+                        changed = true;
+                    }
+                    continue;
+                }
+                long floor = stage[1];
+                if (tail[field] > floor) {
+                    long take = Math.min(remaining, tail[field] - floor);
+                    tail[field] -= take;
+                    remaining -= take;
+                    changed = true;
+                }
+            }
+            if (remaining > 0 && recipes) {
+                recipes = false;
+                changed = true;
+            }
+            return changed;
+        }
+    }
+
+    /* Tulis satu bundle sesuai rencana; kembalikan total byte isi
+     * (sebelum kompresi) untuk cek batas unzipped endpoint. */
+    private static long writeBundle(File out, Context c, File dataDir, String settingsSummary,
+                                    String hash, File session, File sessionPrev,
+                                    File fulllog, File fulllogPrev, File recipes,
+                                    List<File> perfs, BundlePlan plan) throws IOException {
+        long unzipped = 0;
         try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(out))) {
             JSONObject meta = new JSONObject();
             try {
@@ -203,31 +406,49 @@ final class LogUpload {
                 meta.put("deviceModel", Build.MANUFACTURER + " " + Build.MODEL);
                 meta.put("android", Build.VERSION.RELEASE);
                 meta.put("api", Build.VERSION.SDK_INT);
-                meta.put("gpu", gpuFromLog(new File(dataDir, "session.log")));
+                meta.put("gpu", gpuFromLog(session));
                 meta.put("appVersion", appVersionFolder(c));
                 meta.put("deviceHash", hash);
                 meta.put("timestamp", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
                         .format(new Date()));
                 meta.put("settings", settingsSummary == null ? "" : settingsSummary);
+                for (java.util.Map.Entry<String, Object> e : fulllogMetadata(
+                        fulllog, plan.tail[BundlePlan.FULLLOG],
+                        fulllogPrev, plan.tail[BundlePlan.FULLLOG_PREV]).entrySet())
+                    meta.put(e.getKey(), e.getValue());
             } catch (Exception ignored) { }
             zip.putNextEntry(new ZipEntry("metadata.json"));
             String metaText; try { metaText = meta.toString(2); } catch (Exception e) { metaText = "{}"; }
-            zip.write(metaText.getBytes(StandardCharsets.UTF_8));
+            byte[] metaBytes = metaText.getBytes(StandardCharsets.UTF_8);
+            zip.write(metaBytes);
+            unzipped += metaBytes.length;
             zip.closeEntry();
-            for (String logName : new String[] {"session.log", "session.prev.log"}) {
-                File log = new File(dataDir, logName);
-                if (log.isFile()) writeSanitizedLog(zip, log, logName, c, dataDir);
+            String dataPath = dataDir.getAbsolutePath();
+            String internal = c.getDataDir().getAbsolutePath();
+            if (session.isFile()) unzipped += writeSanitizedLog(zip, session, "session.log",
+                    dataPath, internal, plan.tail[BundlePlan.SESSION]);
+            if (sessionPrev.isFile()) unzipped += writeSanitizedLog(zip, sessionPrev,
+                    "session.prev.log", dataPath, internal, plan.tail[BundlePlan.SESSION_PREV]);
+            if (fulllog.isFile()) unzipped += writeSanitizedLog(zip, fulllog, "fulllog.log",
+                    dataPath, internal, plan.tail[BundlePlan.FULLLOG]);
+            if (fulllogPrev.isFile()) unzipped += writeSanitizedLog(zip, fulllogPrev,
+                    "fulllog.prev.log", dataPath, internal, plan.tail[BundlePlan.FULLLOG_PREV]);
+            if (plan.recipes && recipes.isFile()) {
+                ZipEntry e = new ZipEntry("shader-recipes.txt");
+                e.setTime(recipes.lastModified());
+                zip.putNextEntry(e);
+                try (InputStream in = new FileInputStream(recipes)) { unzipped += copy(in, zip); }
+                zip.closeEntry();
             }
             for (File perf : perfs) {
                 ZipEntry e = new ZipEntry(perf.getName());   // flat: protokol endpoint
                 e.setTime(perf.lastModified());
                 zip.putNextEntry(e);
-                try (InputStream in = new FileInputStream(perf)) { copy(in, zip); }
+                try (InputStream in = new FileInputStream(perf)) { unzipped += copy(in, zip); }
                 zip.closeEntry();
             }
         }
-        if (out.length() > MAX_BUNDLE_BYTES) { out.delete(); throw new IOException("bundle-too-large"); }
-        return out;
+        return unzipped;
     }
 
     static List<File> latestPerfs(File dataDir) {
@@ -240,23 +461,61 @@ final class LogUpload {
         return out;
     }
 
-    private static void writeSanitizedLog(ZipOutputStream zip, File log, String entry,
-                                          Context c, File dataDir) throws IOException {
+    /* Sanitasi satu baris log: path absolut folder data -> ~ dan nilai
+     * identitas (open_psid/online_id/np_*) dibuang. Sama untuk
+     * session.log dan fulllog. */
+    static String sanitizeLogLine(String line, String dataPath, String internalPath) {
+        if (dataPath != null && !dataPath.isEmpty()) line = line.replace(dataPath, "~");
+        if (internalPath != null && !internalPath.isEmpty())
+            line = line.replace(internalPath, "~");
+        return IDENTITY.matcher(line).replaceFirst("$1<removed>");
+    }
+
+    /* Tulis ekor tailBytes terakhir log yang sudah disanitasi.
+     * Dipotong -> penanda jelas di baris pertama (ukuran asli +
+     * berapa byte ekor yang diambil); tailBytes 0 -> penanda saja,
+     * supaya pembaca tahu file-nya ada tapi tidak muat di bundle.
+     * Kembalikan byte isi yang ditulis. */
+    static long writeSanitizedLog(ZipOutputStream zip, File log, String entry,
+                                  String dataPath, String internalPath,
+                                  long tailBytes) throws IOException {
         ZipEntry e = new ZipEntry(entry);
         e.setTime(log.lastModified());
         zip.putNextEntry(e);
-        String dataPath = dataDir.getAbsolutePath();
-        String internal = c.getDataDir().getAbsolutePath();
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(
-                new FileInputStream(log), StandardCharsets.UTF_8))) {
+        long written = 0;
+        long length = log.length();
+        if (tailBytes <= 0 && length > 0) {
+            byte[] marker = ("[" + entry + " tidak disertakan di bundle: ukuran asli "
+                    + length + " byte, batas bundle 5 MB; lihat metadata.json]\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            zip.write(marker);
+            zip.closeEntry();
+            return marker.length;
+        }
+        long skip = length - tailBytes;
+        if (skip > 0) {
+            byte[] marker = ("[" + entry + " dipotong: diambil dari " + tailBytes
+                    + " byte terakhir dari " + length
+                    + " byte; bagian awal tidak disertakan]\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            zip.write(marker);
+            written += marker.length;
+        }
+        try (FileInputStream fis = new FileInputStream(log)) {
+            if (skip > 0) fis.getChannel().position(skip);
+            BufferedReader r = new BufferedReader(new InputStreamReader(
+                    fis, StandardCharsets.UTF_8));
+            if (skip > 0) r.readLine();   // buang baris parsial pertama
             for (String line; (line = r.readLine()) != null; ) {
-                line = line.replace(dataPath, "~").replace(internal, "~");
-                line = IDENTITY.matcher(line).replaceFirst("$1<removed>");
-                zip.write(line.getBytes(StandardCharsets.UTF_8));
+                byte[] bytes = sanitizeLogLine(line, dataPath, internalPath)
+                        .getBytes(StandardCharsets.UTF_8);
+                zip.write(bytes);
                 zip.write('\n');
+                written += bytes.length + 1;
             }
         }
         zip.closeEntry();
+        return written;
     }
 
     /* Nama GPU dari baris vulkan di session.log bila ada. */
@@ -276,9 +535,11 @@ final class LogUpload {
         return "";
     }
 
-    private static void copy(InputStream in, OutputStream out) throws IOException {
+    private static long copy(InputStream in, OutputStream out) throws IOException {
         byte[] buf = new byte[64 << 10];
-        for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+        long total = 0;
+        for (int n; (n = in.read(buf)) > 0; ) { out.write(buf, 0, n); total += n; }
+        return total;
     }
 
     /* ---------- jalur endpoint pemilik ---------- */
@@ -302,8 +563,12 @@ final class LogUpload {
             out.write(body.toString().getBytes(StandardCharsets.UTF_8));
         }
         int code = conn.getResponseCode();
-        String resp = readAll(conn.getInputStream());
-        if (code < 200 || code >= 300) throw new IOException("endpoint HTTP " + code);
+        InputStream respStream = code >= 200 && code < 300
+                ? conn.getInputStream() : conn.getErrorStream();
+        String resp = respStream == null ? "" : readAll(respStream);
+        if (code < 200 || code >= 300)
+            throw new IOException("endpoint HTTP " + code
+                    + (resp.isEmpty() ? "" : ": " + resp.substring(0, Math.min(160, resp.length()))));
         try {
             JSONObject r = new JSONObject(resp);
             if (!r.optBoolean("ok", false)) throw new IOException("endpoint: " + r.optString("error", resp));

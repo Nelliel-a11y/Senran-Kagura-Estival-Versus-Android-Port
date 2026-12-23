@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The app is declared as a game for OEM game services, but it does not claim
+  to implement Android Game Mode behaviour: its own settings already control
+  frame rate and render scale. Opt out of OEM interventions so Game Mode can
+  never silently downscale the backbuffer or override the selected FPS.
+-->
+<game-mode-config
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    android:supportsBatteryGameMode="false"
+    android:supportsPerformanceGameMode="false"
+    android:allowGameDownscaling="false"
+    android:allowGameFpsOverride="false" />

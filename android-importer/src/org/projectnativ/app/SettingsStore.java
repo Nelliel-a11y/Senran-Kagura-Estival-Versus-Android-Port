@@ -1,5 +1,5 @@
 /* Senran v47: lapisan baca/tulis bersama untuk setting in-game (tab Display/Game/
- * Controls/Performance/Help di overlay.cpp) dari tampilan awal launcher, sinkron
+ * Controls/Performance di overlay.cpp (Help dihapus v194, menu_lang ke Game)) dari tampilan awal launcher, sinkron
  * dua arah. Backend saja: UI launcher (SetupActivity) dan env NativActivity
  * diintegrasikan koordinator; lihat SETTINGS_SYNC.md di folder android-importer.
  *
@@ -44,7 +44,6 @@
  */
 package org.projectnativ.app;
 
-import android.app.ActivityManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 
@@ -102,7 +101,7 @@ public final class SettingsStore {
             "fov", "view_distance", "scenery_detail", "character_detail",
             "private_server", "net_redirect", "skip_mission_intros",
             "menu_hint_shown", "controller_layout", "cheats_on",
-            "cheat_hp", "cheat_sp", "cheat_zeni", "miyabi_body_normal", "miyabi_body_transform"));
+            "cheat_hp", "cheat_sp", "cheat_zeni", "miyabi_body_normal", "miyabi_body_transform", "yoruichi_body"));
 
     /* Reset Help in-game (settings_default_keep) tidak pernah menyentuh ini. */
     private static final Set<String> RESET_KEEP = new HashSet<>(Arrays.asList(
@@ -132,7 +131,7 @@ public final class SettingsStore {
     public static final List<Def> CATALOG = Collections.unmodifiableList(Arrays.asList(
         // ---- Display ----
         flt("render_scale", "Display", "1", 1, 6, Timing.NEXT_SCENE,
-            "RECOMP_RENDER_SCALE dari pref senran/render hanya default awal; nilai tersimpan ini menang kecuali preset Maksimal/Vita3K-like memaksa 2"),
+            "Resolusi manual 1x/1,5x/2x/2,5x/3x/4x/5x/6x; nilai lama 0,5x/0,75x dimigrasi ke 1x; Maksimal/Vita3K-like tetap memaksa 2x"),
         integer("render_scale_mode", "Display", 0, 0, 1, Timing.NEXT_SCENE,
             "RECOMP_MIXED_2D dari pref render hanya default awal; nilai tersimpan ini menang"),
         flt("effect_scale", "Display", "1", 0.5, 1, Timing.LIVE,
@@ -147,14 +146,20 @@ public final class SettingsStore {
             "v81: present ramping melewati CAS/Smart Enhance/sharpen; FXAA pilihan post_aa tetap jalan, nilai sharpen/Smart Enhance tersimpan tidak dihapus"),
         bool("post_fast", "Display", false, Timing.LIVE,
             "v84: CAS/Smart Enhance di resolusi render lalu upscale bilinear; GPU lebih ringan, gambar sedikit lebih lembut. Default mati = gambar v83, Maksimal tidak memaksanya"),
-        bool("mapped_cache", "Performance", false, Timing.LIVE,
-            "v99 tahap 1 eksperimental: cache persisten index buffer bersih (budget 8 MiB, hash isi) menggantikan salin/upload ring tiap frame; mati = jalur v98, gambar sama, Maksimal tidak mengubahnya"),
+        bool("mapped_cache", "Performance", true, Timing.LIVE,
+            "Cache mapped default nyala di semua HP; pilihan tersimpan tetap dihormati"),
+        bool("dlc_patch_costume", "Game", false, Timing.RESTART,
+            "v189 DLC tahap A eksperimen default mati=v188; nyala registrasi kostum/aksesori/rambut patch saja, berlaku Main berikutnya"),
         bool("present_pacing", "Display", true, Timing.LIVE,
             "v84: anti-flicker mailbox, tidak submit dua present dalam satu refresh; frame terbaru tetap menang. Default nyala, matikan untuk A/B perilaku v83"),
+        integer("frame_rate", "Performance", 30, 30, 120, Timing.LIVE,
+            "FPS utama: 30 asli (default), Native 45/60, atau Native 90/120 eksperimental (jauh lebih berat; aplikasi meminta mode layar 90/120 Hz, panel Hz lebih rendah membatasi frame unik yang tampil; target <=60 vote refresh dibersihkan/hemat); movie tetap 30. Nilai lain di-snap ke bawah ke 30/45/60/90/120 saat ditulis (validate). Framegen tidak aktif di base 90/120"),
         choice("framegen", "Performance", "0", Timing.LIVE,
-            "v90: pengali framegen x100: 150=1,5x (30->45), 200=2x (30->60, Native45->90, Native60->120 disubmit; panel membatasi tampilan). Nilai lama 1 = 200 hanya di base 30. Kombinasi tidak valid tetap tersimpan tapi tidak aktif. Mengikuti setting in-game di semua preset termasuk 2x; default mati",
+            "pengali framegen x100: 150=1,5x (30->45), 200=2x (30->60, Native45->90, Native60->120 disubmit; output 90/120 eksperimental, aplikasi meminta mode layar setinggi itu dan panel Hz lebih rendah membatasi frame unik). Nilai lama 1 = 200 hanya di base 30. Kombinasi tidak valid tetap tersimpan tapi tidak aktif. Mengikuti setting in-game di semua preset termasuk 2x; default mati",
             "0", "150", "200"),
-        choice("aspect", "Display", "fit", Timing.LIVE, null, "fit", "stretch", "fill"),
+        choice("aspect", "Display", "fit", Timing.LIVE,
+            "v189: baris launcher dihapus (dobel dengan Hor+); nilai dipaksa fit/Pas oleh migrateAspectFit + exportAspectChoice, pilihan layar tunggal aspect_ratio",
+            "fit", "stretch", "fill"),
         choice("aspect_ratio", "Display", "native", Timing.RESTART,
             "RECOMP_ASPECT=window saat pref senran/aspect=fullscreen menang; kamera dibaca saat konstruktor, ganti = Main berikutnya",
             "native", "16:10", "3:2", "21:9", "32:9", "window"),
@@ -179,22 +184,28 @@ public final class SettingsStore {
             "nilai tersimpan berlaku; preset Maksimal memaksa 16, Vita3K-like memaksa 1. Nilai sah 1/2/4/8/16"),
         integer("shadow_filter", "Display", 1, 0, 2, Timing.NEXT_SCENE,
             "legacy kelembutan tepi bayangan, tersembunyi sejak v112 (digantikan shadow_mode); nilai tersimpan dipertahankan, preset pemaksa tetap menulis filter asli 0"),
-        integer("texture_budget_mb", "Performance", 512, 160, 512, Timing.RESTART,
-            "v156 baseline: default balik 512 MB (v146 256 tersangka tekstur sering dibuang/dimuat ulang); Lowest tetap menulis 256 untuk HP RAM kecil. Diterjemahkan NativActivity ke RECOMP_GPU_TEX_BUDGET_MB tiap Main; berlaku Main berikutnya"),
+        integer("texture_budget_mb", "Performance", 256, 160, 512, Timing.RESTART,
+            "default 256 MB di semua perangkat (keputusan Nelliel 2026-12-22); nilai tersimpan pengguna (termasuk 512) tetap dihormati dan tidak dimigrasi paksa, pilihan 160-512 tetap tersedia, Lowest menulis 256. Diterjemahkan NativActivity ke RECOMP_GPU_TEX_BUDGET_MB tiap Main; berlaku Main berikutnya"),
         integer("thread_mode", "Performance", 0, 0, 3, Timing.RESTART,
             "v112: 0 Normal (default), 1 mode 2 inti besar, 2 Normal+audio stabil, 3 Dinamis penuh termasuk tepat 2 inti besar (monitor thread movable tersibuk, evict thread ringan ke inti kecil, audio CRI/Cubeb nice -16 best-effort, aq/render/window dilindungi); berlaku Main berikutnya"),
         // ---- Game ----
-        integer("frame_rate", "Game", 30, 30, 60, Timing.LIVE,
-            "v90: 30 stabil default; 45 = Native 45 eksperimental (host pacing 22,2 ms, pulldown 3:2 di panel 60 Hz); 60 = Native 60 eksperimental (guest sampai 60 frame unik/detik). Movie/video fallback 30. Framegen bisa digabung (45->90, 60->120). Rekomendasi render 1x/1,5x. Bukan game_key, jadi file shared"),
         choice("game_lang", "Game", "auto", Timing.RESTART,
             "bahasa sistem Vita yang dilihat game; BEDA dari patch Bahasa Indonesia launcher (senran/language_id) dan menu_lang",
             "auto", "en_us", "en_gb", "de", "fr", "es", "it", "nl", "pt", "pt_br",
             "pl", "fi", "sv", "da", "no", "tr", "ru", "ja", "ko", "zh_hans", "zh_hant"),
+        /* v194 keputusan Nelliel: tab Bantuan/Help dihapus, bahasa menu
+         * ke Game (juga tetap di panel BAHASA launcher). Key/nilai
+         * auto/en/id/de tidak berubah; tab in-game native di overlay.cpp
+         * di luar file ini. */
+        choice("menu_lang", "Game", "auto", Timing.LIVE,
+            "bahasa menu overlay saja (auto/en/id/de); key sama dengan pilihan Bahasa di menu dalam game, "
+            + "terpisah dari patch Bahasa Indonesia game (senran/language_id); dari launcher berlaku Main berikutnya",
+            "auto", "en", "id", "de"),
         flt("volume", "Game", "1", 0, 1, Timing.LIVE, null),
-        integer("audio_backend", "Game", 1, 0, 1, Timing.RESTART,
-            "v102: 0 SDL (fallback v6), 1 Cubeb callback ring tanpa silence top-up/banking; berlaku Main berikutnya"),
-        integer("audio_latency", "Game", 1, 0, 2, Timing.RESTART,
-            "v103: latensi Cubeb 0 Rendah 20/60 ms (bentuk v102), 1 Seimbang 40/90 (default), 2 Stabil 40/120 (Reset ke Lowest menulis 2); berlaku Main berikutnya"),
+        integer("audio_backend", "Game", 0, 0, 1, Timing.RESTART,
+            "default SDL low latency (2026-12-22, fresh saja; nilai tersimpan dihormati): 0 SDL (default, fallback v6), 1 Cubeb callback ring tanpa silence top-up/banking; berlaku Main berikutnya"),
+        integer("audio_latency", "Game", 0, 0, 2, Timing.RESTART,
+            "default Rendah/Cepat (fresh saja; nilai tersimpan dihormati): 0 Rendah 20/60 ms (default), 1 Seimbang 40/90, 2 Stabil 40/120 (Reset ke Lowest menulis 2); profil ini dipakai jalur Cubeb, SDL memakai buffer kecil 256 frame; berlaku Main berikutnya"),
         integer("controller_layout", "Game", 0, 0, 2, Timing.RESTART,
             "hanya tampil in-game bila game pernah menanyakan layout PS TV; file game"),
         bool("cheat_hp", "Game", false, Timing.LIVE,
@@ -207,6 +218,8 @@ public final class SettingsStore {
             "v122 badan Normal mod Miyabi (Uniform/FreeCos): 0 Ikaruga asli + kepala/pedang Miyabi (default), 1 badan Miyabi; file game; berlaku load misi berikutnya; dressing selalu costume+weapon asli"),
         bool("miyabi_body_transform", "Game", true, Timing.LIVE,
             "v122 badan Transform mod Miyabi (Ninja): 1 Miyabi (default), 0 Ikaruga asli + kepala/pedang Miyabi; file game; berlaku load misi berikutnya"),
+        bool("yoruichi_body", "Game", true, Timing.LIVE,
+            "vc233 badan dress Ryofu Ninja30: 1 Yoruichi (default), 0 Ryofu asli; kepala/senjata/efek/UI tetap Yoruichi; mandiri dari Miyabi; berlaku load kostum/misi berikutnya"),
         // ---- Controls (Android: touch-first, tanpa keyboard/mouse) ----
         choice("osb", "Controls", "auto", Timing.MENU_CLOSE, null, "auto", "on", "off"),
         flt("osb_size", "Controls", "1", 0.75, 1.5, Timing.MENU_CLOSE, null),
@@ -216,6 +229,8 @@ public final class SettingsStore {
             "standard", "compact", "wide"),
         choice("osb_touch_mode", "Controls", "mobile", Timing.MENU_CLOSE, null,
             "emulator", "macro", "mobile"),
+        bool("osb_labels", "Controls", true, Timing.MENU_CLOSE,
+            "tulisan di tombol layar (Attack/Dash/Select/...); mati = ikon saja, label kustom tersimpan; editor layout tetap menampilkan tulisan"),
         bool("osb_mobile_dpad", "Controls", true, Timing.MENU_CLOSE, null),
         bool("osb_edit", "Controls", false, Timing.MENU_CLOSE,
             "mode edit drag tombol; dari launcher cukup tampilkan, jangan paksa nyala"),
@@ -273,14 +288,19 @@ public final class SettingsStore {
             "v81: kepekatan panel hitam HUD saja (0-1), terpisah dari hud_opacity teks/grafik"),
         bool("perf_log", "Performance", false, Timing.LIVE, null),
         bool("shader_prep", "Performance", true, Timing.RESTART,
-            "v109 shader prewarm: shader/pipeline dikenal disiapkan saat masuk dari cache persisten dengan progres, yang baru ditambah asinkron + dicatat; antrean dibatasi di perangkat 4 GB; berlaku Main berikutnya"),
+            "vc217 shader prep: pertama kali main semua program shader dari file game dikompilasi dulu sebelum main (kartu progres + Lewati, marker all_shaders_vc217.done sekali saja), start berikutnya di belakang; antrean dibatasi di perangkat 4 GB; berlaku Main berikutnya/restart"),
+        bool("freq_test", "Performance", false, Timing.RESTART,
+            "Mode performa default mati; menyalakan perlu peringatan panas/baterai; berlaku setelah restart"),
+        bool("adpf", "Performance", true, Timing.RESTART,
+            "ADPF (Performance Hint) auto ON di Android 12+ (vc217), toggle tetap bisa OFF dan pilihan tersimpan menang; memberi tahu Android saat frame terlambat supaya clock bisa naik; Android 11 tidak berlaku; berlaku Main berikutnya"),
+        integer("mob_res_pct", "Display", 100, 10, 100, Timing.LIVE,
+            "vc217 Resolusi mob slider 10-100% langkah 5, default 100=penuh/asli: mob biasa zako EN00 + garis tepinya dirender sebesar persen itu dari resolusi scene (geometri badan EN00 yang menentukan, program outline Senran sama dengan karakter utama), karakter utama/bos/playable tetap penuh; 10% sangat buram; Lowest menulis 50 sekali; Maksimal/Vita3K-like memaksa 100 lewat env tanpa menimpa pilihan tersimpan; berlaku langsung in-game"),
+        bool("mob_low", "Display", false, Timing.LIVE,
+            "legacy vc217: baris disembunyikan; selama mob_res_pct belum pernah tersimpan, 1 -> Resolusi mob 50%, 0/tidak ada -> 100%. Slider Resolusi mob menjaga key ini sinkron (persen <100) supaya turun versi tetap render mob 0,5x"),
+        integer("mob_low_pct", "Display", 100, 0, 100, Timing.LIVE,
+            "legacy: nilai lama tersimpan tetap, tidak dipakai dan barisnya disembunyikan sejak vc217 Render mob 0,5x"),
         bool("diag_hitch", "Performance", false, Timing.RESTART,
-            "v107 diagnostik opt-in default mati: hitch log frame >25 ms + waitstats ke session.log/Upload log; sesi lebih berat, FPS tidak bisa A/B; berlaku Main berikutnya"),
-        // ---- Help ----
-        choice("menu_lang", "Help", "auto", Timing.LIVE,
-            "bahasa menu overlay saja (auto/en/id/de); key sama dengan pilihan Bahasa di menu dalam game, "
-            + "terpisah dari patch Bahasa Indonesia game (senran/language_id); dari launcher berlaku Main berikutnya",
-            "auto", "en", "id", "de")
+            "Log frame lambat default mati; berlaku setelah restart")
     ));
 
     private static final Map<String, Def> BY_KEY = new HashMap<>();
@@ -388,6 +408,18 @@ public final class SettingsStore {
         try { return v == null || v.isEmpty() ? fallback : Double.parseDouble(v.trim()); }
         catch (NumberFormatException e) { return fallback; }
     }
+    /* vc217 Resolusi mob efektif: mob_res_pct tersimpan menang
+     * (di-clamp 10..100, dibulatkan ke langkah slider 5%); belum
+     * pernah tersimpan -> legacy mob_low (1 -> 50%, 0/absen -> 100%),
+     * sama persis dengan gfx_gpu.c mob_res_pct(). */
+    public int mobResPct() {
+        if (has("mob_res_pct")) {
+            int pct = getInt("mob_res_pct", 100);
+            pct = Math.max(10, Math.min(100, pct));
+            return Math.max(10, Math.min(100, (int) Math.round(pct / 5.0) * 5));
+        }
+        return getBool("mob_low", false) ? 50 : 100;
+    }
     public boolean getBool(String key, boolean fallback) {
         String v = get(key);
         return v == null || v.isEmpty() ? fallback : !"0".equals(v.trim());
@@ -428,7 +460,12 @@ public final class SettingsStore {
             case INT: {
                 double v = parseNum(key, value);
                 if (v != Math.rint(v)) throw new IllegalArgumentException(key + " harus bulat: " + value);
-                return Integer.toString((int) clamp(v, d.min, d.max));
+                int iv = (int) clamp(v, d.min, d.max);
+                if ("frame_rate".equals(key))   /* hanya 30/45/60/90/120: snap ke bawah */
+                    iv = iv >= 120 ? 120 : iv >= 90 ? 90 : iv >= 60 ? 60 : iv >= 45 ? 45 : 30;
+                if ("mob_res_pct".equals(key))   /* slider langkah 5% */
+                    iv = (int) clamp(Math.round(iv / 5.0) * 5, d.min, d.max);
+                return Integer.toString(iv);
             }
             case FLOAT:
                 return formatFloat(clamp(parseNum(key, value), d.min, d.max));
@@ -506,11 +543,20 @@ public final class SettingsStore {
      * -> file shared dan override game-nya dihapus. value null = hapus key
      * dari kedua layer (kembali ke default). Satu batch = satu tulis/layer. */
     public void apply(Map<String, String> changes) throws IOException {
-        /* v90: frame_rate dan framegen TIDAK lagi saling eksklusif
-         * (45->90, 60->120). Kombinasi tidak valid (45+150, 60+150, legacy
-         * 1 di 45/60) tetap tersimpan apa adanya; runtime membuatnya tidak
-         * aktif dan UI melabelinya -- tidak pernah ditulis ulang diam-diam. */
+        /* frame_rate dan framegen TIDAK saling eksklusif (30->45/60,
+         * 45->90, 60->120). Kombinasi tidak valid (45+150, 60+150, legacy
+         * 1 di 45/60, framegen di base 90/120) tetap tersimpan apa adanya;
+         * runtime membuatnya tidak aktif dan UI melabelinya -- tidak
+         * pernah ditulis ulang diam-diam. */
         Map<String, String> normalized = new LinkedHashMap<>(changes);
+        /* vc217: slider Resolusi mob menjaga legacy mob_low sinkron
+         * (persen <100 -> 1) untuk turun versi; hapus key (null, mis.
+         * resetAll) tidak menghidupkan lagi mob_low. */
+        String mobRes = normalized.get("mob_res_pct");
+        if (mobRes != null && !normalized.containsKey("mob_low")) {
+            int pct = Integer.parseInt(validate("mob_res_pct", mobRes));
+            normalized.put("mob_low", pct < 100 ? "1" : "0");
+        }
         changes = normalized;
         Map<String, String> game = new LinkedHashMap<>(), shared = new LinkedHashMap<>();
         for (Map.Entry<String, String> e : changes.entrySet()) {
@@ -590,27 +636,49 @@ public final class SettingsStore {
         return c.getSharedPreferences("senran", Context.MODE_PRIVATE);
     }
 
-    /* render pref: 1x|1_5x|2x_penuh|2x_pintar <-> render_scale+mode.
-     * In-game bisa 3x..6x yang pref tidak bisa wakili: import mengembalikan
-     * null dan pref dibiarkan; UI harus menampilkan nilai ini apa adanya. */
+    /* Render pref <-> render_scale+mode. Resolusi utama minimum 1x;
+     * pilihan manual sampai 6x. Nilai lama 0,5x/0,75x dimigrasi ke 1x.
+     * Render 3D (sub3d_scale) terpisah dan tetap punya 0,75x/0,5x. */
     public void exportRenderChoice(Context c, String render) throws IOException {
         Map<String, String> m = new LinkedHashMap<>();
         switch (render) {
             case "1_5x": m.put("render_scale", "1.5"); m.put("render_scale_mode", "0"); break;
             case "2x_penuh": m.put("render_scale", "2"); m.put("render_scale_mode", "0"); break;
             case "2x_pintar": m.put("render_scale", "2"); m.put("render_scale_mode", "1"); break;
+            case "2_5x": m.put("render_scale", "2.5"); m.put("render_scale_mode", "0"); break;
+            case "3x": m.put("render_scale", "3"); m.put("render_scale_mode", "0"); break;
+            case "4x": m.put("render_scale", "4"); m.put("render_scale_mode", "0"); break;
+            case "5x": m.put("render_scale", "5"); m.put("render_scale_mode", "0"); break;
+            case "6x": m.put("render_scale", "6"); m.put("render_scale_mode", "0"); break;
             default: render = "1x"; m.put("render_scale", "1"); m.put("render_scale_mode", "0");
         }
         apply(m);
         senran(c).edit().putString("render", render).apply();
     }
     public String importRenderChoice(Context c) {
-        if (!has("render_scale") && !has("render_scale_mode"))
-            return senran(c).getString("render", "1x");
+        String pref = senran(c).getString("render", "1x");
+        if (!has("render_scale") && !has("render_scale_mode")) {
+            /* Pilihan sah hanya 1/1,5/2/2,5/3/4/5/6x (2x dua cara);
+             * nilai lama 0,5x/0,75x dan nilai tak dikenal -> 1x. */
+            switch (pref) {
+                case "1x": case "1_5x": case "2x_penuh": case "2x_pintar":
+                case "2_5x": case "3x": case "4x": case "5x": case "6x":
+                    return pref;
+                default:
+                    try { exportRenderChoice(c, "1x"); } catch (IOException ignored) { }
+                    return "1x";
+            }
+        }
         double scale = getFloat("render_scale", 1);
         int mode = getInt("render_scale_mode", 0);
+        if (scale < 1) {   /* migrasi aman: resolusi utama lama di bawah 1x -> 1x */
+            try { exportRenderChoice(c, "1x"); } catch (IOException ignored) { }
+            return "1x";
+        }
         String render = scale == 1 ? "1x" : scale == 1.5 ? "1_5x"
-                : scale == 2 ? (mode == 1 ? "2x_pintar" : "2x_penuh") : null;
+                : scale == 2 ? (mode == 1 ? "2x_pintar" : "2x_penuh")
+                : scale == 2.5 ? "2_5x" : scale == 3 ? "3x" : scale == 4 ? "4x"
+                : scale == 5 ? "5x" : scale == 6 ? "6x" : null;
         if (render != null) senran(c).edit().putString("render", render).apply();
         return render;
     }
@@ -631,15 +699,27 @@ public final class SettingsStore {
 
     /* aspect pref asli|fullscreen|21:9 <-> aspect_ratio native|window|21:9
      * (v76: 21:9 eksplisit, k konstan 1,322 sejak konstruktor kamera pertama;
-     * rasio lain 16:10 dkk hanya di ini, import memetakannya ke asli). */
+     * rasio lain 16:10 dkk hanya di ini, import memetakannya ke asli).
+     * v189 satu pilihan layar Hor+ saja: aspect (Pas/Regang/Isi) tidak
+     * lagi pilihan pengguna dan selalu dipaksa fit/Pas -- gambar tidak
+     * pernah diregang/dipotong, pelebaran hanya lewat Hor+. */
+    public void migrateAspectFit() {
+        try {
+            if (!"fit".equals(get("aspect"))) set("aspect", "fit");
+        } catch (IOException ignored) { /* dicoba lagi export/import berikutnya */ }
+    }
     public void exportAspectChoice(Context c, String aspect) throws IOException {
         String ratio = "fullscreen".equals(aspect) ? "window"
                 : "21:9".equals(aspect) ? "21:9" : "native";
-        set("aspect_ratio", ratio);
+        Map<String, String> m = new LinkedHashMap<>();
+        m.put("aspect_ratio", ratio);
+        m.put("aspect", "fit");   /* v189 Pas paksa, atomik dengan Hor+ */
+        apply(m);
         senran(c).edit().putString("aspect",
                 "fullscreen".equals(aspect) || "21:9".equals(aspect) ? aspect : "asli").apply();
     }
     public String importAspectChoice(Context c) {
+        migrateAspectFit();   /* v189: perubahan in-game pun kembali Pas */
         if (!has("aspect_ratio")) return senran(c).getString("aspect", "asli");
         String ratio = get("aspect_ratio");
         String aspect = "window".equals(ratio) ? "fullscreen"
@@ -680,42 +760,32 @@ public final class SettingsStore {
         if ("performa".equals(preset)) s.addAll(Arrays.asList("post_aa", "sharpen", "shadow_filter"));
         if ("maksimal".equals(preset) || "vita3k".equals(preset)) s.addAll(Arrays.asList(
                 "render_scale", "render_scale_mode", "post_aa", "sharpen", "post_fast",
-                "anisotropy", "shadow_filter", "effects_mode", "shadow_mode", "sub3d_scale"));
+                "anisotropy", "shadow_filter", "effects_mode", "shadow_mode", "sub3d_scale",
+                "mob_res_pct", "mob_low"));   /* vc217: Maksimal/Vita3K-like mob penuh 100% via env */
         return s;
     }
 
     /* v81 preset Lowest (perangkat lemah): tulis default rekomendasi
      * SEKALI saat dipilih atau saat reset-to-Lowest ditekan. Launch dengan
      * preset lowest tidak menulis ulang apa pun, jadi override satu-satu
-     * sesudahnya persisten. HUD opacity/background dan frame_rate/Native 60
-     * sengaja tidak disentuh (v82: Lowest tidak memaksa Native 60 mati/nyala;
+     * sesudahnya persisten. HUD opacity/background dan frame_rate
+     * (Native 45/60/90/120) sengaja tidak disentuh (v82: Lowest tidak
+     * memaksa Native mati/nyala;
      * di Helio G80 Native 60 tidak direkomendasikan). Render utama tetap 1x
      * (960x544); v116 menambah layer 3D 0,75x (sub3d_scale=1) di atasnya,
      * UI/HUD/tulisan tetap 1x. */
-    /* v156 baseline performa: patch v146 dibalikin, sisain driver.
-     * Texture budget tersimpan 256 (default v146) dinaikkan sekali ke 512
-     * kecuali preset Lowest (HP RAM kecil tetap 256). Sesudah migrasi ini
-     * pilihan satu-satu pemain tidak ditimpa lagi. */
+    /* Migrasi v156 DIPENSIUNKAN (2026-12-22): dulu texture budget
+     * tersimpan 256 dinaikkan sekali ke 512 di perangkat RAM >=6GB
+     * non-Lowest. Default sekarang 256 MB di semua perangkat dan pilihan
+     * tersimpan pengguna selalu dihormati -- tersimpan 512 tidak
+     * diturunkan paksa, tersimpan 256 tidak dinaikkan paksa. Method ini
+     * hanya menandai flag lama supaya migrasi v156 tidak pernah jalan
+     * lagi (termasuk bila pengguna turun versi lalu naik lagi); nilai
+     * texture_budget_mb tidak disentuh sama sekali. */
     public void migrateTextureBudgetV156(Context c) {
         SharedPreferences pref = senran(c);
-        if (pref.getBoolean("texture_budget_v156_migrated", false)) return;
-        try {
-            // v156: RAM guard -- G85 4GB log froze/white-screened in a session where
-            // budget went 256->512->160; only migrate on >=6GB devices (T820 8GB).
-            long totalMem = 0;
-            try {
-                ActivityManager am = c.getSystemService(ActivityManager.class);
-                if (am != null) { ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo(); am.getMemoryInfo(mi); totalMem = mi.totalMem; }
-            } catch (Exception ignored) { }
-            if (totalMem >= 6L * 1024 * 1024 * 1024
-                    && !"lowest".equals(pref.getString("preset", "seimbang"))
-                    && getInt("texture_budget_mb", 512) == 256) {
-                Map<String, String> m = new LinkedHashMap<>();
-                m.put("texture_budget_mb", "512");
-                apply(m);
-            }
-        } catch (IOException ignored) { }
-        pref.edit().putBoolean("texture_budget_v156_migrated", true).apply();
+        if (!pref.getBoolean("texture_budget_v156_migrated", false))
+            pref.edit().putBoolean("texture_budget_v156_migrated", true).apply();
     }
 
     public void applyLowest(Context c) throws IOException {
@@ -735,9 +805,15 @@ public final class SettingsStore {
         m.put("smart_enhance", "0");
         m.put("anisotropy", "1");
         m.put("shadow_filter", "0");    // asli Vita 1 tap
-        m.put("texture_budget_mb", "256");   // v97: cache 224 hampir penuh di log perangkat lemah (221 MB) + RAM aman -> 256
+        m.put("texture_budget_mb", "256");   // sama dengan default semua perangkat; Lowest menulisnya eksplisit sekali saat dipilih
         m.put("thread_mode", "3");      // v112: Reset Lowest = Dinamis penuh, termasuk tepat 2 inti besar
         m.put("audio_backend", "1");    // v102: Cubeb
+        m.put("mob_res_pct", "50");         // vc217 Lowest: Resolusi mob 50% (slider bisa diubah satu-satu, 100=penuh)
+        m.put("mob_low", "1");            // legacy sinkron untuk turun versi
+        m.put("mapped_cache", "1");       // default baru: nyala semua HP
+        m.put("freq_test", "0");          // Mode performa default mati (panas/baterai)
+        m.put("diag_hitch", "0");         // Log frame lambat default mati
+        m.put("perf_log", "0");
         m.put("audio_latency", "2");    // v103: Stabil 40/120 ms untuk perangkat lemah (T612 v102 masih crackle di 20/60)
         apply(m);
         senran(c).edit().putString("preset", "lowest")

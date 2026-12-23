@@ -16,7 +16,7 @@ import zipfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # senran-kagura-android/
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXPORT_APK = os.path.join(ROOT, "android-export", "senran-kagura-estival-versus-pcse00787-uji.apk")
-OUT_APK = os.path.join(HERE, "senran-kagura-estival-versus-v1.0.apk")
+OUT_APK = os.path.join(HERE, "senran-kagura-estival-versus-pcse00787-importer196-test.apk")
 WORK = os.path.join(HERE, "work", "apk-build")
 TOOLCHAIN = os.path.join(ROOT, "toolchain-android")
 BUILD_TOOLS = os.path.join(TOOLCHAIN, "sdk", "build-tools", "36.0.0")
@@ -26,10 +26,10 @@ JAVA_HOME = os.path.join(TOOLCHAIN, "jdk")
 KEYSTORE = os.path.join(ROOT, "library", "android", "export.keystore")
 ID_PATCH_PACKAGE = os.path.join(ROOT, "id-patch", "package")
 LAUNCHER_BG = os.path.join(HERE, "assets", "launcher", "bg_loop.mp4")
-PACKAGE = "com.senran.ev"
-LABEL = "SENRAN KAGURA ESTIVAL VERSUS"
-VERSION_CODE = 1  # GitHub v1.0 (basis internal importer188 vc190, libmain persis v188)
-VERSION_NAME = "1.0"
+PACKAGE = "local.nativ.pcse00787"
+LABEL = "SENRAN KAGURA ESTIVAL VERSUS (TES)"
+VERSION_CODE = 245  # TES SEMENTARA importer196-test (bukan v197): basis vc244 + gate daleman Yoruichi saja; hapus sesudah tes/log selesai, fallback vc244/v196
+VERSION_NAME = "1.00-importer196-test"
 
 sys.path.insert(0, os.path.join(ROOT, "nativ-SP"))
 from pipeline import apk as nativ_apk  # noqa: E402  (manifest_text upstream, GPL-2.0-or-later)
@@ -72,6 +72,9 @@ def main():
     if os.path.isdir(WORK):
         shutil.rmtree(WORK)
     os.makedirs(os.path.join(WORK, "res", "mipmap"))
+    os.makedirs(os.path.join(WORK, "res", "xml"))
+    shutil.copyfile(os.path.join(HERE, "res", "xml", "game_mode_config.xml"),
+                    os.path.join(WORK, "res", "xml", "game_mode_config.xml"))
     os.makedirs(os.path.join(WORK, "assets", "nativ"))
     os.makedirs(os.path.join(WORK, "assets", "licenses"))
     os.makedirs(os.path.join(WORK, "assets", "id-patch"))
@@ -85,11 +88,12 @@ def main():
     shutil.copyfile(LAUNCHER_BG,
                     os.path.join(WORK, "assets", "launcher", "bg_loop.mp4"))
     # v120: tekstur plate sakura launcher (crop sheet kiriman Nelliel).
+    # v189: logo.png (ekstrak transparan gambar kiriman Nelliel) ikut.
     # SetupActivity punya fallback prosedural bila aset hilang, tapi
     # build berhenti di sini supaya plate tidak diam-diam tidak ikut.
-    for plate in ("plate_main.png", "plate_small.png", "plate_chevron.png",
-                  "sakura_gold.png", "petals.png", "divider_gold.png",
-                  "gold_bar.png"):
+    for plate in ("logo.png", "plate_main.png", "plate_small.png",
+                  "plate_chevron.png", "sakura_gold.png", "petals.png",
+                  "divider_gold.png", "gold_bar.png"):
         src_plate = os.path.join(HERE, "assets", "launcher", plate)
         if not os.path.isfile(src_plate) or os.path.getsize(src_plate) == 0:
             raise SystemExit("tekstur plate launcher tidak ada/kosong: " + src_plate)
@@ -312,9 +316,21 @@ def main():
         raise SystemExit("libmain.so hasil rebuild tidak ada: " + rebuilt)
     # v145 guard: stamp libmain harus cocok versi APK (v144 memaket libmain
     # v143 lama karena path beda folder; log HP stamp importer143).
-    _stamp = b"build: importer188 vc190"  # stamp internal basis v188; versi publik GitHub v1.0 vc1
+    _stamp = b"build: importer196-test vc245"
     if _stamp not in open(rebuilt, "rb").read():
         raise SystemExit("libmain stamp tidak cocok %r di %s" % (_stamp, rebuilt))
+    # Guard crash equip DLC vc204: hook terdaftar di pack.toml tapi
+    # generated recomp lama tidak memanggilnya (senran_dlc_chunk_present
+    # hilang dari game_part8.c) -> present Chunk12.bin tidak disetel.
+    # Build wajib gagal bila ada HOOKS yang tidak dipanggil generated.
+    _hooks_check = subprocess.run(
+        [sys.executable, os.path.join(
+            ROOT, "nativ-SP", "runtime", "tests",
+            "hooks_generated_check.py")],
+        capture_output=True, text=True)
+    if _hooks_check.returncode != 0:
+        raise SystemExit("hooks_generated_check gagal, libmain/generated "
+                         "basi:\n" + _hooks_check.stdout + _hooks_check.stderr)
     shutil.copyfile(rebuilt, os.path.join(WORK, "libmain.so"))
     # v156: libSDL3 + shim driver TIDAK lagi dari export lama. SDL dibangun
     # ulang toolchain dengan patch 0002 (terima driver non-conformant
@@ -352,6 +368,13 @@ def main():
                     # dibuang total supaya tidak ada yang menyala diam-diam)
                     "RECOMP_GPU_PASS_COUNT", "RECOMP_FB_BLEND_LOG", "RECOMP_LDST_LOG",
                     "RECOMP_SHADOW_LOG", "RECOMP_GFX_ASYNC_STATS", "RECOMP_WAIT_STATS",
+                    # next-update (fix gpu record absen vc199/vc200): RECORD_STATS
+                    # ikut dibuang dari launch bawaan dan TIDAK ditambah lagi di
+                    # bawah -- env apa pun (termasuk =0 warisan v72) mengalahkan
+                    # toggle Diagnostik hitch di record_stats_on(), jadi baris
+                    # "gpu record" + merge-cand tidak pernah keluar walau diag ON.
+                    # Tanpa env: diag ON = record stats ON, diag OFF = OFF.
+                    "RECOMP_RECORD_STATS",
                     "RECOMP_AUDIO_PAD_LOG", "RECOMP_LOG_IMPORTS")
         launch = [l.rstrip("\n") for l in f if not any(k in l for k in diag_off)]
     launch += [
@@ -367,7 +390,7 @@ def main():
         # (present target 60) and back to 1 at 30/movie fallback; delta60 is
         # elapsed-time, frame_dt IHOOKS retime the 1/30 s steps. Hitch/stall
         # logging removed above: per-draw timers + log writes cost CPU.
-        "env RECOMP_FRAME_RATES=30,45,60",
+        "env RECOMP_FRAME_RATES=30,45,60,90,120",  # vc217: Native 90/120 experimental (90 host-paced 11.111 ms like 45, 120 on the 120 Hz vblank grid; panel Hz caps unique frames displayed, movie fallback 30, default tetap 30)
         "env RECOMP_VBLANK_MULTI_SWAP=1",
         "env RECOMP_MOVIE_30=1",   # v82 Native 60: movie/cutscene decoder fallback ke 30 (hysteresis display.c); default frame_rate tetap 30
         "env RECOMP_GPU_ASYNC_THREADS=3",   # v65: async kembali basis v62; v64 async2 gugur (draws>700 fps 21,8 vs v62 23,0, draws median sebanding 939 vs 924). Riwayat v64: v63 async 3->5 GUGUR di HP (Nelliel: lebih parah + nyendat; perf draws>50 fps 29,4->27,1, 400-500 29,4->27,9, 500-700 28,0->26,0, frame_max median 46->54 ms, low1 20,6->17,2; draws>700 23,0->23,5 tidak membaik berarti). Worker ekstra berebut core dengan guest/render. SATU variabel vs v62: 3->2 (arah berlawanan; build shader sudah warm dari cache, build_ms ~2 ms, 2 worker tetap async). POST_CACHE=0 dipertahankan, libmain patch v60 persis, tanpa rebuild.
@@ -461,13 +484,14 @@ def main():
         # RECOMP_EARLY_FLUSH_DRAWS (default off). Shadow F32/audio v6/mailbox+2/
         # landscape/Seimbang dipertahankan.
         "env RECOMP_GPU_FENCE_STATS=1",
-        "env RECOMP_RECORD_STATS=0",
+        # RECOMP_RECORD_STATS sengaja TIDAK di-set (lihat diag_off di atas):
+        # toggle Diagnostik hitch yang menentukan, sama pola HITCH/WAIT_STATS.
         "env RECOMP_CPU_LEAN=15",   # v72 CPU per-draw lean (bitmask, 0=v71)
         "env RECOMP_CPU_LEAN2=1",   # v83 cache getenv/settings per-draw + shadow hash (0=v82)
         "env RECOMP_CPU_SETUP_MEMO=1",   # v86 tabel setup/key precompute di decode (0=walk GXP lama per draw)
         "env RECOMP_FXAA_TEXELFETCH=1",   # v86 tap tetangga FXAA texelFetch grid persis (0=filtered lama)
         "env RECOMP_CAS_DONT_CARE=1",   # v86 CAS full-cover LOADOP_DONT_CARE (0=CLEAR lama; pillar tetap CLEAR)
-        "env RECOMP_CAS_QUAD=0",   # v89: quad v88 regresi window +1,0ms di HP (branch divergen Mali); kembali 9-tap, branchless quad tetap di kode utk A/B
+        "env RECOMP_CAS_QUAD=0",   # vc239: CAS quad branchless vc238 engage 100% gameplay tapi bin sebanding FPS lebih rendah (300-449: 42,7 vs 44,3) -> ditolak, kembali 9-tap vc237; jangan nyalakan lagi tanpa bukti fence window
         "env RECOMP_SHADOW_IDENT_VIEW=1",   # v89 view depth identitas shadow (0=view umum v88)
         # v91 (bukti v90 2x Pintar Native60: guest 49,9 window 45,2 GPU busy
         # 17,45ms scene 13,35 window 4,1, shadow pipe used 3826 fallback 0;
@@ -619,6 +643,7 @@ def main():
         "env RECOMP_U8_EPI_VEC=1",   # v32: epilogue U8 UnpackUnorm4x8, terpisah dari SOP2 vec v30 tersangka
         "env RECOMP_GPU_F16_COMPACT=1",
         "env RECOMP_GPU_PASS_COUNT=0",   # v33: diagnostics off, cut render-thread CPU
+        "env RECOMP_RAME_CENSUS=0",   # census rame counter-only; vc235 APK tes terupload berisi =1 (launch.txt di APK), source dikembalikan =0 sesudah upload supaya build biasa mati
         "env RECOMP_OVERDRAW_LOG=0",   # v33: no per-blended-draw clip_bounds cost
         # v28 (uji v27 title 2x: 1,00 pass/frame, split ~0 -> BUKAN pass-split;
         # 52/55 draw blended, overdraw 13,5-13,9 screen/frame, scene 37,7 ms =
@@ -735,6 +760,10 @@ def main():
         #   draws/frame <40 + signature main sama, 2 interval beruntun; dump
         #   menyertakan ring 32 io terakhir (fd/off/size/hasil/lr).
     ]
+    # Guard anti-regresi gpu record: launch.txt tidak boleh memuat
+    # RECOMP_RECORD_STATS sama sekali (env mengalahkan toggle Diagnostik).
+    assert not any("RECOMP_RECORD_STATS" in l for l in launch), \
+        "RECOMP_RECORD_STATS bocor ke launch.txt -- gpu record akan absen lagi"
     with open(launch_path, "w") as f:
         f.write("\n".join(launch) + "\n")
     info = dict(line.split(" ", 1) for line in data_txt.strip().splitlines())
@@ -768,10 +797,8 @@ def main():
             "Prinsip uniform exact-size terinspirasi Vita3K resmi (GPL-2.0, "
             "https://github.com/Vita3K/Vita3K); implementasi v9 ditulis sendiri dari "
             "metadata GXP, tidak ada kode Vita3K yang disalin. Runtime turunan ini "
-            "tetap GPL-2.0-or-later; source tersedia di repository Senran-Kagura-Estival-Versus-Android-Port.\n"
-            "Ide performa Android terinspirasi port God of War Collection luisxl15 "
-            "(FIFO di HP, present satu render pass, ring upload); tidak ada kode dari repo "
-            "itu yang disalin (repo tanpa lisensi root).\n"
+            "tetap GPL-2.0-or-later; source nativ-SP + patch Senran tersedia dari "
+            "pembuat build ini atas permintaan.\n"
             "Cubeb audio backend (ISC, Mozilla; commit 4274d032355a) dengan Speex resampler; "
             "SDL3 (zlib), FFmpeg decoder (LGPL-2.1-or-later), libadrenotools dan "
             "liblinkernsbypass: lihat file lisensi lain di folder ini dan third-party.md.\n"
@@ -785,6 +812,20 @@ def main():
             '<uses-permission android:name="android.permission.VIBRATE" />',
             '<uses-permission android:name="android.permission.VIBRATE" />\n'
             '    <uses-permission android:name="android.permission.INTERNET" />')
+        # ADPF/Game Mode: declare the app as a game for OEM game services.
+        # game_mode_config.xml does not claim Game Mode support and opts out
+        # of OEM downscaling/FPS interventions; the game's own settings stay
+        # authoritative and visuals are never lowered silently.
+        manifest = manifest.replace(
+            '<application android:label=',
+            '<application android:appCategory="game" android:label=', 1)
+        manifest = manifest.replace(
+            'android:extractNativeLibs="true" android:enableOnBackInvokedCallback="false">',
+            'android:extractNativeLibs="true" android:enableOnBackInvokedCallback="false">\n'
+            '        <meta-data android:name="android.game_mode_config"\n'
+            '            android:resource="@xml/game_mode_config" />', 1)
+        assert 'android:appCategory="game"' in manifest
+        assert 'android.game_mode_config' in manifest
         f.write(manifest)
 
     aapt2 = os.path.join(BUILD_TOOLS, "aapt2")

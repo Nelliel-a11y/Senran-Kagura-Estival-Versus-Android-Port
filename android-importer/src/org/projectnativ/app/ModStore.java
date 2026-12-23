@@ -445,6 +445,44 @@ public final class ModStore {
         return true;
     }
 
+    /** v194: terapkan urutan prioritas global baru dalam SATU commit
+     * (drag & drop Prioritas global di launcher): folders harus permutasi
+     * persis daftar mod pengguna sekarang (nama folder NNN-slug saat drag
+     * dimulai) -- ukuran sama, tanpa duplikat, tanpa nama asing/hilang --
+     * kalau tidak, IOException dan tidak ada folder yang disentuh.
+     * Urutan sama persis = no-op (false, tanpa renumber). Selain itu
+     * renumber lama yang sama dengan move(): 010,020,... rename dua fase
+     * folder + penanda .off ikut, rollback usaha terbaik bila gagal di
+     * tengah. 00-update/005-freebattle tidak ada di list() jadi tidak
+     * pernah ikut. Sesudah sukses folder/priority objek Mod di daftar
+     * internal diperbarui; pemanggil membaca ulang list() untuk nama baru. */
+    public boolean reorder(List<String> folders) throws IOException {
+        List<Mod> mods = list();
+        if (folders == null || folders.size() != mods.size())
+            throw new IOException("urutan mod tidak lengkap");
+        java.util.Map<String, Mod> byFolder = new java.util.HashMap<>();
+        for (Mod m : mods) byFolder.put(m.folder, m);
+        List<Mod> ordered = new ArrayList<>(mods.size());
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        for (String folder : folders) {
+            Mod m = folder == null ? null : byFolder.get(folder);
+            if (m == null || !seen.add(folder))
+                throw new IOException("urutan mod bukan permutasi daftar sekarang: " + folder);
+            ordered.add(m);
+        }
+        boolean same = true;
+        for (int i = 0; i < mods.size(); i++)
+            if (ordered.get(i) != mods.get(i)) { same = false; break; }
+        if (same) return false;
+        renumber(ordered);
+        for (int i = 0; i < ordered.size(); i++) {
+            ordered.get(i).priority = (i + 1) * 10;
+            ordered.get(i).folder = String.format(Locale.ROOT, "%03d-%s",
+                    ordered.get(i).priority, ordered.get(i).slug);
+        }
+        return true;
+    }
+
     private void renumber(List<Mod> ordered) throws IOException {
         int n = ordered.size();
         String tag = rand();
