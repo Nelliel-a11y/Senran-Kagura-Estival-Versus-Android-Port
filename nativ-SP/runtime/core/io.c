@@ -22,6 +22,7 @@
 #include "addcont.h"   /* (DLC-01) the add-ons the player added */
 #include "repatch.h"   /* (REPATCH-01) the player's data mods over app0: */
 #include "settings.h"
+#include "fulllog.h"   /* fulllog: structured full log (fulllog.log) */
 
 /* ---- files: a Vita path "dev:rest" is <RECOMP_FS>/dev/rest on the host (app0: is the game's
  * install folder, ux0:data its data); "/dev/rest" (FIOS's own spelling) the same; a relative path
@@ -173,18 +174,79 @@ static void io_chunk_note_open(int fd, const char *hp, int readonly) {
 	}
 	if (chunk >= 0) fprintf(stderr, "    repatch chunk: Chunk%02d.tpk open (whole file %s, per-entry overlay armed)\n",
 	                        chunk, src >= repatch_mods(io_fs_root())->n ? "is the game's own" : "is a mod's/update's");
+	{ const RepatchSet *ms = repatch_mods(io_fs_root()); char extra[1200], q[1000], srcb[128], cpath[64];
+	  snprintf(cpath, sizeof cpath, "tpk/Chunk%02d.%s", chunk >= 0 ? chunk : 0, io_fd_is_chunk_bin[fd] ? "bin" : "tpk");
+	  snprintf(extra, sizeof extra, "host=\"%s\" fd=%#x overlay_armed=%d", fulllog_hostq(hp, q, sizeof q), (uint32_t)fd + 0x100, io_fd_is_chunk[fd] ? 1 : 0);
+	  if (io_fd_is_chunk[fd])
+		  fulllog_serve("chunk-open", cpath,
+		                io_fd_chunk_src[fd] < ms->n ? repatch_fl_source(ms->name[io_fd_chunk_src[fd]], 0, srcb, sizeof srcb) : "base",
+		                0, 0, extra); }
+}
+/* fulllog per-fd state: what was opened, from where, and how much actually moved;
+ * summarised on close ([io-sum]). Whole-file [serve] fires on the first read that
+ * delivers bytes -- opened-but-never-read is requested, not loaded. */
+static char *io_fl_guest[4096], *io_fl_host[4096];
+static uint64_t io_fl_rd[4096], io_fl_wr[4096];
+static uint32_t io_fl_rdc[4096], io_fl_wrc[4096], io_fl_err[4096];
+static int io_fl_flags[4096]; static uint8_t io_fl_served[4096];
+static const char *io_fl_source(const char *hp) {
+	const char *r = strstr(hp, "/repatch/");
+	if (r) {
+		if (!strncmp(r + 9, "00-update/", 10)) return "update:00-update";
+		static __thread char modsrc[96];
+		const char *nm = r + 9, *sl = strchr(nm, '/');
+		snprintf(modsrc, sizeof modsrc, "mod:%.*s", sl ? (int)(sl - nm) : 64, nm);
+		return modsrc;
+	}
+	if (strstr(hp, "/app0/")) return "base";
+	if (strstr(hp, "/addcont")) return "dlc:addcont";
+	return "host";
+}
+static void io_fl_note_open(int fd, const char *gp, const char *hp, int flags) {
+	if (fd < 0 || fd >= 4096) return;
+	free(io_fl_guest[fd]); free(io_fl_host[fd]);
+	io_fl_guest[fd] = strdup(gp ? gp : ""); io_fl_host[fd] = strdup(hp ? hp : "");
+	io_fl_rd[fd] = io_fl_wr[fd] = 0; io_fl_rdc[fd] = io_fl_wrc[fd] = io_fl_err[fd] = 0;
+	io_fl_flags[fd] = flags; io_fl_served[fd] = 0;
+}
+static void io_fl_note_rw(int h, int is_write, int64_t n) {
+	if (h < 0 || h >= 4096) return;
+	if (n < 0) { io_fl_err[h]++; return; }
+	if (is_write) { io_fl_wr[h] += (uint64_t)n; io_fl_wrc[h]++; }
+	else {
+		io_fl_rd[h] += (uint64_t)n; io_fl_rdc[h]++;
+		if (n > 0 && !io_fl_served[h] && io_fl_guest[h]) {
+			io_fl_served[h] = 1;
+			struct stat st; const uint64_t sz = fstat(h, &st) ? 0 : (uint64_t)st.st_size;
+			char extra[1200], q[1000];
+			snprintf(extra, sizeof extra, "host=\"%s\" fd=%#x flags=%#x",
+			         fulllog_hostq(io_fl_host[h], q, sizeof q), (uint32_t)h + 0x100, io_fl_flags[h]);
+			fulllog_serve("whole-file", io_fl_guest[h], io_fl_source(io_fl_host[h]), sz, (uint64_t)n, extra);
+		}
+	}
 }
 static void h_io_open(Cpu *c) {   /* (path, SCE_O_* flags, mode) -> fd */
 	/* the console's TTYs (the C library's stdin/stdout/stderr): the host's standard streams */
 	const char *gp = (char *)G(A0);
-	if (!strncmp(gp, "tty", 3) && gp[3] >= '0' && gp[3] <= '9' && gp[4] == ':') { RET(io_guest_fd(dup(gp[3] == '0' && (A1 & 3) == 1 ? 0 : gp[3] == '0' ? 1 : 2))); return; }
+	if (!strncmp(gp, "tty", 3) && gp[3] >= '0' && gp[3] <= '9' && gp[4] == ':') {
+		const int tfd = dup(gp[3] == '0' && (A1 & 3) == 1 ? 0 : gp[3] == '0' ? 1 : 2); const int te = errno;
+		fulllog_line(tfd < 0 ? "io-err" : "io", "open guest=\"%s\" tty=1 flags=%#x result=%#x errno=%d lr=%#x",
+		             gp, A1, tfd < 0 ? sce_err(te) : (uint32_t)tfd + 0x100, tfd < 0 ? te : 0, c->r[14]);
+		RET(tfd < 0 ? sce_err(te) : io_guest_fd(tfd)); return; }
 	char hp[1024]; host_path(A0, hp, sizeof hp);
 	int fl = A1, mode = O_RDONLY;
 	if ((fl & 3) == 2) mode = O_WRONLY; else if ((fl & 3) == 3) mode = O_RDWR;
 	if (fl & 0x200) mode |= O_CREAT; if (fl & 0x400) mode |= O_TRUNC; if (fl & 0x100) mode |= O_APPEND; if (fl & 0x800) mode |= O_EXCL;
-	if ((mode & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) && readonly_refused("open for writing", gp, hp)) { RET(sce_err(EROFS)); return; }
+	if ((mode & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) && readonly_refused("open for writing", gp, hp)) {
+		char q1[768], q2[768];
+		fulllog_line("io-err", "open guest=\"%s\" host=\"%s\" flags=%#x result=%#x errno=%d why=readonly lr=%#x",
+		             fulllog_q(gp, q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), A1, sce_err(EROFS), EROFS, c->r[14]);
+		RET(sce_err(EROFS)); return; }
 	if (mode == O_RDONLY && skip_mission_intro(gp)) {
 		fprintf(stderr, "    open %s: skipped (setting \"skip_mission_intros\")\n", gp);
+		char q1[768], q2[768];
+		fulllog_line("io-err", "open guest=\"%s\" host=\"%s\" flags=%#x result=%#x errno=%d why=skip_mission_intros lr=%#x",
+		             fulllog_q(gp, q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), A1, SCE_ENOENT, ENOENT, c->r[14]);
 		RET(SCE_ENOENT); return;
 	}
 	if (mode == O_RDONLY) addcont_marker(gp, hp);
@@ -193,15 +255,33 @@ static void h_io_open(Cpu *c) {   /* (path, SCE_O_* flags, mode) -> fd */
 	int e = errno;
 	if (fd >= 0) io_chunk_note_open(fd, hp, mode == O_RDONLY);   /* v118 */
 	fprintf(stderr, "    open %s -> %s%s (fd %#x)\n", (char *)G(A0), hp, fd < 0 ? " (not found)" : "", fd < 0 ? 0 : (uint32_t)fd + 0x100);
+	{ char q1[768], q2[768]; struct stat ost; const long long osz = fd >= 0 && !fstat(fd, &ost) ? (long long)ost.st_size : -1;
+	  fulllog_line(fd < 0 ? "io-err" : "io", "open guest=\"%s\" host=\"%s\" source=%s flags=%#x mode=%#x result=%#x errno=%d size=%lld lr=%#x",
+	               fulllog_q(gp, q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), io_fl_source(hp), A1, mode,
+	               fd < 0 ? sce_err(e) : (uint32_t)fd + 0x100, fd < 0 ? e : 0, osz, c->r[14]);
+	  if (fd >= 0) io_fl_note_open(fd, gp, hp, (int)A1); }
 	io_ring_note("open", fd < 0 ? 0 : (uint32_t)fd + 0x100, 0, 0, fd < 0 ? -(int64_t)sce_err(e) : fd + 0x100, c->r[14], gp);
 	RET(fd < 0 ? sce_err(e) : io_guest_fd(fd));
 }
 static int hfd(uint32_t fd) { const int h = fd >= 0x100 && fd < 0x100 + 4096 ? (int)(fd - 0x100) : -1; return h >= 0 && __atomic_load_n(&owned[h], __ATOMIC_ACQUIRE) ? h : -1; }
 static void h_io_close(Cpu *c) {
 	const int h = hfd(A0);
-	if (h < 0 || !__atomic_exchange_n(&owned[h], 0, __ATOMIC_ACQ_REL)) { fprintf(stderr, "    close fd %#x: not open (closed twice?)\n", A0); RET(SCE_EBADF); return; }   /* (nothing of ours to close) */
+	if (h < 0 || !__atomic_exchange_n(&owned[h], 0, __ATOMIC_ACQ_REL)) {
+		fprintf(stderr, "    close fd %#x: not open (closed twice?)\n", A0);
+		fulllog_line("io-err", "close fd=%#x result=%#x errno=%d why=not-open lr=%#x", A0, SCE_EBADF, EBADF, c->r[14]);
+		RET(SCE_EBADF); return; }   /* (nothing of ours to close) */
 	io_fd_is_chunk[h] = 0; io_fd_is_chunk_bin[h] = 0;   /* v118: a reused fd must not inherit the Chunk overlay */
-	RET(close(h) < 0 ? SCE_EBADF : 0);
+	const int r = close(h); const int e = errno;
+	if (h < 4096 && io_fl_guest[h]) {
+		char q1[768], q2[768];
+		fulllog_line("io-sum", "close fd=%#x guest=\"%s\" host=\"%s\" source=%s flags=%#x read_bytes=%llu read_calls=%u write_bytes=%llu write_calls=%u errors=%u served=%d result=%#x errno=%d lr=%#x",
+		             A0, fulllog_q(io_fl_guest[h], q1, sizeof q1), fulllog_hostq(io_fl_host[h], q2, sizeof q2),
+		             io_fl_source(io_fl_host[h]), io_fl_flags[h],
+		             (unsigned long long)io_fl_rd[h], io_fl_rdc[h], (unsigned long long)io_fl_wr[h], io_fl_wrc[h],
+		             io_fl_err[h], io_fl_served[h], r < 0 ? SCE_EBADF : 0, r < 0 ? e : 0, c->r[14]);
+		free(io_fl_guest[h]); free(io_fl_host[h]); io_fl_guest[h] = io_fl_host[h] = 0;
+	} else fulllog_line(r < 0 ? "io-err" : "io", "close fd=%#x result=%#x errno=%d lr=%#x", A0, r < 0 ? SCE_EBADF : 0, r < 0 ? e : 0, c->r[14]);
+	RET(r < 0 ? SCE_EBADF : 0);
 }
 /* the kernel's copy into guest memory doesn't fault on a page the texture watch made read-only, it
  * fails (EFAULT): the destination is opened around the call (guestwatch.h) */
@@ -257,10 +337,15 @@ static void h_io_read(Cpu *c) {
 		}
 	}
 	gwatch_write_end(A1, A2); io_read_note(n, io_now_us() - t0, 0);
+	io_fl_note_rw(h, 0, n);
+	if (n < 0) fulllog_line("io-err", "read fd=%#x off=%lld size=%u result=%#x errno=%d lr=%#x", A0, (long long)pos, A2, sce_err(e), e, c->r[14]);
 	io_ring_note("read", A0, pos > 0 ? (uint64_t)pos : 0, A2, n < 0 ? -(int64_t)sce_err(e) : n, c->r[14], 0);
 	RET(n < 0 ? sce_err(e) : (uint32_t)n);
 }
-static void h_io_write(Cpu *c) { gwatch_read_open(A1, A2); ssize_t n = write(hfd(A0), G(A1), A2); RET(n < 0 ? sce_err(errno) : (uint32_t)n); }
+static void h_io_write(Cpu *c) { gwatch_read_open(A1, A2); const int h = hfd(A0); ssize_t n = write(h, G(A1), A2); const int e = errno;
+	io_fl_note_rw(h, 1, n);
+	if (n < 0) fulllog_line("io-err", "write fd=%#x size=%u result=%#x errno=%d lr=%#x", A0, A2, sce_err(e), e, c->r[14]);
+	RET(n < 0 ? sce_err(e) : (uint32_t)n); }
 static void h_io_pread(Cpu *c) {   /* (fd, buf, size, SceOff offset: 8-aligned, so on the stack) */
 	uint64_t off = RD64(c->r[13]);
 	uint64_t t0 = io_now_us(); const int h = hfd(A0);
@@ -272,23 +357,32 @@ static void h_io_pread(Cpu *c) {   /* (fd, buf, size, SceOff offset: 8-aligned, 
 			if ((uint32_t)n < A2) n = (ssize_t)repatch_chunk_fill(io_fs_root(), host_path_fold, io_fd_chunk[h], io_fd_chunk_src[h], off, G(A1), (size_t)n, A2);
 		}
 	}
-	gwatch_write_end(A1, A2); io_read_note(n, io_now_us() - t0, 0); io_ring_note("pread", A0, off, A2, n < 0 ? -(int64_t)sce_err(e) : n, c->r[14], 0); RET(n < 0 ? sce_err(e) : (uint32_t)n);
+	gwatch_write_end(A1, A2); io_read_note(n, io_now_us() - t0, 0);
+	io_fl_note_rw(h, 0, n);
+	if (n < 0) fulllog_line("io-err", "pread fd=%#x off=%llu size=%u result=%#x errno=%d lr=%#x", A0, (unsigned long long)off, A2, sce_err(e), e, c->r[14]);
+	io_ring_note("pread", A0, off, A2, n < 0 ? -(int64_t)sce_err(e) : n, c->r[14], 0); RET(n < 0 ? sce_err(e) : (uint32_t)n);
 }
-static void h_io_pwrite(Cpu *c) { gwatch_read_open(A1, A2); ssize_t n = pwrite(hfd(A0), G(A1), A2, (off_t)RD64(c->r[13])); RET(n < 0 ? sce_err(errno) : (uint32_t)n); }   /* as pread */
+static void h_io_pwrite(Cpu *c) { gwatch_read_open(A1, A2); const int h = hfd(A0); const uint64_t off = RD64(c->r[13]);
+	ssize_t n = pwrite(h, G(A1), A2, (off_t)off); const int e = errno;
+	io_fl_note_rw(h, 1, n);
+	if (n < 0) fulllog_line("io-err", "pwrite fd=%#x off=%llu size=%u result=%#x errno=%d lr=%#x", A0, (unsigned long long)off, A2, sce_err(e), e, c->r[14]);
+	RET(n < 0 ? sce_err(e) : (uint32_t)n); }   /* as pread */
 static void h_io_lseek(Cpu *c) {   /* (fd, SceOff offset in r2:r3, whence on the stack) -> SceOff */
 	const int lh = hfd(A0);
 	if (lh >= 0 && io_fd_is_chunk[lh] && !io_fd_is_chunk_bin[lh] && (int)STK(0) == 2) {   /* v119 virtual END */
 		struct stat lst; const uint64_t real = fstat(lh, &lst) ? 0 : (uint64_t)lst.st_size;
 		const uint64_t vs = repatch_chunk_virtual_size(io_fs_root(), host_path_fold, io_fd_chunk[lh], io_fd_chunk_src[lh], real);
 		if (vs) { const off_t o = lseek(lh, (off_t)(vs + (int64_t)((uint64_t)A2 | (uint64_t)A3 << 32)), SEEK_SET);
-			if (o < 0) { c->r[0] = sce_err(errno); c->r[1] = 0xffffffffu; return; }
+			if (o < 0) { const int e = errno; fulllog_line("io-err", "lseek fd=%#x off=%lld whence=%d virtual=1 result=%#x errno=%d lr=%#x", A0, (long long)((uint64_t)A2 | (uint64_t)A3 << 32), (int)STK(0), sce_err(e), e, c->r[14]); c->r[0] = sce_err(e); c->r[1] = 0xffffffffu; return; }
 			c->r[0] = (uint32_t)o; c->r[1] = (uint32_t)((uint64_t)o >> 32); return; }
 	}
 	off_t o = lseek(hfd(A0), (off_t)((uint64_t)A2 | (uint64_t)A3 << 32), (int)STK(0));
-	if (o < 0) { c->r[0] = sce_err(errno); c->r[1] = 0xffffffffu; return; }   /* a negative SceOff: the error, sign-extended */
+	if (o < 0) { const int e = errno; fulllog_line("io-err", "lseek fd=%#x off=%lld whence=%d result=%#x errno=%d lr=%#x", A0, (long long)((uint64_t)A2 | (uint64_t)A3 << 32), (int)STK(0), sce_err(e), e, c->r[14]); c->r[0] = sce_err(e); c->r[1] = 0xffffffffu; return; }   /* a negative SceOff: the error, sign-extended */
 	c->r[0] = (uint32_t)o; c->r[1] = (uint32_t)((uint64_t)o >> 32);
 }
-static void h_io_lseek32(Cpu *c) { RET(lseek(hfd(A0), (int32_t)A1, (int)A2)); }
+static void h_io_lseek32(Cpu *c) { const off_t o = lseek(hfd(A0), (int32_t)A1, (int)A2); const int e = errno;
+	if (o < 0) fulllog_line("io-err", "lseek32 fd=%#x off=%d whence=%d result=%#x errno=%d lr=%#x", A0, (int32_t)A1, (int)A2, sce_err(e), e, c->r[14]);
+	RET((uint32_t)o); }
 /* SceDateTime: u16 year, month, day, hour, minute, second; u32 microsecond (UTC) */
 static void put_date(uint32_t a, time_t t, long ns) {
 	struct tm tm; gmtime_r(&t, &tm);
@@ -323,18 +417,28 @@ static void put_stat(uint32_t st, struct stat *s) {
 }
 static void h_io_getstat(Cpu *c) {
 	char hp[1024]; struct stat s; host_path(A0, hp, sizeof hp);
-	if (stat(hp, &s) < 0) { int e = errno; fprintf(stderr, "    stat %s (not found)\n", (char *)G(A0)); RET(sce_err(e)); return; }
+	if (stat(hp, &s) < 0) { int e = errno; fprintf(stderr, "    stat %s (not found)\n", (char *)G(A0));
+		char q1[768], q2[768];
+		fulllog_line("io-err", "stat guest=\"%s\" host=\"%s\" source=%s result=%#x errno=%d lr=%#x",
+		             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), io_fl_source(hp), sce_err(e), e, c->r[14]);
+		RET(sce_err(e)); return; }
 	{ int src = 0; const int chunk = repatch_chunk_of_path(io_fs_root(), hp, host_path_fold, &src);   /* v119 */
 	  if (chunk >= 0) { const uint64_t vs = repatch_chunk_virtual_size(io_fs_root(), host_path_fold, chunk, src, (uint64_t)s.st_size);
 		if (vs) s.st_size = (off_t)vs; } }
+	{ char q1[768], q2[768];
+	  fulllog_line("io", "stat guest=\"%s\" host=\"%s\" source=%s result=0 size=%lld dir=%d lr=%#x",
+	               fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), io_fl_source(hp),
+	               (long long)s.st_size, S_ISDIR(s.st_mode) ? 1 : 0, c->r[14]); }
 	put_stat(A1, &s); RET(0);
 }
 static void h_io_getstat_fd(Cpu *c) {
 	struct stat s; const int fh = hfd(A0);
-	if (fstat(fh, &s) < 0) { RET(SCE_EBADF); return; }
+	if (fstat(fh, &s) < 0) { fulllog_line("io-err", "stat-fd fd=%#x result=%#x errno=%d lr=%#x", A0, SCE_EBADF, EBADF, c->r[14]); RET(SCE_EBADF); return; }
 	if (fh >= 0 && io_fd_is_chunk[fh] && !io_fd_is_chunk_bin[fh]) {   /* v119 */
 		const uint64_t vs = repatch_chunk_virtual_size(io_fs_root(), host_path_fold, io_fd_chunk[fh], io_fd_chunk_src[fh], (uint64_t)s.st_size);
 		if (vs) s.st_size = (off_t)vs; }
+	fulllog_line("io", "stat-fd fd=%#x guest=\"%s\" result=0 size=%lld lr=%#x", A0,
+	             fh >= 0 && fh < 4096 && io_fl_guest[fh] ? io_fl_guest[fh] : "", (long long)s.st_size, c->r[14]);
 	put_stat(A1, &s); RET(0);
 }
 /* (path, SceIoStat *, SCE_CST_* bits): MODE 1 (the user rwx bits), SIZE 4 (truncate: FIOS's
@@ -343,39 +447,76 @@ static void h_io_chstat(Cpu *c) {
 	char hp[1024]; host_path(A0, hp, sizeof hp);
 	uint32_t st = A1, bits = A2;
 	struct stat s;
-	if (stat(hp, &s) < 0) { RET(sce_err(errno)); return; }
-	if ((bits & 0x35) && readonly_refused("chstat", (char *)G(A0), hp)) { RET(sce_err(EROFS)); return; }
-	if (bits & 1 && chmod(hp, (s.st_mode & ~0777) | (RD32(st) & 0700) | 0044) < 0) { RET(sce_err(errno)); return; }
-	if (bits & 4 && truncate(hp, (off_t)RD64(st + 8)) < 0) { RET(sce_err(errno)); return; }
+	char q1[768], q2[768];
+#define FL_CHSTAT_FAIL(e_) do { fulllog_line("io-err", "chstat guest=\"%s\" host=\"%s\" bits=%#x result=%#x errno=%d lr=%#x", \
+	fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), bits, sce_err(e_), e_, c->r[14]); RET(sce_err(e_)); return; } while (0)
+	if (stat(hp, &s) < 0) FL_CHSTAT_FAIL(errno);
+	if ((bits & 0x35) && readonly_refused("chstat", (char *)G(A0), hp)) FL_CHSTAT_FAIL(EROFS);
+	if (bits & 1 && chmod(hp, (s.st_mode & ~0777) | (RD32(st) & 0700) | 0044) < 0) FL_CHSTAT_FAIL(errno);
+	if (bits & 4 && truncate(hp, (off_t)RD64(st + 8)) < 0) FL_CHSTAT_FAIL(errno);
 	if (bits & 0x30) {
 		struct timeval tv[2] = {{ST_TIME(&s, a).tv_sec, 0}, {ST_TIME(&s, m).tv_sec, 0}};
 		if (bits & 0x10) tv[0].tv_sec = get_date(st + 32);
 		if (bits & 0x20) tv[1].tv_sec = get_date(st + 48);
-		if (utimes(hp, tv) < 0) { RET(sce_err(errno)); return; }
+		if (utimes(hp, tv) < 0) FL_CHSTAT_FAIL(errno);
 	}
+	fulllog_line("io", "chstat guest=\"%s\" host=\"%s\" bits=%#x result=0 size=%lld lr=%#x",
+	             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), bits,
+	             bits & 4 ? (long long)RD64(st + 8) : (long long)s.st_size, c->r[14]);
 	RET(0);
+#undef FL_CHSTAT_FAIL
 }
-static void h_io_mkdir(Cpu *c) { char hp[1024]; host_path(A0, hp, sizeof hp); if (readonly_refused("mkdir", (char *)G(A0), hp)) { RET(sce_err(EROFS)); return; } RET(mkdir(hp, 0755) < 0 ? sce_err(errno) : 0); }   /* (path, mode) */
+static void h_io_mkdir(Cpu *c) { char hp[1024]; host_path(A0, hp, sizeof hp); char q1[768], q2[768];
+	if (readonly_refused("mkdir", (char *)G(A0), hp)) {
+		fulllog_line("io-err", "mkdir guest=\"%s\" host=\"%s\" result=%#x errno=%d why=readonly lr=%#x",
+		             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), sce_err(EROFS), EROFS, c->r[14]);
+		RET(sce_err(EROFS)); return; }
+	const int r = mkdir(hp, 0755); const int e = errno;
+	fulllog_line(r < 0 ? "io-err" : "io", "mkdir guest=\"%s\" host=\"%s\" result=%#x errno=%d lr=%#x",
+	             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), r < 0 ? sce_err(e) : 0, r < 0 ? e : 0, c->r[14]);
+	RET(r < 0 ? sce_err(e) : 0); }   /* (path, mode) */
 static void h_io_rmdir(Cpu *c) {
 	char hp[1024]; host_path(A0, hp, sizeof hp);
-	if (readonly_refused("rmdir", (char *)G(A0), hp)) { RET(sce_err(EROFS)); return; }
-	int r = rmdir(hp); fprintf(stderr, "    rmdir %s -> %s%s\n", (char *)G(A0), hp, r < 0 ? " (failed)" : "");
-	RET(r < 0 ? sce_err(errno) : 0);
+	char q1[768], q2[768];
+	if (readonly_refused("rmdir", (char *)G(A0), hp)) {
+		fulllog_line("io-err", "rmdir guest=\"%s\" host=\"%s\" result=%#x errno=%d why=readonly lr=%#x",
+		             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), sce_err(EROFS), EROFS, c->r[14]);
+		RET(sce_err(EROFS)); return; }
+	int r = rmdir(hp); const int e = errno; fprintf(stderr, "    rmdir %s -> %s%s\n", (char *)G(A0), hp, r < 0 ? " (failed)" : "");
+	fulllog_line(r < 0 ? "io-err" : "io", "rmdir guest=\"%s\" host=\"%s\" result=%#x errno=%d lr=%#x",
+	             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), r < 0 ? sce_err(e) : 0, r < 0 ? e : 0, c->r[14]);
+	RET(r < 0 ? sce_err(e) : 0);
 }
 static void h_io_remove(Cpu *c) {
 	char hp[1024]; host_path(A0, hp, sizeof hp);
-	if (readonly_refused("remove", (char *)G(A0), hp)) { RET(sce_err(EROFS)); return; }
-	int r = unlink(hp); fprintf(stderr, "    remove %s -> %s%s\n", (char *)G(A0), hp, r < 0 ? " (failed)" : "");
-	RET(r < 0 ? sce_err(errno) : 0);
+	char q1[768], q2[768];
+	if (readonly_refused("remove", (char *)G(A0), hp)) {
+		fulllog_line("io-err", "remove guest=\"%s\" host=\"%s\" result=%#x errno=%d why=readonly lr=%#x",
+		             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), sce_err(EROFS), EROFS, c->r[14]);
+		RET(sce_err(EROFS)); return; }
+	int r = unlink(hp); const int e = errno; fprintf(stderr, "    remove %s -> %s%s\n", (char *)G(A0), hp, r < 0 ? " (failed)" : "");
+	fulllog_line(r < 0 ? "io-err" : "io", "remove guest=\"%s\" host=\"%s\" result=%#x errno=%d lr=%#x",
+	             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), r < 0 ? sce_err(e) : 0, r < 0 ? e : 0, c->r[14]);
+	RET(r < 0 ? sce_err(e) : 0);
 }
 static void h_io_rename(Cpu *c) {   /* (old, new): both on one device, as the kernel requires (EXDEV otherwise) */
 	char a[1024], b[1024]; host_path(A0, a, sizeof a); host_path(A1, b, sizeof b);
-	if (readonly_refused("rename from", (char *)G(A0), a) || readonly_refused("rename to", (char *)G(A1), b)) { RET(sce_err(EROFS)); return; }
-	int r = rename(a, b); fprintf(stderr, "    rename %s -> %s%s\n", (char *)G(A0), (char *)G(A1), r < 0 ? " (failed)" : "");
-	RET(r < 0 ? sce_err(errno) : 0);
+	char q1[640], q2[640], q3[640], q4[640];
+	if (readonly_refused("rename from", (char *)G(A0), a) || readonly_refused("rename to", (char *)G(A1), b)) {
+		fulllog_line("io-err", "rename guest=\"%s\" guest2=\"%s\" host=\"%s\" host2=\"%s\" result=%#x errno=%d why=readonly lr=%#x",
+		             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_q((char *)G(A1), q2, sizeof q2),
+		             fulllog_hostq(a, q3, sizeof q3), fulllog_hostq(b, q4, sizeof q4), sce_err(EROFS), EROFS, c->r[14]);
+		RET(sce_err(EROFS)); return; }
+	int r = rename(a, b); const int e = errno; fprintf(stderr, "    rename %s -> %s%s\n", (char *)G(A0), (char *)G(A1), r < 0 ? " (failed)" : "");
+	fulllog_line(r < 0 ? "io-err" : "io", "rename guest=\"%s\" guest2=\"%s\" host=\"%s\" host2=\"%s\" result=%#x errno=%d lr=%#x",
+	             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_q((char *)G(A1), q2, sizeof q2),
+	             fulllog_hostq(a, q3, sizeof q3), fulllog_hostq(b, q4, sizeof q4), r < 0 ? sce_err(e) : 0, r < 0 ? e : 0, c->r[14]);
+	RET(r < 0 ? sce_err(e) : 0);
 }
-static void h_io_sync(Cpu *c) { sync(); RET(0); }                                          /* (device, flag) */
-static void h_io_sync_fd(Cpu *c) { RET(fsync(hfd(A0)) < 0 ? sce_err(errno) : 0); }         /* (fd, flag) */
+static void h_io_sync(Cpu *c) { sync(); fulllog_line("io", "sync device=\"%s\" flag=%#x result=0 lr=%#x", A0 ? (char *)G(A0) : "", A1, c->r[14]); RET(0); }   /* (device, flag) */
+static void h_io_sync_fd(Cpu *c) { const int r = fsync(hfd(A0)); const int e = errno;
+	fulllog_line(r < 0 ? "io-err" : "io", "sync-fd fd=%#x flag=%#x result=%#x errno=%d lr=%#x", A0, A1, r < 0 ? sce_err(e) : 0, r < 0 ? e : 0, c->r[14]);
+	RET(r < 0 ? sce_err(e) : 0); }         /* (fd, flag) */
 /* devctl (device, cmd, in, inlen, out (stack), outlen (stack)): 0x3001 is the free-space query
  * (SceIoDevInfo: max size, free size, cluster size) -- the host reports a roomy card; ioctl
  * (fd, cmd, ...): no command of a plain file is emulated. Both say what they were asked. */
@@ -383,26 +524,41 @@ static void h_io_devctl(Cpu *c) {
 	uint32_t out = STK(0), outlen = STK(1);
 	if (A1 == 0x3001 && out && outlen >= 0x18) {
 		memset(G(out), 0, outlen); WR64(out, 32ull << 30); WR64(out + 8, 16ull << 30); WR32(out + 16, 32768);
+		fulllog_line("io", "devctl device=\"%s\" cmd=%#x inlen=%u outlen=%u result=0 lr=%#x", A0 ? (char *)G(A0) : "?", A1, A3, outlen, c->r[14]);
 		RET(0); return;
 	}
 	fprintf(stderr, "    devctl %s cmd %#x: not emulated\n", A0 ? (char *)G(A0) : "?", A1);
+	fulllog_line("io-err", "devctl device=\"%s\" cmd=%#x inlen=%u outlen=%u result=%#x why=not-emulated lr=%#x", A0 ? (char *)G(A0) : "?", A1, A3, outlen, SCE_ENOTSUP, c->r[14]);
 	RET(SCE_ENOTSUP);
 }
-static void h_io_ioctl(Cpu *c) { fprintf(stderr, "    ioctl fd %#x cmd %#x: not emulated\n", A0, A1); RET(SCE_ENOTSUP); }
+static void h_io_ioctl(Cpu *c) { fprintf(stderr, "    ioctl fd %#x cmd %#x: not emulated\n", A0, A1);
+	fulllog_line("io-err", "ioctl fd=%#x cmd=%#x result=%#x why=not-emulated lr=%#x", A0, A1, SCE_ENOTSUP, c->r[14]);
+	RET(SCE_ENOTSUP); }
 
 /* ---- directories: the descriptor is a slot of dirs[] + 0x100, as a file's is its host fd + 0x100 (a slot, not
  * dirfd: Windows' DIR has no descriptor) */
 static DIR *dirs[4096]; static char *dir_path[4096];   /* (the path: entries are stat()ed by it) */
+static char *dir_guest[4096]; static uint32_t dir_entries[4096]; static uint8_t dir_end_said[4096];   /* fulllog */
 static pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
 static void h_io_dopen(Cpu *c) {   /* (path) -> dfd */
 	char hp[1024]; host_path(A0, hp, sizeof hp);
-	DIR *d = opendir(hp);
-	if (!d) { RET(sce_err(errno)); return; }
+	DIR *d = opendir(hp); const int e = errno;
+	char q1[768], q2[768];
+	if (!d) {
+		fulllog_line("io-err", "dopen guest=\"%s\" host=\"%s\" source=%s result=%#x errno=%d lr=%#x",
+		             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), io_fl_source(hp), sce_err(e), e, c->r[14]);
+		RET(sce_err(e)); return; }
 	pthread_mutex_lock(&dir_lock);
 	int fd = 3; while (fd < 4096 && dirs[fd]) fd++;
-	if (fd < 4096) { dirs[fd] = d; free(dir_path[fd]); dir_path[fd] = strdup(hp); }
+	if (fd < 4096) { dirs[fd] = d; free(dir_path[fd]); dir_path[fd] = strdup(hp);
+		free(dir_guest[fd]); dir_guest[fd] = strdup((char *)G(A0)); dir_entries[fd] = 0; dir_end_said[fd] = 0; }
 	pthread_mutex_unlock(&dir_lock);
-	if (fd >= 4096) { closedir(d); RET(0x80010018u); return; }   /* EMFILE */
+	if (fd >= 4096) { closedir(d);
+		fulllog_line("io-err", "dopen guest=\"%s\" host=\"%s\" result=%#x errno=%d why=dir-table-full lr=%#x",
+		             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), 0x80010018u, EMFILE, c->r[14]);
+		RET(0x80010018u); return; }   /* EMFILE */
+	fulllog_line("io", "dopen guest=\"%s\" host=\"%s\" source=%s result=%#x lr=%#x",
+	             fulllog_q((char *)G(A0), q1, sizeof q1), fulllog_hostq(hp, q2, sizeof q2), io_fl_source(hp), (uint32_t)fd + 0x100, c->r[14]);
 	RET((uint32_t)fd + 0x100);
 }
 static int dslot(uint32_t dfd) { return dfd >= 0x100 && dfd < 0x100 + 4096 ? (int)(dfd - 0x100) : -1; }
@@ -411,13 +567,24 @@ static DIR *dir_of(uint32_t dfd) { int fd = dslot(dfd); return fd >= 0 ? dirs[fd
  * ".." aren't entries on the Vita's file systems) */
 static void h_io_dread(Cpu *c) {
 	DIR *d = dir_of(A0);
-	if (!d) { RET(SCE_EBADF); return; }
+	if (!d) { fulllog_line("io-err", "dread dfd=%#x result=%#x errno=%d lr=%#x", A0, SCE_EBADF, EBADF, c->r[14]); RET(SCE_EBADF); return; }
 	struct dirent *e;
 	do e = readdir(d); while (e && (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")));
-	if (!e) { RET(0); return; }
+	if (!e) {
+		const int slot = dslot(A0);
+		if (slot >= 0 && slot < 4096 && !dir_end_said[slot]) { dir_end_said[slot] = 1;
+			char q1[768];
+			fulllog_line("io", "dread-end dfd=%#x guest=\"%s\" entries=%u result=0 lr=%#x", A0,
+			             fulllog_q(dir_guest[slot] ? dir_guest[slot] : "", q1, sizeof q1), dir_entries[slot], c->r[14]); }
+		RET(0); return; }
 	struct stat s; char ep[2048]; const char *dp = dir_path[dslot(A0)];
 	snprintf(ep, sizeof ep, "%s/%s", dp ? dp : ".", e->d_name);
 	if (stat(ep, &s) < 0) memset(&s, 0, sizeof s);
+	{ const int slot = dslot(A0); char q1[512], q2[768];
+	  if (slot >= 0 && slot < 4096) dir_entries[slot]++;
+	  fulllog_line("io", "dread dfd=%#x guest=\"%s\" entry=\"%s\" size=%lld dir=%d result=1 lr=%#x", A0,
+	               fulllog_q(slot >= 0 && slot < 4096 && dir_guest[slot] ? dir_guest[slot] : "", q2, sizeof q2),
+	               fulllog_q(e->d_name, q1, sizeof q1), (long long)s.st_size, S_ISDIR(s.st_mode) ? 1 : 0, c->r[14]); }
 	uint32_t priv = RD32(A1 + 0x158);   /* d_private is the caller's (an input on some devices): kept */
 	put_stat(A1, &s);
 	memset(G(A1 + 0x58), 0, 256); snprintf((char *)G(A1 + 0x58), 256, "%s", e->d_name);
@@ -426,8 +593,12 @@ static void h_io_dread(Cpu *c) {
 }
 static void h_io_dclose(Cpu *c) {
 	DIR *d = dir_of(A0);
-	if (!d) { RET(SCE_EBADF); return; }
-	pthread_mutex_lock(&dir_lock); dirs[dslot(A0)] = 0; pthread_mutex_unlock(&dir_lock);
+	if (!d) { fulllog_line("io-err", "dclose dfd=%#x result=%#x errno=%d lr=%#x", A0, SCE_EBADF, EBADF, c->r[14]); RET(SCE_EBADF); return; }
+	const int slot = dslot(A0); char q1[768];
+	fulllog_line("io-sum", "dclose dfd=%#x guest=\"%s\" entries=%u result=0 lr=%#x", A0,
+	             fulllog_q(slot >= 0 && slot < 4096 && dir_guest[slot] ? dir_guest[slot] : "", q1, sizeof q1),
+	             slot >= 0 && slot < 4096 ? dir_entries[slot] : 0, c->r[14]);
+	pthread_mutex_lock(&dir_lock); dirs[slot] = 0; pthread_mutex_unlock(&dir_lock);
 	closedir(d); RET(0);
 }
 
@@ -479,32 +650,47 @@ static Overlay *overlay_find(int32_t id) { for (int i = 0; i < n_overlays; i++) 
 /* add (overlay, out id) -- the table keeps its entries sorted by order, insertion order within one */
 static uint32_t overlay_add(uint32_t ovp, uint32_t idp) {
 	Overlay o; uint32_t e = overlay_read(ovp, &o);
-	if (e) { fprintf(stderr, "    fios overlay add: refused (%#x)\n", e); return e; }
+	if (e) { fprintf(stderr, "    fios overlay add: refused (%#x)\n", e);
+		fulllog_line("fios", "overlay-add result=%#x why=refused", e); return e; }
 	pthread_mutex_lock(&overlay_lock);
-	if (n_overlays == MAX_OVERLAYS) { pthread_mutex_unlock(&overlay_lock); return FIOS_BAD_OVERLAY; }
+	if (n_overlays == MAX_OVERLAYS) { pthread_mutex_unlock(&overlay_lock);
+		fulllog_line("fios", "overlay-add dst=\"%s\" src=\"%s\" result=%#x why=table-full", o.dst, o.src, FIOS_BAD_OVERLAY);
+		return FIOS_BAD_OVERLAY; }
 	int at = n_overlays; while (at > 0 && overlays[at - 1].order > o.order) at--;
 	memmove(&overlays[at + 1], &overlays[at], (size_t)(n_overlays - at) * sizeof o);
 	o.id = next_overlay_id++; overlays[at] = o; n_overlays++;
 	pthread_mutex_unlock(&overlay_lock);
 	static const char *const types[] = {"opaque", "translucent", "newer", "writable"};
 	fprintf(stderr, "    fios overlay %d: %s order %d: %s -> %s\n", o.id, types[o.type], o.order, o.dst, o.src);
+	{ char q1[640], q2[640];
+	  fulllog_line("fios", "overlay-add id=%d type=%s order=%d dst=\"%s\" src=\"%s\" result=0",
+	               o.id, types[o.type], o.order, fulllog_q(o.dst, q1, sizeof q1), fulllog_q(o.src, q2, sizeof q2)); }
 	if (idp) WR32(idp, (uint32_t)o.id);
 	return 0;
 }
 static uint32_t overlay_modify(uint32_t ovp) {
 	Overlay o; uint32_t e = overlay_read(ovp, &o);
-	if (e) return e;
+	if (e) { fulllog_line("fios", "overlay-modify result=%#x why=refused", e); return e; }
 	pthread_mutex_lock(&overlay_lock);
 	Overlay *t = overlay_find(o.id);
 	if (t) { *t = o; }   /* (a changed order is not re-sorted; no game of ours modifies one) */
 	pthread_mutex_unlock(&overlay_lock);
+	{ char q1[640], q2[640];
+	  fulllog_line("fios", "overlay-modify id=%d type=%u order=%u dst=\"%s\" src=\"%s\" result=%#x",
+	               o.id, o.type, o.order, fulllog_q(o.dst, q1, sizeof q1), fulllog_q(o.src, q2, sizeof q2),
+	               t ? 0 : FIOS_BAD_OVERLAY); }
 	return t ? 0 : FIOS_BAD_OVERLAY;
 }
 static uint32_t overlay_remove(int32_t id) {
+	char dst[OVERLAY_POINT_MAX] = "", src[OVERLAY_POINT_MAX] = "";
 	pthread_mutex_lock(&overlay_lock);
 	Overlay *t = overlay_find(id);
-	if (t) { memmove(t, t + 1, (size_t)(&overlays[n_overlays] - (t + 1)) * sizeof *t); n_overlays--; }
+	if (t) { snprintf(dst, sizeof dst, "%s", t->dst); snprintf(src, sizeof src, "%s", t->src);
+		memmove(t, t + 1, (size_t)(&overlays[n_overlays] - (t + 1)) * sizeof *t); n_overlays--; }
 	pthread_mutex_unlock(&overlay_lock);
+	{ char q1[640], q2[640];
+	  fulllog_line("fios", "overlay-remove id=%d dst=\"%s\" src=\"%s\" result=%#x", id,
+	               fulllog_q(dst, q1, sizeof q1), fulllog_q(src, q2, sizeof q2), t ? 0 : FIOS_BAD_OVERLAY); }
 	return t ? 0 : FIOS_BAD_OVERLAY;
 }
 static uint32_t overlay_info(int32_t id, uint32_t out) {
@@ -572,15 +758,20 @@ static void overlay_apply(char *path, size_t cap, int write, int lo, int hi) {
 /* (pid, resolve for write, in path, SceFiosResolveWithRangeSyncSyscallArgs *: out path, max path,
  * min order (u8 at 8), max order (u8 at 9), the in path's size at 0xc, the out buffer's size at 0x10) */
 static uint32_t resolve(uint32_t in, uint32_t out, uint32_t max, uint32_t outsize, int write, int lo, int hi) {
-	if (in && strnlen((char *)G(in), 0x400) == 0x400) return KERNEL_ILLEGAL_SIZE;   /* the kernel's 0x400-byte copy of it */
-	if (outsize > 0x400) return KERNEL_ILLEGAL_SIZE;
-	if (!in || !out) return FIOS_BAD_PTR;
+	if (in && strnlen((char *)G(in), 0x400) == 0x400) { fulllog_miss("fios-resolve", "", "fios", "result=0x8002710b why=path-too-long"); return KERNEL_ILLEGAL_SIZE; }   /* the kernel's 0x400-byte copy of it */
+	if (outsize > 0x400) { fulllog_miss("fios-resolve", in ? (char *)G(in) : "", "fios", "result=0x8002710b why=outsize"); return KERNEL_ILLEGAL_SIZE; }
+	if (!in || !out) { fulllog_miss("fios-resolve", "", "fios", "result=0x80820006 why=bad-ptr"); return FIOS_BAD_PTR; }
 	size_t n = strlen((char *)G(in));
-	if (n >= max) return FIOS_PATH_TOO_LONG;
+	if (n >= max) { fulllog_miss("fios-resolve", (char *)G(in), "fios", "result=0x80820018 why=path-too-long"); return FIOS_PATH_TOO_LONG; }
 	char buf[0x400] = {0}; memcpy(buf, G(in), n);   /* the kernel resolves into a zeroed 0x400 buffer and copies out the caller's size */
+	char inpath[0x400]; snprintf(inpath, sizeof inpath, "%s", buf);
 	overlay_apply(buf, sizeof buf, write, lo, hi);
-	if (strlen(buf) >= max) return FIOS_PATH_TOO_LONG;
+	if (strlen(buf) >= max) { fulllog_miss("fios-resolve", inpath, "fios", "result=0x80820018 why=resolved-too-long"); return FIOS_PATH_TOO_LONG; }
 	memcpy(G(out), buf, outsize);
+	{ char extra[1400], q[900];
+	  snprintf(extra, sizeof extra, "resolved=\"%s\" write=%d orders=%d-%d overlays=%d disabled=%d",
+	           fulllog_q(buf, q, sizeof q), write, lo, hi, n_overlays, overlays_disabled);
+	  fulllog_serve("fios-resolve", inpath, strcmp(inpath, buf) ? "fios-overlay" : "fios-passthrough", 0, 0, extra); }
 	return 0;
 }
 static void h_overlay_resolve_range(Cpu *c) { uint32_t a = A3; RET(resolve(A2, RD32(a), RD32(a + 4), RD32(a + 0x10), A1 != 0, RD8(a + 8), RD8(a + 9))); }
@@ -610,8 +801,12 @@ static void h_overlay_resolve_range02(Cpu *c) { RET(resolve(A2, A3, STK(0), STK(
 /* (pid, min order, max order, out ids, max ids (stack), *actual count (stack)) */
 static void h_overlay_list02(Cpu *c) { RET(overlay_list(A1 & 0xff, A2 & 0xff, A3, STK(0), STK(1))); }
 /* the overlay directory handles: the firmware itself answers every one with SCE_FIOS_ERROR_UNIMPLEMENTED */
-static void h_overlay_dh_open(Cpu *c) { if (A0) WR32(A0, 0); RET(FIOS_UNIMPLEMENTED); }
-static void h_overlay_dh(Cpu *c) { RET(FIOS_UNIMPLEMENTED); }
+static void h_overlay_dh_open(Cpu *c) { if (A0) WR32(A0, 0);
+	fulllog_line("fios", "overlay-dh-open result=%#x why=unimplemented lr=%#x", FIOS_UNIMPLEMENTED, c->r[14]);
+	RET(FIOS_UNIMPLEMENTED); }
+static void h_overlay_dh(Cpu *c) {
+	fulllog_line("fios", "overlay-dh result=%#x why=unimplemented lr=%#x", FIOS_UNIMPLEMENTED, c->r[14]);
+	RET(FIOS_UNIMPLEMENTED); }
 
 const HleEntry hle_io[] = {
 	{"sceIoOpen", h_io_open},

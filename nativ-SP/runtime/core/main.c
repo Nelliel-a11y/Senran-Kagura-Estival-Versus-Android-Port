@@ -21,6 +21,8 @@
 #include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include "rt.h"
 #include "events.h"
 #include "platform.h"
@@ -28,7 +30,9 @@
 #include "gfx_coverage.h"
 #include "settings.h"
 #include "addcont.h"   /* (v131) addon/update startup summary into session.log */
-#include "startup_timing.h"   /* v174 milestone startup log-only */
+#include "startup_timing.h"
+#include "fulllog.h"   /* fulllog: structured full log (fulllog.log in cwd) */
+#include "cri_audit.h"   /* CRI audit: census top-delta picker (pure logic, tested) */   /* v174 milestone startup log-only */
 #include <SDL3/SDL_filesystem.h>
 void window_run(void *(*fn)(void *), void *arg);
 
@@ -188,6 +192,60 @@ static uint64_t tls_count(int idx) {
 	return ncalls_now();
 }
 static Last *my_last(void) { if (!my_tc_state) tls_register(); return my_tc ? &my_tc->last : &my_last_tls; }
+/* CRI audit census (diag only: Diagnostik hitch on, or RECOMP_CRI_CENSUS=1;
+ * RECOMP_CRI_CENSUS=0 forces off): which HLE calls the two CRI audio threads
+ * actually make, per 5 s, with the top caller's LR. G85 vc202 shows CRI
+ * Server at 20.8% of a big core in battle with 0 blocked waits, but nothing
+ * in the log distinguishes real mixing/decode from a polling spin on a cheap
+ * HLE (CheckCallback/PollEventFlag/TryLock/clock) -- this line does: a spin
+ * shows one call at >100k/s, real work shows a spread at server-tick rates
+ * (~200/s grains) with DelayThreadCB sleeps beside it in the waits report.
+ * Production cost is one cached branch per import; the thread kind is cached
+ * per host thread and re-resolved only when the guest tid changes. */
+static int cri_census_on(void) {
+	static int v = -1;
+	if (v < 0) { const char *e = getenv("RECOMP_CRI_CENSUS"); v = e && *e ? *e != '0' : settings_int("diag_hitch", 0) != 0; }
+	return v;
+}
+static uint64_t cri_counts[2][MAX_COUNTS], cri_prev[2][MAX_COUNTS];
+static uint32_t cri_lr[2][MAX_COUNTS];
+static uint64_t cri_total[2], cri_prev_total[2], cri_report_us;
+static const char *const cri_names[2] = { "CRI Server Manager", "CRI Atom AudioOut" };
+static void cri_census_report(uint64_t now) {
+	const double secs = cri_report_us ? (double)(now - cri_report_us) / 1e6 : 5.0;
+	for (int t = 0; t < 2; t++) {
+		int idx[8]; uint64_t delta[8];
+		int n = cri_census_top(cri_counts[t], cri_prev[t], ncounts, idx, delta, 8);
+		fprintf(stderr, "    cri-census: '%s' %.1fs total %llu/s top:", cri_names[t], secs,
+		        (unsigned long long)((cri_total[t] - cri_prev_total[t]) / (secs > 0 ? secs : 1)));
+		for (int i = 0; i < n; i++)
+			fprintf(stderr, " %s %llu/s lr %#x;", counts[idx[i]].name,
+			        (unsigned long long)(delta[i] / (secs > 0 ? secs : 1)), cri_lr[t][idx[i]] & ~1u);
+		fprintf(stderr, "\n");
+		memcpy(cri_prev[t], cri_counts[t], sizeof cri_prev[t]);
+		cri_prev_total[t] = cri_total[t];
+	}
+	cri_report_us = now;
+}
+static void cri_census_note(int count_idx, uint32_t lr) {
+	if (count_idx < 0) return;
+	static __thread uint32_t cached_tid; static __thread int cached_kind;
+	extern uint32_t kernel_current_tid(void); extern const char *recomp_cur_tname(void);
+	uint32_t tid = kernel_current_tid();
+	if (tid != cached_tid) {
+		cached_tid = tid; cached_kind = -1;
+		const char *tn = recomp_cur_tname();
+		for (int t = 0; t < 2; t++) if (tn && !strcmp(tn, cri_names[t])) cached_kind = t;
+	}
+	if (cached_kind < 0) return;
+	cri_counts[cached_kind][count_idx]++; cri_lr[cached_kind][count_idx] = lr; cri_total[cached_kind]++;
+	if ((cri_total[cached_kind] & 8191) == 0) {
+		extern uint64_t plat_now_us(void);
+		uint64_t now = plat_now_us();
+		if (!cri_report_us) cri_report_us = now;
+		else if (now - cri_report_us >= 5000000) cri_census_report(now);
+	}
+}
 static void summary_threads(void) {
 	fprintf(stderr, "== threads: last import call\n");
 	for (int i = 0; i < n_tls_registry; i++) {
@@ -552,6 +610,7 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
 	}
 	uint32_t target; unsigned fl; int count_idx;
 	HleFn fn = hle_resolve(addr, name, &target, &fl, &count_idx);
+	if (cri_census_on()) cri_census_note(count_idx, c->r[14]);   /* CRI audit, diag only */
 	if (fl & RF_LONGJMP) recomp_longjmp(c);   /* (returns only to fall back) */
 	if (fl & RF_SETJMP) { static int warned; if (!warned++) fprintf(stderr, "setjmp called through a pointer (lr %#x): a longjmp to it can't unwind\n", c->r[14]); }
 	if (target) {   /* a loaded module's export: its recompiled code */
@@ -749,14 +808,24 @@ static int nmodule_starts;
  * its segments cover go to the caller instead of the start-up list */
 static int load_image_ex(const char *path, int ondemand, uint32_t *start, uint32_t *stop, uint32_t *lo, uint32_t *hi) {
 	FILE *f = fopen(path, "rb");
-	if (!f) { perror(path); if (ondemand) return -1; exit(1); }
+	if (!f) { const int e = errno; perror(path);
+		char extra[256]; snprintf(extra, sizeof extra, "ondemand=%d errno=%d why=open-failed", ondemand, e);
+		fulllog_miss("module-image", path, "host", extra);
+		if (ondemand) return -1; exit(1); }
 	char magic[4]; uint32_t n;
-	if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "VRIM", 4) || fread(&n, 4, 1, f) != 1) { fprintf(stderr, "%s: not an image\n", path); if (ondemand) { fclose(f); return -1; } exit(1); }
+	if (fread(magic, 1, 4, f) != 4 || memcmp(magic, "VRIM", 4) || fread(&n, 4, 1, f) != 1) { fprintf(stderr, "%s: not an image\n", path);
+		fulllog_miss("module-image", path, "host", "why=not-an-image");
+		if (ondemand) { fclose(f); return -1; } exit(1); }
 	uint32_t l = 0xffffffffu, h_ = 0;
 	for (uint32_t i = 0; i < n; i++) {
 		uint32_t h[3];
-		if (fread(h, 4, 3, f) != 3) { fprintf(stderr, "%s: truncated\n", path); if (ondemand) { fclose(f); return -1; } exit(1); }
-		if (h[2] && fread(G(h[0]), 1, h[1], f) != h[1]) { fprintf(stderr, "%s: truncated\n", path); if (ondemand) { fclose(f); return -1; } exit(1); }
+		if (fread(h, 4, 3, f) != 3) { fprintf(stderr, "%s: truncated\n", path);
+			fulllog_miss("module-image", path, "host", "why=truncated-segment-header");
+			if (ondemand) { fclose(f); return -1; } exit(1); }
+		if (h[2] && fread(G(h[0]), 1, h[1], f) != h[1]) { fprintf(stderr, "%s: truncated\n", path);
+			char extra[256]; snprintf(extra, sizeof extra, "seg=%#x size=%#x why=truncated-segment", h[0], h[1]);
+			fulllog_miss("module-image", path, "host", extra);
+			if (ondemand) { fclose(f); return -1; } exit(1); }
 		if (!h[2] && ondemand) memset(G(h[0]), 0, h[1]);   /* (a reload starts from a zeroed .bss again) */
 		fprintf(stderr, "loaded %#010x %#9x%s\n", h[0], h[1], h[2] ? "" : " (zero)");
 		if (nseg < MAX_SEGS) {
@@ -819,6 +888,10 @@ static int load_image_ex(const char *path, int ondemand, uint32_t *start, uint32
 		} else break;
 	}
 	fclose(f);
+	{ char extra[512], q[700]; struct stat st;
+	  snprintf(extra, sizeof extra, "host=\"%s\" segments=%u range=%#x-%#x start=%#x stop=%#x ondemand=%d",
+	           fulllog_hostq(path, q, sizeof q), n, l, h_, start ? *start : 0, stop ? *stop : 0, ondemand);
+	  fulllog_serve("module-image", path, "host", stat(path, &st) ? 0 : (uint64_t)st.st_size, 0, extra); }
 	return 0;
 }
 static void load_image(const char *path) { load_image_ex(path, 0, 0, 0, 0, 0); }
@@ -1065,12 +1138,17 @@ static void *game(void *arg) {
 	for (int i = 0; i < nmodule_starts; i++) {   /* the modules first, each on a thread of its own, as the loader does */
 		extern uint32_t kernel_run_thread(const char *name, uint32_t entry);
 		fprintf(stderr, "module %#x start\n", module_starts[i]);
-		fprintf(stderr, "module start returned %#x\n", kernel_run_thread("module_start", module_starts[i]));
+		fulllog_line("module", "module-start index=%d entry=%#x", i, module_starts[i]);
+		const uint32_t mret = kernel_run_thread("module_start", module_starts[i]);
+		fprintf(stderr, "module start returned %#x\n", mret);
+		fulllog_line("module", "module-start-returned index=%d entry=%#x result=%#x", i, module_starts[i], mret);
 	}
 	startup_milestone("module-start-selesai-game-entry");
 	fprintf(stderr, "module_start %#x\n", game_entry);
+	fulllog_line("module", "game-entry entry=%#x", game_entry);
 	guest_lookup(game_entry & ~1u)(&c);
 	fprintf(stderr, "module_start returned %#x\n", c.r[0]);
+	fulllog_line("module", "game-entry-returned entry=%#x result=%#x", game_entry, c.r[0]);
 	summary("module_start returned");
 	exit(0);
 }
@@ -1080,12 +1158,16 @@ static void *game(void *arg) {
 static void on_crash(const char *what, void *addr) {   /* (platform.h: the default action follows) */
 	fprintf(stderr, "\n== crash: %s at host address %p (guest %#llx)\n", what, addr,
 	        (unsigned long long)((uint8_t *)addr - recomp_mem));
+	fulllog_line("exit", "crash what=\"%s\" guest=%#llx", what,
+	             (unsigned long long)((uint8_t *)addr - recomp_mem));
+	fulllog_close("crash");
 	plat_backtrace(stderr);
 	summary_threads();
 }
 static void on_signal(int sig) {   /* a run stopped from outside still reports where it was */
-	(void)sig;
 	summary("interrupted");
+	fulllog_line("exit", "signal sig=%d", sig);
+	fulllog_close("signal");
 	gaps_report();
 	prof_report();
 	_exit(130);
@@ -1113,6 +1195,49 @@ static void builtin_env(void) {
 	if (n) fprintf(stderr, "    the game's built-in settings applied: %d (its pack's RUN_ENV; RECOMP_NO_RUN_ENV=1 skips them)\n", n);
 #endif
 }
+/* vc241 PGO record build only (-DRECOMP_PGO_RECORD=1 + -fprofile-generate
+ * via RECOMP_CFLAGS): write the LLVM profile counters to
+ * pgo-vc241.profraw in the data folder (cwd after android_start) every
+ * 15 s and at exit, so Kirim log can bundle it even if the process is
+ * killed from the launcher instead of exiting cleanly. The counters
+ * themselves are the instrumentation; this thread only flushes them.
+ * Weak refs: a build without the profile runtime logs once and the
+ * game runs exactly as before. Normal builds compile this out. */
+#ifdef RECOMP_PGO_RECORD
+extern int __llvm_profile_write_file(void) __attribute__((weak));
+extern void __llvm_profile_set_filename(const char *) __attribute__((weak));
+static void pgo_write_once(const char *why) {
+	if (!__llvm_profile_write_file) {
+		fprintf(stderr, "pgo: profile runtime absent, no profraw (%s)\n", why);
+		return;
+	}
+	int rc = __llvm_profile_write_file();
+	struct stat st;
+	long long bytes = stat("pgo-vc241.profraw", &st) == 0 ? (long long)st.st_size : -1;
+	fprintf(stderr, "pgo: profile path=pgo-vc241.profraw bytes=%lld write=%s rc=%d (%s)\n",
+	        bytes, rc == 0 && bytes > 0 ? "ok" : "FAIL", rc, why);
+	fflush(stderr);
+}
+static void *pgo_thread(void *arg) {
+	(void)arg;
+	for (;;) {
+		sleep(15);
+		pgo_write_once("periodic");
+	}
+	return 0;
+}
+static void pgo_write_exit(void) { pgo_write_once("exit"); }
+static void pgo_record_start(void) {
+	if (__llvm_profile_set_filename) __llvm_profile_set_filename("pgo-vc241.profraw");
+	fprintf(stderr, "pgo: record build, profraw=pgo-vc241.profraw write every 15s + exit\n");
+	atexit(pgo_write_exit);
+	pthread_t th;
+	if (pthread_create(&th, 0, pgo_thread, 0) == 0) pthread_detach(th);
+	else fprintf(stderr, "pgo: writer thread failed, exit write only\n");
+}
+#else
+static void pgo_record_start(void) { }
+#endif
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>   /* (main becomes SDL_main, the function SDL's Java side starts in libmain.so) */
 #include <SDL3/SDL_hints.h>
@@ -1139,7 +1264,7 @@ static void android_start(void) {
 	 * v95: importer95 vc97, present margin 0us (v94 flicker/dropped), grid OFF.
 	 * v96: importer96 vc98, margin 0 regressed on phone (dropped 12,2%) so back
 	 * to -1000us, grid OFF; issue_draws invariant hoist + merge evidence gated. */
-		fprintf(stderr, "    build: importer188 vc190 ai-target-absolut-rescale-setaidata sp-pemain-saja-param-aidata pool-empat-jalur-alloc-575a8-575e6-5762c-5764c-free-5766c-saja ruled-off-tidak-klasifikasi-body-marked dressing-part-log freebattle-nirkabel-saja-shortcut-launcher-dihapus-tanpa-skip-preload-cover mods-hierarki-umum-karakter-kostum-lainnya dressing-placeholder-skip-size0-v180 pool-redirect-mutex-zero-r0 save-loadable-savedata-wajib-system-tersingkir title-vtable-813f7978 shortcut-continue-pulse-cross-cover-frame1-savepicker-slot homura-misi1-direct miyabi-dressing-placeholder-guard delta-runtime-patch-kaos-satu-kecil-breakoff-kecil launcher-freebattle-panel-avatar-cover-opak-boot-continue-retry-verify-load-newest-input-shield-manual-lanjut-scene12-apply-counter-once-direct-battle kirim-log-ya-tidak shortcut-auto-advance-title-continue-load-newest-token-rearm pool-node-4096-redirect-guest-malloc4032-free3 launcher-freebattle-below-main-shortcut-oneshot save-latest-no-restore-costume acttalk-init-skip-session-dialog-tengah part-relocate-guest-malloc-registry-pool-free-intercept think-fn810dbf64-brain-gate setaidata-brain-vt-log part-relocate-fn810f1328-pool2-leak-overlap setaidata-brain-identity-difficulty-row-log brain-identity-gate-wait-engage startup-overlay-init-deferred-guest-thread freebattle-panel-snapshot-apply-once-mulai-dedupe fingerprint-005-excluded-topdir-namehash rebuild-deferred-session snapshot-serve-gate off-direct-pending-final intent-snapshot part-overlap-diagnostic startup-submilestone camera-global-clear-mulai-setter-log brain-near-miss-log startup-timing-milestone-logonly dbgalloc-table-8192-parts-gen2 freebattle-panel-unique-ids-normal practice-ai-brain-only-level49 part-guard-accessor-size-desc-heap-guest-registry-begin-publish-descriptor-claim-reset-abort-leak java-sayuri-bounds asset-base-obj-field-effect-exclusion-00update part-guard-fn810f1622 freebattle-exit-pauseabort-nirkabel-asli-tanpa-panel sayuri-pl27-roster-eksperimen rollback-v157-basis patch-table-base-binary-placement-exclusion-00update freebattle-avatar-chr-icon-runtime patch-action452-idui-arcade-base-exclusion-00update levelmax-both-beats-practice-level wpn12-anti-truncate-slot-max-original patch-as-overlay-base-slots-only patch-filename-chunk-never-wholefile patch-only-unavailable sound-all-base-exclusion-00update size0-refused update-kurumi-auto-off-once pfs-decrypt-import-kept driver-compat-nonconformant-sdl-accept malisx2-panvk-turnip-system per-gpu-recommendation fallback-driver-gpu-name baseline-perf-revert-texture512-ramguard6gb pintar-1x-honest-bounds-skip-counter tex-evict-sort-exit-freeze-counter scene-transition-gap-log practice-brain-gate-fn810e6726-diam-skip-wait-engage-scale freebattle-exit-dojo-skip-result-exp freebattle-leaf3-triggers-kept-boss-spawn freebattle-dojo-update-return3-menu-delete freebattle-selected-panel-prep freebattle-flow-skip-dialogue freebattle-session-only-fullmax-mob-placement freebattle-setdata-type1-arcade-homura1-not-network-type4 freebattle-ui-touch-scroll freebattle-ui-prepare-path-homura1-placement-pl05-skip-dialog start-counter-init-first-press panel-only-wireless-mode1-not-boot-criware freebattle-own-ui-not-settings setdata-arcade-base-104-type1 stage-dropdown-touch-scroll stage-names-hanzo-sensoji spawn-ground-variant-bg23-26 freebattle-mission-setdata-ram no-cast-param-force no-stage-bg10-overlay freebattle-spawn-y-stage wireless-cpu-own-mode-direct-battle driver-malisx2 stage-names-id no-log-export-open settings-collapsible-groups freebattle-zako-descriptor-skip freebattle-libmain-path-fix freebattle-fullmax-hook-inserted freebattle-leaf1-empty-size96 freebattle-dup-folder-cleanup freebattle-1vs1-no-mob freebattle-fullmax-descriptor mod-live-reload-rescan freebattle-player-spawn-descriptor freebattle-grid-popstyle-fix stale-freebattle-cleanup freebattle-collapsible-mods-global-priority no-builtin-transform-frantic-patch plain-overlay-mod-only keep-useful-post-v122 freebattle-level-stat-max practice-ai credit-naliyul backup-save-slotn-dialog-once freebattle-hpsp-toggle dlc-case-layer addon-summary cheat-registry-cast-init freebattle-grid-savestate-bypass-homura-fullmax freebattle-wireless-ingame cheat-hp-sp-guard-fix mods-by-character macro-step-delay-frantic-aerial mods-live-toggle body-normal-transform dressing-auto-costume-weapon context-overlay-dressing free-battle sakura-ui chunk-virtual-append addon-zip-import chunk-entry-overlay mods-zip-loader sub3d-stride-fix-active sub3d-075-05-lowest ui-scene-scale dynamic-v115-limited-gpucpu movable-start-little dynamic-4big-separate slider-medallion-only dynamic-hot45-evict-top-log effects-reduced-halves-all fx-reject-counters settings-checkbox-hashfix builtin-cheats-hp-sp-zeni effects-reduced-off shadow-half-off dynamic-full-2big audio-nice-16 cheats-psv-import settings-polish transparent-backdrop plate-9slice launcher-v108-style no-logo smart-sliders text-title ui-plates analog-follow-landing settings-skin-simplified layout-editor analog-follow mobile-default-screenshot tombol-mobile shader-prewarm-cap dynamic-thread camera-fullscreen diag-hitch frantic-r-triangle mapped-default-bigcore cubeb-latency ring-dedup-off audio-stabil-thread mapped-cache-setting lean2 %s vpck-pack %s present-min-interval %s post-fast-setting %s setup-memo %s fxaa-fetch %s cas-dontcare %s cas-quad %s shadow-ident %s shadow-ident-odd %s fetch-dontcare %s tex-trim %s present-margin %s present-grid %s bind-memo %s native45-pace %s frame-rates %s\n",
+		fprintf(stderr, "    build: importer196-test vc245+daleman-gate-yoruichi-saja+native90-vblank-grid90+fb-end-flag80000-sejak-mulai+pgo-use+adpf-logroute+adpf-producer+bsymbolic+timer-perflog-fix+freebattle-gen2-part-visibility-guard-subobjek-mati+popup-koneksi-adhoc-connected-pane3+toggle-ryofu-yoruichi-mandiri-ninja30-default-yoruichi+fix-semua-ui-exit-pane3-registry6520-fx-kedip+fix-ui-hasil-freebattle-intercept-scene-manager-sinkron-next15ke12-sebelum-scene15-analog-mobile-abu150-sama-tombol justguard-sendiri-emas-keluarga18-stblow-stslash01-diag-hijau-non206 filter-hit-guard-attacker-hitbox2500ms-mode1-owner-saja-skip-percue animasi-akhir-mode6-flag80000-musuhko-sub2clearcutin-sub6pose-sub8tahan180-fallback600-clearfreeze10ad-flagclear-end diag-mode6-break-gauge-logsaja mesin-fix-header-dest-state7-state8-setdata-sebelum-leave-guest-next11-sendiri fbend-parent4-tunggu-gate-cleanup-tanpa-next12 trigger-per-signature-state caller-efek-r6-nol-tanpa-rotasi-model gate-yoruichi-clear-toggle-off-filter-bukti-cue-registry mode6-pstate4-saja-cleanup-guest-tanpa-next12-host header-diag-log-saja-flag-tujuan-activepane-globalB exit-pane3-wireless-return8f4c-enforce-current11-saja-complete-dojo-update-fallback180 filter-registry-entry6520-path-fx00 fx-blocked-untag-light-segment-whole-nothin fx-no-parity-thin-whole-fallback kedip-diag60 caller-efek-stock-original-prescan-grow-hanya-diatas128 loader-log-semua-reload-stock-free-heap-validasi-kepemilikan effect-loader-grow128-ke512-heap-caller-state2-registry-object58-unload-free hapus-tambalan-ui-white-vc215-vc224 leave-dojo-guest-utuh-fn8117eda0-sekali-generasi-globalB-null-next11-langsung nol-delay-watchdog-latch-quad-cleanup-manual-drawblock-sceneclear mode6-fbend-exit60-uitree-guard update-absent-dlc-patch-tidak-dibaca-base-only yoruichi-orange-filter-206cue-ryofu-saja fbend-sub-inline-parent28-capture-diag pending-exit-restore-sesudah-mendarat12 ui-registry-guard-obj-basi fulllog-file-diminta-dimuat-miss-kirimlog save-restore-setting-tanpa-mod mod-drag-inplace-tanpa-forceclose fps90-120-pace-target-refresh-reapply fbend-unknown-sesudah-alive-parent-akhir-450frame-white-fresh-tanpa-mod-dlc break-fbend-trigger-guest-hp-asli5f8-bukan-pakaian-a34 nk-setter-spawn-normal-daidoji-rin ui-alpha-guard-bnull exit-tanpa-sinyal-sintetis-panel-nirkabel-manual-saja mulai-tahan-state6 kagura-naraku-form0-pra-uniform-spawn-state0 fps-mentok60-90-120-dihapus kagura-naraku-f0-kosong-uniform27-28-transien-f1-pasca-utuh nk-portrait-mod-mismatch-face33-34-skip refresh-vote-90-120-preferredmode-framerate ui-nirkabel-tidak-kebawa mob-player-clothes-stride56-fullkey-containment mob-alpha-over-floor-persen adpf-native-gate-log texture-budget-default256 shader-semua-pertama-kali-card-sampai-predicted-selesai mob-res-slider10-100 fps90-120-experimental adpf-auto-on-android12-toggle-off ui-half-excluded-hud-depthalways nk-ui-mod-internal-face33-34 adpf-v2-perframe-late-wall gamemode-category-no-oem-downscale claude-2big-dynamic-ke-normal busy-off-bawah4big yoruichi-frantic-gate-khusus-mod audio-default-sdl-low-latency-fresh duty0-2big-freq-maks rebalance-pin-off-bigset-kept displayqueue-bigset-2big helper-little-2big census2big-unregistered bind-memo-serial-tanpa-scene-begin hud-bounds-rawkey-fetch-saat-miss tex-index-4way chain-instr-acqsplit-drainstats daleman-bawah-ra-aware-builder-style120-239 panel-karakter-refresh-append-ui-redraw bede-ayame-naraku-kagura-dua-set-pra-pasca-transformasi equip868-sentinel-default-semua-dlc-transien-fb-nk-sync-wedding-utuh nk-signature-normal-uniform27-28-transien-guard-partloader-owned442-443-582-584-kustom-utuh-spawn-uniform-tenshin-frantic naraku-kagura-enemy-cap44-airow49-hp0 nk-hair-template-hr85-86-snapshot7-guard-partloader roster-grid-nav-log-aktivasi-pasti roster-grid-flags-unlock29-34-scroll-ayane-kagura plbodyscl-pl33-pl34-sintesis-35record weaponinfo-pl33-pl34 voice-daidoji-rin-awb-patch rin-kurukuru-finite-2207 naraku-ironball-finite-650 mod-overlay-roster-ryofu-yoruichi-naraku-kagura-tidak-batal label-siap-dinamis-ready-mask rin-mod-off-dummy-uniform26-tidak-batal daidoji-pl25-20of20-uniform25-ninja25 kanu-pl32-18of18-ninja31 naraku-pl33-kagura-pl34-22of22-freecos90-93-hr85-86 roster-dressing-9karakter-dlc-guard-00-aksesoris-saveoff sonsaku-pl30-18of18-ninja29 ayane-pl29-18of18-ninja28 rin-pl26-20of20-uniform26-ninja26-tenshin-frantic-data chunk30-remap-guest-shift ayame-equip-6-6-ke-124-124-sesi-freebattle-restore ayame-state-log ayame-ninja27-replace-tenshin-frantic ryofu-ninja30-replace-descriptor ayame-mirror-descriptor-player-distinct ryofu-param1-alias-id6358-hp1500 voice-ayame-ryofu-awb-sempit avatar-ryofu-chr-icon-patch ryofu-pl31-18of18-anim397-roster-siap ayame-pl28-20of20-anim397-roster-siap ce0002-4of4-flag6571-6572-placement250-251 setting-rapih-nama-final-cache-mapped-filter-layar-full-smart dlc-present-sebelum-loop-bin-tanpa-tunggu-peta-baju-aksesoris sub3d-horplus-widen-guard-vbug mob-merged-outline-overlap-stream-splitmix4way census-agregasi-accounted cthread-big-2big fiber-deploy-load-adv-big hud-bounds-earlyexit-4way frame-chain-nice bywork32-perkind-diag objev-lockfree perf-stagger-2big rebalance25 census-label-fiber antrean-main-bigcore-queue-census mob-rendah-fix-slider-persen tulisan-tombol-off-kecuali-select-start cache-objek-perthread memo-shader-lookup clock-bucket-audio-pacing census-cri-descriptor uniform-tail-lazy panel-editor-geser-rapih record-stats-launch-fix label-nomor-menu-dihapus tombol-onoff-per-tombol-analog-dpad gambar-tombol-50persen analog-lama dpad-salib-baru diag-record-stats dlc-remap guard-lock-dpad-abu150 limit-default-hilang driver-menu-utama dlc-available-owned-48flag-freecos14-hr10 botak-cat-arena-lender-fail-deploy-index67-rambut prioritas-global-fix-settag-holder setting-flat-gambar-warna-senran-merah-emas breakoff-hanzo2-uniform01-bloomers994-10-ninja01-skip-miyabi-winner-aware dlc-stagec-diag-master-table botak-log-dressing-part ui-simpel-bantuan-hapus-bahasa-game-ambilframe-ketuktab-tutorial-hapus-deskripsi-ringkas mods-dragdrop-prioritas slot-max-semua-kandidat breakoff-first-on-974-30-skip01-dlc-retag dlc-stagec-flag-freecos70-79-94-98-hr85-94 botak-playable-acc-assetbase-patchoff-identik perf46-duty-halus-big4-maks8-ramp-stagger-anti-kedip-gpu mode-performa-default-on-auto-bigcores duty-lantai20-mid10-tinggi5 guard-panas-baterai-pause mob-low-default-off-lowest-on outline-zako-en00-geometri-body-saja karakter-utama-boss-tidak-disentuh breakoff-skip-01-miyabi-ikaruga-bawaan-tidak-ditimpa dlc-stageb-cosinfo-accoffset-jpcat-sintesis-evd-alias-cfr-cuw-xhr-abo-aex miyabi-botak-v1015-belum-terpasang-log-v1014 resolusi-utama-05-075-quarter horplus-satu-setting launcher-logo-port-native-pcse00787 ui-rapih draw-merge-kontigu-gated exit-menu-asli-tanpa-panel-autoopen dlc-stagea-toggle-default-off-freecos-swimbura-canbadge-hr85-94-cat-pair-killswitch modscan-versi-hash dressing-part-enter-serve-hash-c1c2 ai-target-absolut-rescale-setaidata sp-pemain-saja-param-aidata pool-empat-jalur-alloc-575a8-575e6-5762c-5764c-free-5766c-saja ruled-off-tidak-klasifikasi-body-marked dressing-part-log freebattle-nirkabel-saja-shortcut-launcher-dihapus-tanpa-skip-preload-cover mods-hierarki-umum-karakter-kostum-lainnya dressing-placeholder-skip-size0-v180 pool-redirect-mutex-zero-r0 save-loadable-savedata-wajib-system-tersingkir title-vtable-813f7978 shortcut-continue-pulse-cross-cover-frame1-savepicker-slot homura-misi1-direct miyabi-dressing-placeholder-guard delta-runtime-patch-kaos-satu-kecil-breakoff-kecil launcher-freebattle-panel-avatar-cover-opak-boot-continue-retry-verify-load-newest-input-shield-manual-lanjut-scene12-apply-counter-once-direct-battle kirim-log-ya-tidak shortcut-auto-advance-title-continue-load-newest-token-rearm pool-node-4096-redirect-guest-malloc4032-free3 launcher-freebattle-below-main-shortcut-oneshot save-latest-no-restore-costume acttalk-init-skip-session-dialog-tengah part-relocate-guest-malloc-registry-pool-free-intercept think-fn810dbf64-brain-gate setaidata-brain-vt-log part-relocate-fn810f1328-pool2-leak-overlap setaidata-brain-identity-difficulty-row-log brain-identity-gate-wait-engage startup-overlay-init-deferred-guest-thread freebattle-panel-snapshot-apply-once-mulai-dedupe fingerprint-005-excluded-topdir-namehash rebuild-deferred-session snapshot-serve-gate off-direct-pending-final intent-snapshot part-overlap-diagnostic startup-submilestone camera-global-clear-mulai-setter-log brain-near-miss-log startup-timing-milestone-logonly dbgalloc-table-8192-parts-gen2 freebattle-panel-unique-ids-normal practice-ai-brain-only-level49 part-guard-accessor-size-desc-heap-guest-registry-begin-publish-descriptor-claim-reset-abort-leak java-sayuri-bounds asset-base-obj-field-effect-exclusion-00update part-guard-fn810f1622 freebattle-exit-pauseabort-nirkabel-asli-tanpa-panel sayuri-pl27-roster-eksperimen rollback-v157-basis patch-table-base-binary-placement-exclusion-00update freebattle-avatar-chr-icon-runtime patch-action452-idui-arcade-base-exclusion-00update levelmax-both-beats-practice-level wpn12-anti-truncate-slot-max-original patch-as-overlay-base-slots-only patch-filename-chunk-never-wholefile patch-only-unavailable sound-all-base-exclusion-00update size0-refused update-kurumi-auto-off-once pfs-decrypt-import-kept driver-compat-nonconformant-sdl-accept malisx2-panvk-turnip-system per-gpu-recommendation fallback-driver-gpu-name baseline-perf-revert-texture512-ramguard6gb pintar-1x-honest-bounds-skip-counter tex-evict-sort-exit-freeze-counter scene-transition-gap-log practice-brain-gate-fn810e6726-diam-skip-wait-engage-scale freebattle-exit-dojo-skip-result-exp freebattle-leaf3-triggers-kept-boss-spawn freebattle-dojo-update-return3-menu-delete freebattle-selected-panel-prep freebattle-flow-skip-dialogue freebattle-session-only-fullmax-mob-placement freebattle-setdata-type1-arcade-homura1-not-network-type4 freebattle-ui-touch-scroll freebattle-ui-prepare-path-homura1-placement-pl05-skip-dialog start-counter-init-first-press panel-only-wireless-mode1-not-boot-criware freebattle-own-ui-not-settings setdata-arcade-base-104-type1 stage-dropdown-touch-scroll stage-names-hanzo-sensoji spawn-ground-variant-bg23-26 freebattle-mission-setdata-ram no-cast-param-force no-stage-bg10-overlay freebattle-spawn-y-stage wireless-cpu-own-mode-direct-battle driver-malisx2 stage-names-id no-log-export-open settings-collapsible-groups freebattle-zako-descriptor-skip freebattle-libmain-path-fix freebattle-fullmax-hook-inserted freebattle-leaf1-empty-size96 freebattle-dup-folder-cleanup freebattle-1vs1-no-mob freebattle-fullmax-descriptor mod-live-reload-rescan freebattle-player-spawn-descriptor freebattle-grid-popstyle-fix stale-freebattle-cleanup freebattle-collapsible-mods-global-priority no-builtin-transform-frantic-patch plain-overlay-mod-only keep-useful-post-v122 freebattle-level-stat-max practice-ai credit-naliyul backup-save-slotn-dialog-once freebattle-hpsp-toggle dlc-case-layer addon-summary cheat-registry-cast-init freebattle-grid-savestate-bypass-homura-fullmax freebattle-wireless-ingame cheat-hp-sp-guard-fix mods-by-character macro-step-delay-frantic-aerial mods-live-toggle body-normal-transform dressing-auto-costume-weapon context-overlay-dressing free-battle sakura-ui chunk-virtual-append addon-zip-import chunk-entry-overlay mods-zip-loader sub3d-stride-fix-active sub3d-075-05-lowest ui-scene-scale dynamic-v115-limited-gpucpu movable-start-little dynamic-4big-separate slider-medallion-only dynamic-hot45-evict-top-log effects-reduced-halves-all fx-reject-counters settings-checkbox-hashfix builtin-cheats-hp-sp-zeni effects-reduced-off shadow-half-off dynamic-full-2big audio-nice-16 cheats-psv-import settings-polish transparent-backdrop plate-9slice launcher-v108-style no-logo smart-sliders text-title ui-plates analog-follow-landing settings-skin-simplified layout-editor analog-follow mobile-default-screenshot tombol-mobile shader-prewarm-cap dynamic-thread camera-fullscreen diag-hitch frantic-r-triangle mapped-default-bigcore cubeb-latency ring-dedup-off audio-stabil-thread mapped-cache-setting lean2 %s vpck-pack %s present-min-interval %s post-fast-setting %s setup-memo %s fxaa-fetch %s cas-dontcare %s cas-quad %s shadow-ident %s shadow-ident-odd %s fetch-dontcare %s tex-trim %s present-margin %s present-grid %s bind-memo %s native45-pace %s frame-rates %s\n",
 		        getenv("RECOMP_CPU_LEAN2") ?: "-", getenv("RECOMP_VPCK_F16U8_PACK") ?: "-",
 		        getenv("RECOMP_PRESENT_MIN_INTERVAL") ?: "setting", getenv("RECOMP_POST_FAST") ?: "setting",
 		        getenv("RECOMP_CPU_SETUP_MEMO") ?: "-", getenv("RECOMP_FXAA_TEXELFETCH") ?: "-",
@@ -1153,13 +1278,45 @@ static void android_start(void) {
 	SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
 }
 #endif
+/* fulllog startup: cwd + argv + the RECOMP_/NATIV_ environment (values truncated,
+ * anything that smells like a credential named but never valued). Called after
+ * android_start's chdir and builtin_env, so cwd/env are the game's real ones. */
+extern char **environ;
+static void fulllog_startup(int argc, char **argv) {
+	fulllog_init();
+	if (!fulllog_enabled()) return;
+	char cwd[1024] = "", q1[900], q2[900];
+	if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "?");
+	fulllog_line("boot", "start cwd=\"%s\" argc=%d image=\"%s\" entry=%s",
+	             fulllog_hostq(cwd, q1, sizeof q1), argc,
+	             argc > 1 ? fulllog_hostq(argv[1], q2, sizeof q2) : "", argc > 2 ? argv[2] : "-");
+	static const char *const secret[] = {"KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CRED",
+	                                     "PRIVATE", "SESSION", "COOKIE", "ACCOUNT", "PSID", "SIGN", 0};
+	for (char **e = environ; e && *e; e++) {
+		const char *eq = strchr(*e, '=');
+		if (!eq) continue;
+		const size_t kl = (size_t)(eq - *e);
+		if (strncmp(*e, "RECOMP_", 7) && strncmp(*e, "NATIV_", 6)) continue;
+		int hide = 0;
+		for (int i = 0; secret[i] && !hide; i++) {
+			const size_t sl = strlen(secret[i]);
+			for (size_t k = 0; k + sl <= kl; k++)
+				if (!strncasecmp(*e + k, secret[i], sl)) { hide = 1; break; }
+		}
+		char val[600];
+		if (hide) fulllog_line("env", "%.*s=<hidden>", (int)kl, *e);
+		else fulllog_line("env", "%.*s=\"%s\"", (int)kl, *e, fulllog_q(eq + 1, val, sizeof val));
+	}
+}
 int main(int argc, char **argv) {
 	startup_timing_begin();   /* v174 t0 startup, sebelum android_start/addon/settings */
 #ifdef __ANDROID__
 	android_start();
 #endif
+	pgo_record_start();   /* vc241 PGO record build only; no-op otherwise */
 	startup_milestone("main-entry");
 	builtin_env();
+	fulllog_startup(argc, argv);   /* after android chdir + builtin env: fulllog.log lands in the game cwd */
 	atexit(gaps_report);   /* GAPS-01: the GAPS line + table and gaps.json at the end of every run */
 #ifdef __linux__
 	/* RECOMP_DEBUGGABLE=1: let any process attach a debugger (Yama ptrace_scope 1 only allows the
@@ -1171,7 +1328,8 @@ int main(int argc, char **argv) {
 	signal(SIGPIPE, SIG_IGN);   /* (a write to a connection the other end closed is an error to handle, not the end of the game: the online service's own sockets) */
 #endif
 	plat_set_crash_handler(on_crash);
-	if (argc < 3) { fprintf(stderr, "usage: %s <image.img> <module_start hex> [max import calls]\n", argv[0]); return 1; }
+	if (argc < 3) { fprintf(stderr, "usage: %s <image.img> <module_start hex> [max import calls]\n", argv[0]);
+		fulllog_line("exit", "main-return code=1 why=usage"); return 1; }
 	/* v131: what addon/update state this run starts with (update layer present/on/off,
 	 * DLC folder names on/off/other, Chunk files) -- the v128 log could only infer it
 	 * from 1220 "not installed" polls while the launcher listed hundreds of DLC. */
@@ -1201,6 +1359,7 @@ int main(int argc, char **argv) {
 		if (path[0]) settings_load_shared(path);
 	}
 	startup_milestone("settings-bersama-selesai");
+	{ extern void perf_mode_start(void); perf_mode_start(); }   /* v193 Mode performa (Gintama 4.6): sesudah settings terbaca, sebelum guest jalan */
 	if (argc > 3) budget = strtoull(argv[3], 0, 0);
 	for (int i = 4; i < argc; i++) {   /* (RECOMPLAUNCHER-01 L4) the game's own flags, after its three: vitarecomp run <title> -- <flags>, nativ --play <title> --fullscreen */
 		extern int window_fullscreen_flag;
@@ -1213,7 +1372,8 @@ int main(int argc, char **argv) {
 	startup_milestone("guest-reserve-mulai");
 	recomp_mem = plat_reserve(1ull << 32);
 	startup_milestone("guest-reserve-selesai");
-	if (!recomp_mem) { fprintf(stderr, "can't reserve the 4 GiB guest address space\n"); return 1; }
+	if (!recomp_mem) { fprintf(stderr, "can't reserve the 4 GiB guest address space\n");
+		fulllog_line("exit", "main-return code=1 why=guest-reserve-failed"); return 1; }
 	load_image(argv[1]);
 	startup_milestone("image-game-selesai");
 	if (getenv("RECOMP_MODULES")) {   /* "a.img,b.img": modules loaded with the program */
@@ -1223,8 +1383,10 @@ int main(int argc, char **argv) {
 	startup_milestone("image-module-selesai");
 	{ extern void recomp_watch_fixed_arm(void); recomp_watch_fixed_arm(); }   /* RECOMP_WATCH_FIXED=<addr>,<len> (kernel.c) */
 	game_entry = strtoul(argv[2], 0, 16);
-	if (!guest_lookup(game_entry & ~1u)) { fprintf(stderr, "%#x is not a recompiled function\n", game_entry); return 1; }
+	if (!guest_lookup(game_entry & ~1u)) { fprintf(stderr, "%#x is not a recompiled function\n", game_entry);
+		fulllog_line("exit", "main-return code=1 why=entry-not-recompiled entry=%#x", game_entry); return 1; }
 	startup_milestone("image-module-selesai-window-run");
 	window_run(game, 0);   /* window.c: on its own thread with a window, or right here headless */
+	fulllog_line("exit", "main-return code=0");
 	return 0;
 }

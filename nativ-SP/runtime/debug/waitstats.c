@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "queue_census.h"
+#include "perf_duty.h"   /* vc215: 2-big duty stops when freq already maxed */
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__APPLE__)
@@ -85,6 +87,18 @@ void waitstats_wait(uint64_t t0, uint64_t woken_at) {   /* a kernel wait that be
 	ADD(waits, 1); ADD(wait_ns, counted(m, t0, now));
 	if (woken_at) { const uint64_t l = now > woken_at ? now - woken_at : 0; ADD(lat_n, 1); ADD(lat_ns, l); if (l > m->lat_max) m->lat_max = l; }
 }
+static QueueCensus ws_queue; static pthread_mutex_t ws_queue_m = PTHREAD_MUTEX_INITIALIZER;
+void waitstats_queue_edge(const char *waiter,const char *producer,uint32_t producer_tid,int kind,const char *object,
+                          uint32_t uid,uint32_t work,uint32_t bits,uint32_t mode,int need,uint64_t blocked_ns){
+    if(!waitstats_on()||!blocked_ns) return;
+    pthread_mutex_lock(&ws_queue_m);
+    queue_census_add(&ws_queue,waiter,producer,producer_tid,kind,object,uid,work,bits,mode,need,blocked_ns);
+    pthread_mutex_unlock(&ws_queue_m);
+}
+static const char *ws_kind_name(int k){
+    static const char *n[]={"?","sema","mutex","lwmutex","lwcond","evf","kcond","sevent","rwlock","msgpipe","callback","timer"};
+    return k>=0&&k<12?n[k]:"?";
+}
 void waitstats_sleep(uint64_t t0) { WsThread *m = me(); if (!m) return; ADD(sleeps, 1); ADD(sleep_ns, counted(m, t0, waitstats_now())); }
 void waitstats_held(uint64_t t0) { WsThread *m = me(); if (!m) return; const uint64_t d = waitstats_now() - t0; ADD(holds, 1); ADD(hold_ns, d); if (d > m->hold_max) m->hold_max = d; }   /* (gfx_dispatch.c: a hold of the renderer's lock ends) */
 void waitstats_lock(uint64_t t0) { WsThread *m = me(); if (!m) return; ADD(locks, 1); ADD(lock_ns, counted(m, t0, waitstats_now())); }
@@ -115,5 +129,303 @@ void waitstats_present(void) {   /* display.c, each present: the report every ws
 	}
 	for (int i = 0; i < ws_n; i++) { WsThread *t = ws_threads[i]; t->waits = t->wait_ns = t->lat_n = t->lat_ns = t->lat_max = t->sleeps = t->sleep_ns = t->locks = t->lock_ns = t->holds = t->hold_ns = t->hold_max = 0; }
 	pthread_mutex_unlock(&ws_m);
+	/* Queue producer census: who actually released the longest waits.
+	 * Diagnostic only; production (diag off) never records an edge. */
+	pthread_mutex_lock(&ws_queue_m);
+	{ int idx[12]; int nq = queue_census_top(&ws_queue, idx, 12);
+	  if (nq) fprintf(stderr, "    queue: top waiter <- producer edges (blocked ms/frame):\n");
+	  for (int k = 0; k < nq; k++) { QueueCensusEdge *e = &ws_queue.e[idx[k]];
+		fprintf(stderr, "    queue:   '%s' <- '%s' tid %#x via %s '%s' uid %#x%s work %#x%s bits %#x mode %#x need %d | %.1f waits/fr %.2f ms/fr max %.2f ms\n",
+			e->waiter, e->producer, e->producer_tid, ws_kind_name(e->kind), e->object, e->uid, e->uid_varies ? "*" : "", e->work, e->work_varies ? "*" : "", e->bits, e->mode, e->need,
+			e->count / nf, e->blocked_ns / nf / 1e6, e->max_ns / 1e6); }
+	  { /* vc203 completeness counter: accounted blocked ms/fr over all
+	     * edges vs dropped; uid-keyed census dropped 2,244 edges/300 fr
+	     * and hid ~90 of CpuFunc's 97.97 blocked ms/fr on G85. */
+	    uint64_t acc = 0; int used = 0;
+	    for (int i = 0; i < QC_SLOTS; i++) if (ws_queue.e[i].used) { acc += ws_queue.e[i].blocked_ns; used++; }
+	    fprintf(stderr, "    queue:   census accounted %.2f ms/fr over %d edges, dropped %llu\n",
+	            acc / nf / 1e6, used, (unsigned long long)ws_queue.dropped); }
+	  { extern void kernel_by_work_stats(uint64_t *, uint64_t *); static uint64_t bw_h, bw_m; uint64_t h, mm;
+	    kernel_by_work_stats(&h, &mm);
+	    fprintf(stderr, "    queue:   bywork-cache hits %.1f/fr misses %.1f/fr (RECOMP_BYWORK_CACHE=0 off)\n",
+	            (h - bw_h) / nf, (mm - bw_m) / nf); bw_h = h; bw_m = mm; }
+	  queue_census_reset(&ws_queue); }
+	pthread_mutex_unlock(&ws_queue_m);
 	__atomic_store_n(&ws_start, now, __ATOMIC_RELAXED);
+}
+
+/* ================= Senran v193 Mode performa (dari Gintama 4.2-4.6) =================
+ * Setting freq_test, default OFF, berlaku setelah restart: busy ringan tiap
+ * big core terdeteksi (jumlah thread = jumlah big core; cpu_capacity, lalu
+ * scaling_max_freq, fallback 2 cpu terakhir dilog bukan klaim big) supaya
+ * governor tidak menahan big core di lantai. Prioritas rendah nice +15,
+ * placement thread game TIDAK diubah. Duty adaptif menurut rasio frekuensi
+ * big core (scaling_cur_freq/scaling_max_freq), periode 15 ms:
+ *  - <4 big core (G85/T612): persis tabel Gintama lama 5/10/20%
+ *    (ratio<0.85 lantai 20%, <0.95 mid 10%, lain/tak-terbaca 5%).
+ *  - >=4 big core (perf46, T820): duty HALUS anti GPU mentok/kedip --
+ *    4 thread serempak 20% = beban 80% satu core + burst sinkron tiap
+ *    15 ms mendorong governor/GPU mentok, FPS goyang + GPU kedip-kedip
+ *    (bukti Nelliel T820 di Gintama). Di sini maks 8%/core (total 32%
+ *    satu core): ratio<=0.70 8%, <=0.85 5%, <0.95 3%, lain 2%,
+ *    tak-terbaca 3%; mulai 3%, naik maks +1 poin/detik, turun maks
+ *    -2 poin/detik (bertahap, bukan lonjakan), fase spin tiap core
+ *    digeser periode/jumlah supaya tidak burst bersamaan.
+ * Pengaman: suhu maks >=48C atau baterai >=45C tiga sampel berurutan ->
+ * duty 0 (BERHENTI-panas); >=46C/baterai >=43C -> duty dibatasi
+ * (big4 3%, lain 5%); frame tidak maju >2 detik (pause/background) ->
+ * duty 0. Supervisor 1 Hz di thread sendiri; log perf44/perf46/perf42
+ * tiap perubahan state + tiap 10 detik = bukti engage di Kirim log.
+ * RECOMP_PERF_MODE / RECOMP_FREQ_TEST env menang atas setting (A/B).
+ * Di luar Android default mati kecuali env menyalakan (tes host). */
+#include <errno.h>
+#include <unistd.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sched.h>
+#include <sys/resource.h>
+#endif
+__attribute__((weak)) int settings_int(const char *key, int def) { (void)key; return def; }
+uint64_t display_frames(void);
+
+static int perf_mode_on(void) {
+	const char *e = getenv("RECOMP_PERF_MODE");
+	if (e && *e) return *e != '0';
+	e = getenv("RECOMP_FREQ_TEST");
+	if (e && *e) return *e != '0';
+#ifdef __ANDROID__
+	return settings_int("freq_test", 0) != 0;
+#else
+	return 0;
+#endif
+}
+static int perf_read_long(const char *path, long *out) {
+	FILE *f = fopen(path, "r");
+	if (!f) return 0;
+	long v; int ok = fscanf(f, "%ld", &v) == 1;
+	fclose(f);
+	if (ok) *out = v;
+	return ok;
+}
+#define PERF_MAXCPU 16
+static int perf_ncpu(void) {
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+	if (n < 1) n = 1;
+	if (n > PERF_MAXCPU) n = PERF_MAXCPU;
+	return (int)n;
+}
+static long perf_cpu_freq_khz(int cpu) {
+	char path[128]; long v;
+	snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
+	if (perf_read_long(path, &v)) return v;
+	snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_cur_freq", cpu);
+	if (perf_read_long(path, &v)) return v;
+	return -1;
+}
+static double perf_batt_c = -1;
+static double perf_temp_max(void) {
+	double mx = -1;
+	for (int i = 0; i < 64; i++) {
+		char path[128]; long raw;
+		snprintf(path, sizeof path, "/sys/class/thermal/thermal_zone%d/temp", i);
+		if (!perf_read_long(path, &raw)) continue;
+		double t = raw > 1000 ? raw / 1000.0 : (double)raw;
+		if (t < -20 || t > 150) continue;
+		if (t > mx) mx = t;
+	}
+	{ long raw;
+	  if (perf_read_long("/sys/class/power_supply/battery/temp", &raw)) perf_batt_c = raw / 10.0; }
+	return mx;
+}
+/* Duty permille (100 = 10%). */
+static int perf_duty_permille = 100;
+static int perf_busy_cpus[PERF_MAXCPU], perf_busy_n;
+static int perf46_big4;
+static int perf46_target_permille;
+static uint64_t perf46_ticks, perf46_ramp_steps, perf46_cap_ticks, perf46_duty_sum;
+static int perf46_duty_max;
+static char perf_busy_src[64] = "belum-dideteksi";
+static PerfDuty2Big perf_duty2;       /* vc215: exactly-2-big duty0 state */
+static uint64_t perf_busy_cpu_ns;     /* vc215 atomic: busy threads' own CPU time (2-big only) */
+static int perf_busy_on;              /* atomic */
+static int perf_started;              /* atomic */
+static int perf_big_cpus(int *out, int max) {
+	int ncpu = perf_ncpu(); long val[PERF_MAXCPU], lo, hi;
+	for (int pass = 0; pass < 2; pass++) {
+		lo = -1; hi = -1;
+		for (int i = 0; i < ncpu; i++) {
+			char path[128]; long v = -1;
+			if (pass == 0) {
+				snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+				perf_read_long(path, &v);
+			} else {
+				snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
+				if (!perf_read_long(path, &v)) {
+					snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
+					perf_read_long(path, &v);
+				}
+			}
+			val[i] = v;
+			if (v >= 0) { if (lo < 0 || v < lo) lo = v; if (v > hi) hi = v; }
+		}
+		if (hi > lo && lo >= 0) {
+			int n = 0;
+			for (int i = ncpu - 1; i >= 0 && n < max; i--) if (val[i] > lo) out[n++] = i;
+			if (n > 0) {
+				snprintf(perf_busy_src, sizeof perf_busy_src, "%s",
+				         pass == 0 ? "cpu_capacity" : "scaling_max_freq");
+				return n;
+			}
+		}
+	}
+	int n = 0;
+	for (int i = ncpu - 1; i >= 0 && n < 2 && n < max; i--) out[n++] = i;
+	snprintf(perf_busy_src, sizeof perf_busy_src, "fallback-2cpu-terakhir(big-tidak-terdeteksi)");
+	return n;
+}
+static void *perf_busy_thread(void *arg) {
+	int idx = (int)(intptr_t)arg, cpu = perf_busy_cpus[idx];
+#if defined(__linux__) || defined(__ANDROID__)
+	cpu_set_t set; CPU_ZERO(&set); CPU_SET(cpu, &set);
+	int aff = sched_setaffinity(0, sizeof set, &set);
+	setpriority(PRIO_PROCESS, 0, 15);
+	char nm[16]; snprintf(nm, sizeof nm, "perf193busy%d", cpu);
+	pthread_setname_np(pthread_self(), nm);
+	fprintf(stderr, "    perf44: busy cpu%d affinity %s nice 15 duty adaptif %s periode 15ms%s\n",
+	        cpu, aff == 0 ? "pinned" : "FAILED",
+	        perf46_big4 ? "halus maks 8% bertahap (perf46)" : "5/10/20%",
+	        perf_busy_n > 1 ? " fase digeser" : "");
+#else
+	(void)cpu;
+#endif
+	/* vc203 G85: phase stagger was >=4-big only, so the 2 big cores spun
+	 * their duty bursts simultaneously and idled simultaneously -- the
+	 * governor sees a square wave. Stagger every topology; duty/table
+	 * unchanged. RECOMP_PERF_STAGGER=0 restores simultaneous bursts. */
+	if (idx > 0 && perf_busy_n > 1 && !(getenv("RECOMP_PERF_STAGGER") && getenv("RECOMP_PERF_STAGGER")[0] == '0')) {
+		long phase_ns = (long)(15000000L / perf_busy_n) * idx;
+		struct timespec ts = { 0, phase_ns };
+		nanosleep(&ts, 0);
+	}
+	volatile uint64_t acc = 0;
+	while (__atomic_load_n(&perf_busy_on, __ATOMIC_RELAXED)) {
+		int duty = __atomic_load_n(&perf_duty_permille, __ATOMIC_RELAXED);
+		if (duty <= 0) { struct timespec ts = { 0, 50000000 }; nanosleep(&ts, 0); continue; }
+		uint64_t t0 = waitstats_now(), until = t0 + (uint64_t)duty * 15000ull;
+		/* vc215: measure the busy thread's OWN cpu (2-big only) so the
+		 * log proves how much of the requested duty actually ran vs
+		 * was preempted by the nice -10/-16 frame chain */
+		struct timespec cpu0 = {0, 0};
+		if (perf_busy_n == 2) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
+		while (waitstats_now() < until) { for (int k = 0; k < 256; k++) acc += (uint64_t)k * 2654435761ull; }
+		if (perf_busy_n == 2) {
+			struct timespec cpu1; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu1);
+			uint64_t used = (uint64_t)(cpu1.tv_sec - cpu0.tv_sec) * 1000000000ull
+			              + (uint64_t)(cpu1.tv_nsec - cpu0.tv_nsec);
+			__atomic_add_fetch(&perf_busy_cpu_ns, used, __ATOMIC_RELAXED);
+		}
+		uint64_t t1 = waitstats_now();
+		uint64_t slept = 15000000ull > t1 - t0 ? 15000000ull - (t1 - t0) : 1000000ull;
+		struct timespec ts = { 0, (long)slept };
+		nanosleep(&ts, 0);
+	}
+	(void)acc;
+	return 0;
+}
+static void *perf_supervisor(void *arg) {
+	(void)arg;
+	int freq_test = perf_mode_on();
+	perf_busy_n = perf_big_cpus(perf_busy_cpus, PERF_MAXCPU);
+	perf46_big4 = perf_busy_n >= 4;
+	if (perf46_big4) __atomic_store_n(&perf_duty_permille, 30, __ATOMIC_RELAXED);
+	fprintf(stderr, "    perf46 big4=%d busy_n=%d duty_awal=%d permille tabel=%s ramp=+10/-20 permille/detik stagger=%s\n",
+	        perf46_big4, perf_busy_n, __atomic_load_n(&perf_duty_permille, __ATOMIC_RELAXED),
+	        perf46_big4 ? "ratio<=0.70:80 <=0.85:50 <0.95:30 lain:20 tak-terbaca:30" : "lama 50/100/200 (tidak berubah)",
+	        perf_busy_n > 1 ? "15ms/jumlah-core" : "tidak");
+	fprintf(stderr, "    perf44 busy_cores=[");
+	for (int i = 0; i < perf_busy_n; i++) fprintf(stderr, "%scpu%d", i ? " " : "", perf_busy_cpus[i]);
+	fprintf(stderr, "] count=%d source=%s ncpu=%d freq_test=%d (busy thread = count bila freq_test=1)\n",
+	        perf_busy_n, perf_busy_src, perf_ncpu(), freq_test);
+	/* vc216 (Claude patch): busy threads off below 4 big cores */
+	if (!perf_busy_allowed(freq_test, perf_busy_n,
+	        getenv("RECOMP_PERF_BUSY_2BIG") && getenv("RECOMP_PERF_BUSY_2BIG")[0] == '1')) {
+		if (freq_test) fprintf(stderr, "    perf44 busy OFF: big cores %d < 4 (vc216, RECOMP_PERF_BUSY_2BIG=1 restores)\n", perf_busy_n);
+		return 0;
+	}
+	__atomic_store_n(&perf_busy_on, 1, __ATOMIC_RELAXED);
+	for (int i = 0; i < perf_busy_n; i++) {
+		pthread_t t;
+		if (pthread_create(&t, 0, perf_busy_thread, (void *)(intptr_t)i) == 0) pthread_detach(t);
+	}
+	uint64_t t0 = waitstats_now();
+	int hot = 0, tick = 0, perf_state = -1, still_s = 0;
+	uint64_t last_frames = display_frames();
+	for (;;) {
+		struct timespec ts = { 1, 0 };
+		nanosleep(&ts, 0);
+		tick++;
+		double t_s = (waitstats_now() - t0) / 1e9;
+		double tmax = perf_temp_max();
+		uint64_t fr = display_frames();
+		if (fr == last_frames) still_s++; else { still_s = 0; last_frames = fr; }
+		long fsum = 0, fmax = 0; int fn = 0;
+		for (int i = 0; i < perf_busy_n; i++) { long v = perf_cpu_freq_khz(perf_busy_cpus[i]); char pp[128]; long mx = -1;
+			snprintf(pp, sizeof pp, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", perf_busy_cpus[i]); perf_read_long(pp, &mx);
+			if (v > 0 && mx > 0) { fsum += v; fmax += mx; fn++; } }
+		double ratio = fn && fmax ? (double)fsum / fmax : -1;
+		int duty_lama = ratio < 0 ? 50 : ratio <= 0.85 ? 200 : ratio < 0.95 ? 100 : 50;
+		int target = perf46_big4
+			? (ratio < 0 ? 30 : ratio <= 0.70 ? 80 : ratio <= 0.85 ? 50 : ratio < 0.95 ? 30 : 20)
+			: duty_lama;
+		perf46_target_permille = target;
+		int duty = target;
+		int state = 1;
+		if (tmax >= 48.0 || perf_batt_c >= 45.0) { if (++hot >= 3) { duty = 0; state = 2; } } else hot = 0;
+		if (state == 1 && (tmax >= 46.0 || perf_batt_c >= 43.0)) { int cap = perf46_big4 ? 30 : 50; if (duty > cap) duty = cap; state = 3; }
+		if (still_s > 2) { duty = 0; state = 4; }
+		/* vc215 exactly-2-big: duty stops while the real load already
+		 * holds big_freq_ratio >=0.98 (3 ticks), old table resumes
+		 * below 0.95. Heat/pause states above still win. */
+		if (perf_busy_n == 2 && state == 1) {
+			int enabled = !(getenv("RECOMP_PERF_DUTY0_2BIG")
+			                && getenv("RECOMP_PERF_DUTY0_2BIG")[0] == '0');
+			duty = perf_duty_2big_step(&perf_duty2,
+			        ratio < 0 ? -1 : (int)(ratio * 1000.0), duty, enabled);
+		}
+		if (perf46_big4) {
+			perf46_ticks++;
+			if (duty_lama > target) perf46_cap_ticks++;
+			if (duty > 0) {
+				int cur = __atomic_load_n(&perf_duty_permille, __ATOMIC_RELAXED);
+				int ramped = duty > cur + 10 ? cur + 10 : duty < cur - 20 ? cur - 20 : duty;
+				if (ramped != cur) perf46_ramp_steps++;
+				duty = ramped;
+			}
+			perf46_duty_sum += (uint64_t)duty;
+			if (duty > perf46_duty_max) perf46_duty_max = duty;
+		}
+		__atomic_store_n(&perf_duty_permille, duty, __ATOMIC_RELAXED);
+		if (state != perf_state || tick % 10 == 0) { perf_state = state;
+			fprintf(stderr, "    perf42 t=%.0fs state=%s duty=%.1f%% big_freq_ratio=%.2f temp_max=%.1fC batt=%.1fC frames=%llu perf46 big4=%d duty_permille=%d target_permille=%d avg_permille=%llu max_permille=%d ramp_steps=%llu cap_ticks=%llu ticks=%llu\n",
+				t_s, state == 1 ? "jalan" : state == 2 ? "BERHENTI-panas" : state == 3 ? "duty-rendah-panas" : "pause",
+				duty / 10.0, ratio, tmax, perf_batt_c, (unsigned long long)fr,
+				perf46_big4, duty, perf46_target_permille,
+				(unsigned long long)(perf46_ticks ? perf46_duty_sum / perf46_ticks : 0),
+				perf46_duty_max,
+				(unsigned long long)perf46_ramp_steps,
+				(unsigned long long)perf46_cap_ticks,
+				(unsigned long long)perf46_ticks);
+			if (perf_busy_n == 2)   /* vc215 activation proof, 2-big only */
+				fprintf(stderr, "    perf42b 2big duty0=%d hi_streak=%d duty0_ticks=%ld busy_cpu_actual=%llu permille/core (requested duty vs own cpu; RECOMP_PERF_DUTY0_2BIG=0 restores old table)\n",
+					perf_duty2.duty0, perf_duty2.hi_streak, perf_duty2.duty0_ticks,
+					(unsigned long long)(t_s > 0
+						? __atomic_load_n(&perf_busy_cpu_ns, __ATOMIC_RELAXED) / (uint64_t)(t_s * 1e6) / 2
+						: 0)); }
+	}
+}
+void perf_mode_start(void) {
+	int exp = 0;
+	if (!__atomic_compare_exchange_n(&perf_started, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+	pthread_t t;
+	if (pthread_create(&t, 0, perf_supervisor, 0) == 0) pthread_detach(t);
+	else __atomic_store_n(&perf_started, 0, __ATOMIC_RELAXED);
 }

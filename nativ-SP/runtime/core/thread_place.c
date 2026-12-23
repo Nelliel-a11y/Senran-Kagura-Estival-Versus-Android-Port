@@ -41,6 +41,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <dirent.h>   /* vc215 census2big: /proc/self/task enumeration */
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -53,7 +54,42 @@ static int env_off(const char *name) { const char *e = getenv(name); return e &&
  * aq core via the whole big set. Helpers stay on little cores. Any other
  * topology falls back to the normal placement. RECOMP_THREAD_MODE is set
  * by NativActivity from the saved thread_mode setting each launch. */
-static int thread_mode(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_THREAD_MODE"); v = e ? atoi(e) : 0; if (v < 0 || v > 3) v = 0; } return v; }
+/* vc216 (Claude patch): count big cores from cpu_capacity over the
+ * cpus this process may use (affinity-aware, same rule as
+ * tp_init_locked: big = capacity above the lowest). Safe to call
+ * before tp_init_locked; result cached by thread_mode(). */
+static int tp_count_big_cores(void) {
+	long cap[64], lo = -1; int n = 0, big = 0;
+#ifdef __linux__
+	cpu_set_t cur; int have_aff = !sched_getaffinity(0, sizeof cur, &cur);
+#endif
+	for (int i = 0; i < 64; i++) {
+#ifdef __linux__
+		if (have_aff && i < CPU_SETSIZE && !CPU_ISSET(i, &cur)) continue;
+#endif
+		char path[96]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+		FILE *f = fopen(path, "r"); if (!f) continue;
+		long v = 0; if (fscanf(f, "%ld", &v) == 1 && v > 0) { cap[n++] = v; if (lo < 0 || v < lo) lo = v; }
+		fclose(f);
+	}
+	for (int i = 0; i < n; i++) if (cap[i] > lo) big++;
+	return big;
+}
+static int thread_mode(void) {
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("RECOMP_THREAD_MODE");
+		int m = e ? atoi(e) : 0; if (m < 0 || m > 3) m = 0;
+		if (m == 3) {
+			const char *keep = getenv("RECOMP_2BIG_DYNAMIC");
+			int eff = thread_dyn_effective_mode(m, tp_count_big_cores(), keep && *keep == '1');
+			if (eff != m) fprintf(stderr, "    place: 2BIG dynamic-2big -> Normal (vc216, RECOMP_2BIG_DYNAMIC=1 restores)\n");
+			m = eff;
+		}
+		v = m;
+	}
+	return v;
+}
 static int thread_mode_g80(void) { return thread_mode() == 1; }
 /* Senran v104 mode 2 (Normal+audio stabil, restored at Nelliel's request:
  * "stabilkan mode thread ketiga itu saja"). Evidence: v100 mode 2 (SDL era)
@@ -187,6 +223,42 @@ static void tp_pin_cpus(const char *role, const int *cpus, int n, const char *wh
 	else
 		fprintf(stderr, "    place: %s -> %s [%s]\n", role, what, list);
 }
+/* vc203 frame-chain nice (thread_dyn_frame_nice): Dynamic exactly-2-big
+ * only, CRI keeps its proven -16 and the chain is raised toward it.
+ * Best-effort like tp_pin_audio; refusal is logged, affinity unchanged.
+ * RECOMP_FRAME_NICE=0 restores the old -4-for-everyone host priority. */
+static void tp_frame_nice(const char *name) {
+	if (!thread_mode_dynamic() || env_off("RECOMP_FRAME_NICE")) return;
+	pthread_mutex_lock(&tp_m); tp_init_locked(); int nbig = tp_nbig; pthread_mutex_unlock(&tp_m);
+	int want = thread_dyn_frame_nice(name, thread_mode(), nbig);
+	if (!want) return;
+	int before = getpriority(PRIO_PROCESS, 0);
+	errno = 0; int rc = setpriority(PRIO_PROCESS, 0, want); int err = errno;
+	int after = getpriority(PRIO_PROCESS, 0);
+	fprintf(stderr, "    place: frame-chain '%s' priority nice %d->%d (want %d, dynamic 2-big) %s\n",
+	        name ? name : "?", before, after, want,
+	        rc ? (err == EPERM || err == EACCES ? "REFUSED (affinity only)" : "FAILED") : "ok");
+}
+/* vc203 job fibers (thread_dyn_fiber_job_critical): Deploy/Load/ADV
+ * strands are host threads no guest placement ever touched. Called from
+ * fiber_main and from fiber_park wake/restart, so a parked strand that
+ * inherited little affinity is moved before it runs guest code again.
+ * Repeat calls on the same strand+name are one pointer compare (names
+ * are interned in kernel.c); a revived fiber with a new name re-checks. */
+void thread_place_fiber(const char *name) {
+	static __thread const char *last_name;
+	static __thread int last_done;
+	if (last_done && last_name == name) return;
+	last_name = name; last_done = 1;
+	if (!place_on() || !thread_mode_dynamic() || env_off("RECOMP_FIBER_BIG")) return;
+	pthread_mutex_lock(&tp_m); tp_init_locked();
+	int nbig = tp_nbig; int big[TP_MAXCPU]; memcpy(big, tp_big, sizeof big);
+	pthread_mutex_unlock(&tp_m);
+	if (!thread_dyn_fiber_job_critical(name, nbig)) return;
+	char role[96]; snprintf(role, sizeof role, "fiber '%s' dynamic job-producer-critical", name);
+	tp_pin_cpus(role, big, 2, "big set (queue fix, 2-big only, never little)");
+	tp_frame_nice(name);
+}
 static void tp_dyn_register_kind(const char *name, int kind);
 /* v104 mode 2 / v112 Dynamic: pin an audio thread to the big cores minus
  * the aq core (minus the window/present core too when >=3 big cores),
@@ -273,10 +345,97 @@ static unsigned long long tp_thread_ticks(pid_t tid, int *cpu_out) {
 	if (!n) return 0; buf[n] = 0;
 	return thread_dyn_parse_stat(buf, cpu_out);   /* v114: shared, tested parser */
 }
+/* vc215 census2big (Dynamic exactly-2-big only, every ~10 s): the
+ * monitor's bigload sums REGISTERED threads only -- vc215 battle median
+ * ~110 points on G85 / ~90 on T612 while cpu_game_pct says the process
+ * burns ~192 / ~176 points (24/22% of 8 cores), so ~80 points of CPU
+ * (fiber strands, driver/Java/SDL threads, perf duty) were invisible
+ * to every placement decision. Enumerate /proc/self/task, diff ticks
+ * against the previous census, and log total vs registered vs
+ * unregistered by affinity class plus the busiest unregistered names.
+ * Read-only instrumentation; no affinity is changed here. */
+#define TP_CENSUS_MAX 320
+static struct { pid_t tid; unsigned long long ticks; } tp_census_prev[TP_CENSUS_MAX];
+static int tp_census_prev_n; static long tp_census_prev_s;
+static void tp_census_2big(const int *big, int nbig, const int *little, int nlittle,
+                           const pid_t *reg_tids, int nreg, long hz) {
+	long now_s = (long)time(0);
+	DIR *dir = opendir("/proc/self/task");
+	if (!dir) return;
+	struct { pid_t tid; unsigned long long ticks; int cpu; int aff; char name[32]; } cur[TP_CENSUS_MAX];
+	int ncur = 0;
+	struct dirent *de;
+	while ((de = readdir(dir)) && ncur < TP_CENSUS_MAX) {
+		pid_t tid = (pid_t)atoi(de->d_name);
+		if (tid <= 0) continue;
+		char path[64]; snprintf(path, sizeof path, "/proc/self/task/%d/stat", (int)tid);
+		FILE *f = fopen(path, "r"); if (!f) continue;
+		char buf[1024]; size_t n = fread(buf, 1, sizeof buf - 1, f); fclose(f);
+		if (!n) continue;
+		buf[n] = 0;
+		int cpu = -1; unsigned long long ticks = thread_dyn_parse_stat(buf, &cpu);
+		if (!ticks) continue;
+		cur[ncur].tid = tid; cur[ncur].ticks = ticks; cur[ncur].cpu = cpu;
+		const char *lp = strchr(buf, '('), *rp = strrchr(buf, ')');
+		if (lp && rp && rp > lp + 1) snprintf(cur[ncur].name, sizeof cur[0].name, "%.*s",
+		                                      (int)(rp - lp - 1), lp + 1);
+		else snprintf(cur[ncur].name, sizeof cur[0].name, "?");
+		/* affinity class: 0 big-only, 1 little-only, 2 mixed/unpinned */
+		int any_big = 0, any_little = 0;
+		cpu_set_t aff;
+		if (!sched_getaffinity(tid, sizeof aff, &aff)) {
+			for (int b = 0; b < nbig; b++) if (CPU_ISSET(big[b], &aff)) any_big = 1;
+			for (int l = 0; l < nlittle; l++) if (CPU_ISSET(little[l], &aff)) any_little = 1;
+		}
+		cur[ncur].aff = any_big && !any_little ? 0 : any_little && !any_big ? 1 : 2;
+		ncur++;
+	}
+	closedir(dir);
+	long dt = now_s - tp_census_prev_s;
+	if (tp_census_prev_n && dt > 0) {
+		long tot = 0, reg = 0, unreg = 0, by_aff[3] = {0, 0, 0};
+		int top[5] = {-1, -1, -1, -1, -1}; long top_pct[5] = {0, 0, 0, 0, 0};
+		for (int i = 0; i < ncur; i++) {
+			unsigned long long prev = 0; int found = 0;
+			for (int j = 0; j < tp_census_prev_n; j++)
+				if (tp_census_prev[j].tid == cur[i].tid) { prev = tp_census_prev[j].ticks; found = 1; break; }
+			if (!found || cur[i].ticks < prev) continue;
+			long pct = (long)((cur[i].ticks - prev) * 100 / (unsigned long long)(hz * dt));
+			int is_reg = 0;
+			for (int j = 0; j < nreg; j++) if (reg_tids[j] == cur[i].tid) { is_reg = 1; break; }
+			tot += pct; by_aff[cur[i].aff] += pct;
+			if (is_reg) reg += pct;
+			else {
+				unreg += pct;
+				for (int k = 0; k < 5; k++) if (pct > top_pct[k]) {
+					for (int m = 4; m > k; m--) { top[m] = top[m - 1]; top_pct[m] = top_pct[m - 1]; }
+					top[k] = i; top_pct[k] = pct; break;
+				}
+			}
+		}
+		char line[900]; int len = snprintf(line, sizeof line,
+			"    place: census2big threads %d total %ld%% registered %ld%% unregistered %ld%% (affinity big-only %ld%% little-only %ld%% mixed %ld%%) top-unreg:",
+			ncur, tot, reg, unreg, by_aff[0], by_aff[1], by_aff[2]);
+		for (int k = 0; k < 5 && top[k] >= 0 && len < (int)sizeof line - 80; k++)
+			len += snprintf(line + len, sizeof line - (size_t)len, " '%s' tid%d %ld%% cpu%d %s;",
+				cur[top[k]].name, (int)cur[top[k]].tid, top_pct[k], cur[top[k]].cpu,
+				cur[top[k]].aff == 0 ? "big" : cur[top[k]].aff == 1 ? "little" : "mixed");
+		fprintf(stderr, "%s\n", line);
+	}
+	tp_census_prev_n = 0;
+	for (int i = 0; i < ncur && tp_census_prev_n < TP_CENSUS_MAX; i++) {
+		tp_census_prev[tp_census_prev_n].tid = cur[i].tid;
+		tp_census_prev[tp_census_prev_n].ticks = cur[i].ticks;
+		tp_census_prev_n++;
+	}
+	tp_census_prev_s = now_s;
+}
 void *tp_dyn_monitor(void *arg) {
 	(void)arg;
+	thread_place_little_2big("dynamic monitor");   /* vc215: inherits window core otherwise */
 	const long hz = sysconf(_SC_CLK_TCK) > 0 ? sysconf(_SC_CLK_TCK) : 100;
 	long sample_no = 0;
+	long rebalance_suppressed = 0;   /* vc215: limited pins not applied (big set kept) */
 	for (;;) {
 		struct timespec ts = {2, 0}; nanosleep(&ts, 0);
 		pthread_mutex_lock(&tp_m); tp_init_locked();
@@ -341,6 +500,11 @@ void *tp_dyn_monitor(void *arg) {
 					th[i].kind == TDYN_AUDIO ? "audio" : th[i].kind == TDYN_CRITICAL ? "critical" : th[i].kind == TDYN_LIMITED ? "limited" : "movable",
 					th[i].on_big ? "/big" : "/little"); }
 			fprintf(stderr, "%s\n", line);
+			if (nbig == 2) {   /* vc215: where the unregistered CPU goes */
+				pid_t reg_tids[TP_DYN_MAX];
+				for (int i = 0; i < nd; i++) reg_tids[i] = snap[i].tid;
+				tp_census_2big(big, nbig, little, nlittle, reg_tids, nd, hz);
+			}
 		}
 		if (!thread_dyn_should_move(&tp_dyn_st, plan.pressure_pct, (long)time(0))) continue;
 		/* evict light movable threads to the little set first: on 2 big
@@ -354,7 +518,17 @@ void *tp_dyn_monitor(void *arg) {
 			        snap[i].name, (int)snap[i].tid, th[i].load_pct, th[i].cpu, nlittle,
 			        rc ? "FAILED" : "ok", plan.pressure_pct, aq_cpu);
 		}
-		if (plan.rebalance >= 0) {   /* v115: limited GpuFunc/CpuFunc to the cooler big core (2-big only, plan-gated) */
+		if (plan.rebalance >= 0 && !thread_dyn_limited_pin_allowed(thread_mode(), nbig,
+		        getenv("RECOMP_DYN_REBALANCE") && getenv("RECOMP_DYN_REBALANCE")[0] == '1')) {
+			/* vc215: keep GpuFunc/CpuFunc on the whole big set; the
+			 * scheduler splits them at ms scale and the pin only
+			 * ping-ponged on partial (registered-only) load. */
+			rebalance_suppressed++;
+			fprintf(stderr, "    place: dynamic rebalance suppressed '%s' tid%d (%d%%) cpu%d -/-> cpu%d pin (big set kept, scheduler balances; suppressed %ld, RECOMP_DYN_REBALANCE=1 restores v115 pin)\n",
+			        snap[plan.rebalance].name, (int)snap[plan.rebalance].tid,
+			        th[plan.rebalance].load_pct, th[plan.rebalance].cpu,
+			        plan.rebalance_cpu, rebalance_suppressed);
+		} else if (plan.rebalance >= 0) {   /* v115: limited GpuFunc/CpuFunc to the cooler big core (2-big only, plan-gated) */
 			int i = plan.rebalance;
 			cpu_set_t set; CPU_ZERO(&set); CPU_SET(plan.rebalance_cpu, &set);
 			int rc = sched_setaffinity(snap[i].tid, sizeof set, &set);
@@ -387,6 +561,7 @@ void thread_place_aq(void) {
 	if (!place_on() || env_off("RECOMP_THREAD_PLACE_AQ")) { fprintf(stderr, "    place: aq_worker unpinned (kill switch)\n"); return; }
 	pthread_mutex_lock(&tp_m); tp_init_locked(); int cpu = tp_aq_cpu; pthread_mutex_unlock(&tp_m);
 	tp_pin("aq_worker", cpu);
+	tp_frame_nice("aq_worker");
 	tp_dyn_register_kind("aq_worker", TDYN_CRITICAL);
 }
 
@@ -396,6 +571,7 @@ void thread_place_window(void) {
 	if (tp_window_cpu == -2) tp_window_cpu = tp_take_locked();
 	int cpu = tp_window_cpu; pthread_mutex_unlock(&tp_m);
 	tp_pin("window/present", cpu);
+	tp_frame_nice("window/present");
 	tp_dyn_register_kind("window/present", TDYN_CRITICAL);
 }
 
@@ -403,6 +579,7 @@ void thread_place_guest(const char *name, uint32_t affinity) {
 	uint32_t m = (affinity >> 16) & 7;
 	if (!place_on() || env_off("RECOMP_THREAD_PLACE_GUEST")) return;
 	if ((thread_mode_audio() || thread_mode_dynamic()) && audio_guest_name(name)) { tp_pin_audio(name); return; }   /* v109 dynamic: CRI priority + aq exclusion */
+	tp_frame_nice(name);   /* vc203: Display/Cpu/Gpu -10, main/CThread -6 (Dynamic 2-big only) */
 	if (m && !(m & (m - 1))) {   /* a single Vita core: its own big core, as in v10 */
 		int idx = m == 1 ? 0 : m == 2 ? 1 : 2;
 		/* v115 Dynamic GpuFunc/CpuFunc: limited-movable. 2-big: the
@@ -424,6 +601,21 @@ void thread_place_guest(const char *name, uint32_t affinity) {
 				tp_dyn_register_kind(name, TDYN_LIMITED); return;
 			}
 			/* 3 big / unknown topology: fall through to v114 placement */
+		}
+		/* vc215 Dynamic exactly-2-big SceGxmDisplayQueue: whole big
+		 * set instead of the non-aq core alone (thread_dyn.h: it
+		 * holds the renderer lock 8.21 ms/frame while aq idles
+		 * blocked on that lock, and CRI nice -16 shares cpu7). */
+		if (thread_mode_dynamic() && !env_off("RECOMP_DQ_BIGSET")) {
+			pthread_mutex_lock(&tp_m); tp_init_locked();
+			int nbig = tp_nbig; int cpus[TP_MAXCPU]; memcpy(cpus, tp_big, sizeof cpus);
+			pthread_mutex_unlock(&tp_m);
+			if (thread_dyn_display_bigset(name, thread_mode(), nbig)) {
+				char role[128]; snprintf(role, sizeof role, "guest '%s' mask %#x dynamic display-bigset", name, affinity);
+				tp_pin_cpus(role, cpus, 2, "big set (vc215, flip not stuck behind CRI/window core)");
+				tp_dyn_register_kind(name, TDYN_CRITICAL);
+				return;
+			}
 		}
 		/* v115 Dynamic >=4 big, other single-core guest threads
 		 * (SceGxmDisplayQueue): a remaining free big core, else the
@@ -471,6 +663,45 @@ void thread_place_guest(const char *name, uint32_t affinity) {
 	 * The monitor promotes the busiest movable thread (>=15% stranded)
 	 * to the remaining big core and evicts it back when it goes light.
 	 * 3-big Dynamic and all other modes keep the v11 placement below. */
+	if (thread_mode_dynamic() && name && !strcmp(name, "main") && !env_off("RECOMP_MAIN_BIG")) {
+		/* vc202 queue fix: main produces the frame chain; do not strand
+		 * it on little cores waiting for a >=15% promote that hysteresis
+		 * may never grant. Critical registration = never evicted/moved.
+		 * RECOMP_MAIN_BIG=0 restores the old movable-little path. */
+		pthread_mutex_lock(&tp_m); tp_init_locked();
+		int nbig = tp_nbig, aq_cpu = tp_aq_cpu, win_cpu = tp_window_cpu;
+		int big[TP_MAXCPU]; memcpy(big, tp_big, sizeof big);
+		pthread_mutex_unlock(&tp_m);
+		int set[TP_MAXCPU]; int nset = thread_dyn_main_cpus(big, nbig, aq_cpu, win_cpu, set);
+		if (nset > 0) {
+			char role[128]; snprintf(role, sizeof role, "guest 'main' mask %#x dynamic producer-critical", affinity);
+			tp_pin_cpus(role, set, nset, nbig == 2 ? "big set (queue fix, never little)" : "big set (aq/window excluded, queue fix)");
+			tp_dyn_register_kind(name, TDYN_CRITICAL);
+			return;
+		}
+	}
+	if (thread_mode_dynamic() && name && !env_off("RECOMP_CTHREAD_BIG")) {
+		/* vc203 queue fix (thread_dyn.h): CpuFunc's job workers are
+		 * latency-bound producers on the critical path; on exactly
+		 * 2 big cores they start producer-critical on the big set
+		 * instead of stranded on little cores under a >=15% promote
+		 * gate they can never reach. >=3 big cores (T820) fall
+		 * through to the proven movable-little path unchanged.
+		 * RECOMP_CTHREAD_BIG=0 restores the old movable-little path. */
+		pthread_mutex_lock(&tp_m); tp_init_locked();
+		int nbig = tp_nbig, aq_cpu = tp_aq_cpu, win_cpu = tp_window_cpu;
+		int big[TP_MAXCPU]; memcpy(big, tp_big, sizeof big);
+		pthread_mutex_unlock(&tp_m);
+		if (thread_dyn_job_critical(name, nbig)) {
+			int set[TP_MAXCPU]; int nset = thread_dyn_main_cpus(big, nbig, aq_cpu, win_cpu, set);
+			if (nset > 0) {
+				char role[128]; snprintf(role, sizeof role, "guest '%s' mask %#x dynamic job-producer-critical", name, affinity);
+				tp_pin_cpus(role, set, nset, "big set (queue fix, 2-big only, never little)");
+				tp_dyn_register_kind(name, TDYN_CRITICAL);
+				return;
+			}
+		}
+	}
 	if (thread_mode_dynamic()) {
 		pthread_mutex_lock(&tp_m); tp_init_locked();
 		int nbig = tp_nbig, nlittle = tp_nlittle;
@@ -517,11 +748,32 @@ void thread_place_little(const char *what) {
 	if (sched_setaffinity(0, sizeof set, &set)) { if (log) fprintf(stderr, "    place: %s: affinity to %d little cores failed\n", what, n); return; }
 	if (log) fprintf(stderr, "    place: %s pinned to %d little cores (capacity %ld)\n", what, n, tp_cap[cpus[0]]);
 }
+/* vc215: helpers created by a pinned thread inherit its big-core
+ * affinity (vis poller / fetch-bounds workers from aq_worker cpu6,
+ * metrics sampler / dynamic monitor from window cpu7). Dynamic
+ * exactly-2-big only: move them to the little set; every other
+ * mode/topology (T820 normal, T612 v104 audio-stabil) is a no-op. */
+void thread_place_little_2big(const char *what) {
+	if (!place_on() || env_off("RECOMP_HELPER_LITTLE_2BIG")) return;
+	pthread_mutex_lock(&tp_m); tp_init_locked();
+	int nbig = tp_nbig, n = tp_nlittle;
+	int cpus[TP_MAXCPU]; memcpy(cpus, tp_little, sizeof cpus);
+	pthread_mutex_unlock(&tp_m);
+	if (!thread_dyn_helper_little_2big(thread_mode(), nbig) || !n) return;
+	cpu_set_t set; CPU_ZERO(&set);
+	for (int i = 0; i < n; i++) CPU_SET(cpus[i], &set);
+	if (sched_setaffinity(0, sizeof set, &set))
+		fprintf(stderr, "    place: %s affinity to %d little cores FAILED (vc215 helper-little-2big)\n", what, n);
+	else
+		fprintf(stderr, "    place: %s -> little set (%d cores, vc215 helper-little-2big, was inherited big core)\n", what, n);
+}
 #else
 void thread_place_aq(void) {}
 void thread_place_window(void) {}
 void thread_place_guest(const char *name, uint32_t affinity) { (void)name; (void)affinity; }
+void thread_place_fiber(const char *name) { (void)name; }
 void thread_place_little(const char *what) { (void)what; }
+void thread_place_little_2big(const char *what) { (void)what; }
 void thread_place_audio_host(const char *name) { (void)name; }
 int thread_place_dynamic_on(void) { return thread_mode_dynamic(); }
 #endif

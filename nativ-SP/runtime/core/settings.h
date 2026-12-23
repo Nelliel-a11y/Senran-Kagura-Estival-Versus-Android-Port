@@ -29,8 +29,9 @@
  *                                                       fallback. Read every present
  *   effect_scale  gfx_gpu.c   0.5 | 0.75 | 1 (default 1) (Senran v81, superseded v112: a saved value < 1
  *                                                       migrates to effects_mode=1 once in NativActivity)
- *   effects_mode  gfx_gpu.c   0 | 1 | 2 (default 0)     (Senran v112) 0 Penuh/Full, 1 Dikurangi/Reduced
- *                                                       (0.5x candidate layer + thin small effect draws),
+ *   effects_mode  gfx_gpu.c   0 | 1 | 2 (default 0)     (Senran v112/vc217) 0 Penuh/Full exact, 1 Dikurangi/Reduced
+ *                                                       (transparent particle/effect draws at 0.5x scene texels,
+ *                                                       all kept; old thinning only as segment fallback),
  *                                                       2 Mati/Off (skip transparent depth-tested effect draws;
  *                                                       2D/UI/HUD kept). RECOMP_EFFECTS_MODE wins. Live
  *   shadow_mode   gfx_gpu.c   0 | 1 | 2 (default 0)     (Senran v112) 0 Asli/Native, 1 Setengah/Half (caster
@@ -40,9 +41,23 @@
  *                                                       (720x408), 2 = 3D at 0.5x (480x272); UI/HUD/text stays
  *                                                       1x, presented scene stays 960x544 at render scale 1x.
  *                                                       RECOMP_SUB3D_SCALE wins (Maksimal forces 0). Live
+ *   freq_test     waitstats.c 0 | 1 (default 1)         (Senran v193, Gintama 4.6) Mode performa: adaptive busy
+ *                                                       duty per big core (<4 big 5/10/20%, >=4 big halus maks 8%
+ *                                                       ramp+stagger anti-kedip), guard panas/pause; restart
+ *   mob_res_pct   gfx_gpu.c   10..100 (default 100)     (vc217 Resolusi mob slider, step 5 in both UIs) EN00/zako
+ *                                                       body + geometry-matched outline at pct% of scene texels,
+ *                                                       outline kept; main/boss/playable full; 100 = full/off,
+ *                                                       no mob layer. RECOMP_MOB_RES_PCT wins (Maksimal/Vita3K-
+ *                                                       like force 100). Live
+ *   mob_low       gfx_gpu.c   0 | 1 (default 0)         (legacy) while mob_res_pct was never saved: 1 -> 50%,
+ *                                                       0/absent -> 100%. UIs keep it in sync (pct < 100) so a
+ *                                                       downgrade still renders mobs at 0.5x. RECOMP_MOB_LOW
+ *                                                       likewise (1 -> 50, 0 -> 100), below RECOMP_MOB_RES_PCT
+ *   mob_low_pct   (legacy)    0..100 (default 100)      kept in saved settings, no longer used or shown
  *   lean_present  post.c      0 | 1 (default 0)         (Senran v81) skip CAS sharpen/Smart Enhance at present;
  *                                                       FXAA (post_aa) still runs. Saved values kept. Read per present
- *   texture_budget_mb (launcher) 160..512 (default 512 sejak v156 baseline; Lowest menulis 256) (Senran v81) -> RECOMP_GPU_TEX_BUDGET_MB at launch
+ *   texture_budget_mb (launcher) 160..512 (default 256 on every device; a saved value, incl. 512, wins and is
+ *                                                       never force-migrated; Lowest writes 256) (Senran v81) -> RECOMP_GPU_TEX_BUDGET_MB at launch
  *   thread_mode   (launcher)  0..3 (default 0)          (v81/v104/v112) 1 = 2-big-core, 2 = Normal+audio stabil, 3 = Dynamic full (incl. 2 big cores)
  *                                                       -> RECOMP_THREAD_MODE at launch (thread_place.c)
  *   hud_opacity   overlay.cpp 0.2..1 (default 1)        (Senran v81) HUD text/graph opacity, separate from
@@ -106,14 +121,19 @@
  *   fov           hooks.c     a multiplier, 1.0 = the game's own vertical field of view (Unit 13's
  *                             camera update, Uncharted's render camera; culling included; RECOMP_FOV wins; read live, so the
  *                             menu's slider applies at once)
- *   frame_rate    display.c   30 | 45 | 60 | 120        Senran v82/v90: 30 stable default; 45 = Native 45
- *                                                     experimental (swap 0 + host absolute 22.222 ms pacing,
+ *   frame_rate    display.c   30 | 45 | 60 | 90 | 120   Senran v82/v90/vc217: 30 stable default; 45 = Native 45
+ *                                                     (swap 0 + host absolute 22.222 ms pacing,
  *                                                     RECOMP_NATIVE45_PACE=0 killswitch, delta60 ~1.333,
- *                                                     dt 1/45); 60 = Native 60 experimental (guest up to 60
- *                                                     unique frames/s). RECOMP_MOVIE_30 fallback to 30 for
- *                                                     decoder movies. 120: 120 Hz vblank grid. Only pack
- *                                                     RECOMP_FRAME_RATES; RECOMP_FRAME_RATE wins; read
- *                                                     every frame
+ *                                                     dt 1/45); 60 = Native 60 (guest up to 60 unique
+ *                                                     frames/s); 90/120 experimental (90: host 11.111 ms
+ *                                                     pacing like 45, dt 1/90, delta60 ~0.667; 120: 120 Hz
+ *                                                     vblank grid, delta60 ~0.5; panel Hz caps unique
+ *                                                     frames displayed; guest pace numerator 60.0f is
+ *                                                     rewritten to float(rate) above 60 by the pack
+ *                                                     ihook, else the guest caps itself at ~60).
+ *                                                     RECOMP_MOVIE_30 fallback to 30
+ *                                                     for decoder movies. Only pack RECOMP_FRAME_RATES;
+ *                                                     RECOMP_FRAME_RATE wins; read every frame
  *   skip_mission_intros io.c  0 | 1 (default 0)         skip a game's replayed chapter_##.bik briefings when its pack offers
  *                                                       the option (RECOMP_SKIP_MISSION_INTROS wins; read at each file open)
  *   touch_cursor_speed  window.c  a multiplier, 1.0 default   the bumper touch cursor's speed (either stick)
@@ -132,6 +152,9 @@
  *                                                       own file, read live at each entry serve (next mission load)
  *   miyabi_body_transform repatch.h 0 | 1 (default 1)   (Senran v122) ruled mod's Transform outfit (Ninja):
  *                                                       1 Miyabi (default), 0 Ikaruga; dressing always original costume+weapon
+ *   yoruichi_body repatch.h 0 | 1 (default 1)           (vc233) Ryofu dress Ninja30: 1 Yoruichi mod body
+ *                                                       (default), 0 original Ryofu body; head/weapon/effects/UI stay mod.
+ *                                                       Independent of Miyabi; applies at next costume/mission load.
  *   freebattle_player/enemy/stage overlay.cpp 0..24/0..24/bg id (default 1/15/12)
  *                                                       Free Battle in-game panel's last choice; own file.
  *                                                       freebattle.json in the 005 overlay wins when present
@@ -148,6 +171,11 @@
  *                                                       descriptor spawn); own file, next mission load
  *   freebattle_ai       overlay.cpp 0..4 (default 2)    Practice AI: 0 Diam, 1 Pasif, 2 Normal, 3 Agresif, 4 Maks;
  *                                                       own file, read at enemy spawn
+ *   dlc_patch_costume   repatch.h 0 | 1 (default 0)     DLC kostum patch tahap A (eksperimen): registrasi
+ *                                                       patch-only FreeCos/Swim/Bura/canbadge/hr85-94 saja;
+ *                                                       OFF = v188 persis. RECOMP_DLC_PATCH_COSTUME wins,
+ *                                                       kill switch repatch/dlc-patch-costume.off; own file,
+ *                                                       berlaku baca filename berikutnya/restart
  *   menu_hint_shown  overlay.cpp  1 once the first-launch hint ("move the mouse to the top for the
  *                             menu") has been shown; absent: show it on this game's next windowed run
  *

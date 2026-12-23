@@ -24,6 +24,10 @@
 #include "events.h"
 #include "frame_rates.h"   /* the frame-rate rules (runtime/ui/frame_rates.h): allowed rates, the 120 Hz grid */
 #include "freebattle_session.h"   /* v180 shortcut auto-advance inject mask + input pengguna batal */
+#ifdef __ANDROID__
+#include <jni.h>
+#include <SDL3/SDL_system.h>
+#endif
 
 static uint64_t raw_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000; }
 /* the in-game overlay's pause (display_set_paused, called by overlay.cpp as the menu opens and
@@ -191,8 +195,82 @@ static uint64_t script_clock(void) {
 	return t0 ? (now_us() - t0) / 1000 : 0;
 }
 volatile uint32_t display_pad_buttons;   /* (CHEAT-01) the buttons the game last read on port 0 */
+#ifdef __ANDROID__
+/* ADPF v2: one JNI call per presented guest frame to NativActivity.perfFrame
+ * (PerfHint.java reports measured frame duration). Default ON on Android
+ * 12+ (vc217): no saved adpf value means on; toggle adpf=0 or env
+ * RECOMP_ADPF=0 always wins. The gate is resolved once, so while off this
+ * costs one cached-int check. Restart after changing the toggle. */
+static void perfhint_frame(void) {
+	static int on = -1;
+	static jmethodID mid;
+	static unsigned prod_version;
+	static int prod_sent;
+	if (on < 0) {
+		extern int settings_int(const char *, int);
+		extern int settings_has(const char *);
+		const char *e = getenv("RECOMP_ADPF");
+		const int sdk = SDL_GetAndroidSDKVersion();
+		const int saved = settings_has("adpf") ? settings_int("adpf", 1) : -1;
+		on = sdk >= 31
+			&& (e && !strcmp(e, "1") ? 1 : e && !strcmp(e, "0") ? 0
+			    : settings_int("adpf", 1) != 0);
+		/* vc217 T612 log had no adpf: line at all: the Java announce
+		 * can be lost before stderr is redirected to session.log,
+		 * and an off gate never calls Java. Name the gate here,
+		 * where stderr is session.log, so silence is impossible. */
+		fprintf(stderr, "    adpf: native gate %s (sdk %d, env RECOMP_ADPF=%s, saved adpf=%s; auto ON Android 12+ when unsaved, saved 0 / env 0 wins)\n",
+		        on ? "ON, calling PerfHint per frame" : "OFF",
+		        sdk, e ? e : "(unset)",
+		        saved < 0 ? "(unsaved)" : saved ? "1" : "0");
+	}
+	if (!on) return;
+	JNIEnv *env = (JNIEnv *)SDL_GetAndroidJNIEnv();
+	jobject act = env ? (jobject)SDL_GetAndroidActivity() : 0;
+	if (!env || !act) {
+		static int said; if (!said++) fprintf(stderr, "    adpf: OFF (no JNI env/activity from the guest thread; PerfHint never called)\n");
+		return;
+	}
+	if (!mid) {
+		jclass cls = (*env)->GetObjectClass(env, act);
+		if (cls) { mid = (*env)->GetMethodID(env, cls, "perfFrame", "(Ljava/lang/String;)Ljava/lang/String;"); (*env)->DeleteLocalRef(env, cls); }
+		if (!mid) { on = 0; fprintf(stderr, "    adpf: OFF (perfFrame method not found on the activity)\n"); }
+	}
+	if (mid) {
+		/* vc240: daftar host TID produsen main/CThread dari registry kernel,
+		 * dikirim hanya saat berubah (thread lahir/mati/restart); null =
+		 * tidak berubah. Java menggabungkannya ke hint session. */
+		extern unsigned kernel_adpf_producer_version(void);
+		extern unsigned kernel_adpf_producers(char *, int);
+		jstring producers = 0;
+		if (!prod_sent || kernel_adpf_producer_version() != prod_version) {
+			char buf[192];
+			prod_version = kernel_adpf_producers(buf, sizeof buf);
+			prod_sent = 1;
+			producers = (*env)->NewStringUTF(env, buf);
+		}
+		/* Java returns queued adpf: event lines (session create/recreate,
+		 * producer included, first report active/failed) or null; write
+		 * them here, where stderr is session.log. Java FileDescriptor.err
+		 * never reached that file (vc240), and a Java append could be
+		 * overwritten by this FILE's offset. Null on ordinary frames. */
+		jstring log = (jstring)(*env)->CallObjectMethod(env, act, mid, producers);
+		if (producers) (*env)->DeleteLocalRef(env, producers);
+		if (log) {
+			const char *s = (*env)->GetStringUTFChars(env, log, 0);
+			if (s) { fputs(s, stderr); (*env)->ReleaseStringUTFChars(env, log, s); }
+			(*env)->DeleteLocalRef(env, log);
+		}
+	}
+	if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); on = 0; fprintf(stderr, "    adpf: OFF (perfFrame threw; hint disabled for this session)\n"); }
+	(*env)->DeleteLocalRef(env, act);
+}
+#endif
 static void h_set_frame_buf(Cpu *c) {
 	metrics_game_frame();   /* once per presented game frame: frame-time stats, last frame's renderer/GPU-draw counts, the ~1 Hz RECOMP_METRICS line (metrics.c) */
+#ifdef __ANDROID__
+	perfhint_frame();
+#endif
 	frames++;
 	static uint64_t hitch_prev; uint64_t hitch_now = raw_us(), hitch_dur = hitch_prev ? hitch_now - hitch_prev : 0; hitch_prev = hitch_now;
 	{ uint64_t e = vb_now(); uint64_t edges = e - vb_setbuf; __atomic_store_n(&frame_edges, edges, __ATOMIC_RELAXED); vb_setbuf = e;
@@ -200,7 +278,7 @@ static void h_set_frame_buf(Cpu *c) {
 	  native_float_store(&native_edges_bits, old + ((float)edges - old) * 0.1f); }
 	{ uint64_t g = __atomic_load_n(&vblanks, __ATOMIC_RELAXED); __atomic_store_n(&frame_edges_g, g - vb_setbuf_g, __ATOMIC_RELAXED); vb_setbuf_g = g; }
 	load_mark();
-	if (!unpaced()) vb_grid_follow(frame_rate());   /* the grid at 120 Hz while the rate is 120 (frame_rates.h) */
+	if (!unpaced()) vb_grid_follow(frame_rate());   /* the grid at 90/120 Hz while the rate is 90/120 (frame_rates.h) */
 	if (frame_hook) frame_hook(frames);
 	{ extern void memscan_frame(uint64_t); memscan_frame(frames); }   /* RECOMP_MEMSCAN (memscan.c) */
 	{ extern void cheats_frame(uint64_t); cheats_frame(frames); }   /* the player's cheats (cheats.c) */
@@ -252,19 +330,22 @@ static void h_set_frame_buf(Cpu *c) {
 	 * delays the game: the slot is at most the edge its flip callback waits for next anyway. With a window only
 	 * (headless runs and the gate pace as before); RECOMP_PRESENT_AT_VBLANK=0|1 overrides. */
 	{ static int at_vb = -1; if (at_vb < 0) { extern int window_active(void); const char *e = getenv("RECOMP_PRESENT_AT_VBLANK"); at_vb = e && *e ? atoi(e) != 0 : window_active(); }
-	  /* Senran v90 Native 45: the guest swap interval is 0 (pack hook, as at 60) but no 22.222 ms vblank edge
-	   * exists, so the host paces the flip itself on an absolute 22.222 ms grid here: sleep to the next deadline
-	   * (nanosleep, no spin), resync to now when more than a period behind (a stall never bursts catch-up
-	   * frames), delta60 then reads ~1.333 from elapsed time. The vblank-edge snap below is skipped at 45 --
-	   * it would quantise the handoff to 16.7/33.3 ms alternation and break framegen's 45->90 interval gate;
-	   * the window loop still presents on the panel's refresh. RECOMP_NATIVE45_PACE=0: no host pacing (the
-	   * guest then runs at its swap-0 target ~60: the A/B that proves this grid is what holds 45). */
+	  /* Senran v90 Native 45 / vc217 Native 90 experimental: the guest swap interval is 0 (pack hook, as at
+	   * 60/120) but no 22.222/11.111 ms vblank edge exists, so the host paces the flip itself on an absolute
+	   * 1/rate grid here: sleep to the next deadline (nanosleep, no spin), resync to now when more than a
+	   * period behind or ahead (a stall or a rate switch never bursts catch-up frames), delta60 then reads
+	   * ~1.333 (45) / ~0.667 (90) from elapsed time. The vblank-edge snap below is skipped at 45/90 -- it
+	   * would quantise the handoff to the 60 Hz grid and break framegen's 45->90 interval gate; the window
+	   * loop still presents on the panel's refresh, so a 60 Hz panel caps the unique frames displayed at 60
+	   * even while the guest runs 90 (mailbox keeps the newest). RECOMP_NATIVE45_PACE=0: no host pacing at
+	   * either rate (the guest then runs at its swap-0 target ~60: the A/B that proves this grid holds it). */
 	  const int rate_now = frame_rate();
 	  static int pace45 = -1; if (pace45 < 0) { const char *e = getenv("RECOMP_NATIVE45_PACE"); pace45 = !(e && *e == '0'); }
-	  if (rate_now == 45 && pace45 && at_vb && !unpaced()) {
-		static uint64_t deadline; static int frac;   /* 1000000/45 = 22222 + 2/9 us: carry the fraction, exact grid */
+	  if ((rate_now == 45 || rate_now == 90) && pace45 && at_vb && !unpaced()) {
+		static uint64_t deadline; static int frac;   /* 1000000/rate + remainder/rate us: carry the fraction, exact grid */
+		const uint64_t period_us = 1000000ull / (uint64_t)rate_now;
 		uint64_t now = now_us();
-		if (!deadline || now > deadline + 22222) { if (deadline) __atomic_add_fetch(&pace45_resyncs, 1, __ATOMIC_RELAXED); deadline = now; frac = 0; }
+		if (!deadline || now > deadline + period_us || deadline > now + period_us) { if (deadline) __atomic_add_fetch(&pace45_resyncs, 1, __ATOMIC_RELAXED); deadline = now; frac = 0; }
 		if (now < deadline) {
 			uint64_t t0 = raw_us(); int b2 = sched_block_begin();
 			while (now_us() < deadline) { uint64_t left = deadline - now_us(); struct timespec ts = { (time_t)(left / 1000000), (long)(left % 1000000) * 1000 }; nanosleep(&ts, 0); }
@@ -272,12 +353,12 @@ static void h_set_frame_buf(Cpu *c) {
 			__atomic_add_fetch(&pace45_waits, 1, __ATOMIC_RELAXED);
 			__atomic_add_fetch(&pace45_wait_us, raw_us() - t0, __ATOMIC_RELAXED);
 		} else if (now > deadline) { uint64_t late = now - deadline; uint64_t old = __atomic_load_n(&pace45_late_max_us, __ATOMIC_RELAXED); if (late > old) __atomic_store_n(&pace45_late_max_us, late, __ATOMIC_RELAXED); }
-		deadline += 22222; frac += 2; if (frac >= 9) { deadline++; frac -= 9; }
+		deadline += period_us; frac += (int)(1000000ull % (uint64_t)rate_now); if (frac >= rate_now) { deadline++; frac -= rate_now; }
 	  }
 	  uint32_t hold = swap_seen ? swap_seen : 1; swap_seen = 0;
 	  { static int hold_max = -1; if (hold_max < 0) { const char *e = getenv("RECOMP_PRESENT_HOLD_MAX"); hold_max = e && *e ? atoi(e) : 0; }
 	    if (hold_max > 0 && hold > (uint32_t)hold_max) hold = (uint32_t)hold_max; }   /* Senran v39: cap the swap-interval hold at 1 edge (was 2 at 30 fps: the frame waited an extra refresh in the display queue before handoff, ~16.7 ms of input-to-photon; grid cadence kept, mailbox picks latest) */
-	  if (at_vb && rate_now != 45) { uint64_t edge = vb_setbuf + 1;   /* v90: at 45 the host grid above is the pacing; no edge snap */ if (present_edge && present_edge + hold > edge) edge = present_edge + hold; vb_sleep_to_edge(edge); present_edge = edge; }
+	  if (at_vb && rate_now != 45 && rate_now != 90) { uint64_t edge = vb_setbuf + 1;   /* v90/vc217: at 45/90 the host grid above is the pacing; no edge snap */ if (present_edge && present_edge + hold > edge) edge = present_edge + hold; vb_sleep_to_edge(edge); present_edge = edge; }
 	  static int ptrace = -1; if (ptrace < 0) ptrace = getenv("RECOMP_PRESENT_TRACE") != 0;   /* RECOMP_PRESENT_TRACE=1: each present's distance from the one before (the cadence the window gets) */
 	  static uint64_t plast; uint64_t pnow = raw_us(); if (ptrace && plast) fprintf(stderr, "    present: +%.1f ms (set +%.1f ms)\n", (pnow - plast) / 1e3, hitch_dur / 1e3); plast = pnow; }
 	int b = sched_block_begin();   /* presenting is the display hardware's work: no run slot meanwhile (RECOMP_SCHED) */
@@ -296,7 +377,8 @@ static void h_set_frame_buf(Cpu *c) {
 /* vblank: a fixed 60 Hz grid from the first wait, as the display hardware has; a wait sleeps to
  * the next tick after now (restarting the period from "now" would add a whole period to every
  * late frame) */
-/* At the frame_rate 120 (frame_rates.h) the grid runs at 120 Hz: vb_period 8333 us. A switch re-anchors it at the edge
+/* At frame_rate 90/120 (frame_rates.h) the grid follows the rate: vb_period 11111/8333 us (90 since 2026-12-23:
+ * a 60 Hz grid locked Native 90 at 60.0 guest fps via the read/single-vblank edge waits, vc242 T820 log). A switch re-anchors it at the edge
  * it is at (vb_e0, its time vblank0), so edge numbers -- vb_setbuf, a thread's last target -- stay monotonic. */
 static uint64_t vblank0, vb_e0;   /* the time of edge vb_e0 (0: the grid not started) */
 static uint64_t vb_period = 16667;
@@ -400,8 +482,28 @@ static void vb_wait_until(uint64_t target, uint32_t count) {
  * / Multi(n): n edges after the one the last SetFrameBuf lands on. */
 static void h_wait_vblank(Cpu *c) { vb_wait_until(vb_now() + 1, 1); RET(0); }
 static uint32_t vblank_multi(uint32_t n);   /* (below, with the swap interval) */
+static int vblank_multi_swap(void);         /* RECOMP_VBLANK_MULTI_SWAP=1: Multi(n) is a swap interval, not a delay */
 static void h_wait_vblank_multi(Cpu *c) {
 	uint32_t n = vblank_multi(A0);
+	if (vblank_multi_swap() && frame_rate() == 90) {
+		/* Native 90: the swap-capped wait is 1 edge, but the grid is
+		 * 60 Hz (16.667 ms) while the frame is 11.111 ms -- sleeping to
+		 * that edge caps the flip-callback thread at 60/s. The host
+		 * grid in h_set_frame_buf + the guest pace numerator are the
+		 * pacing at 90, so the swap-path wait returns at once (still
+		 * vblanks_add + overlay pause). Only the swap path: a pack
+		 * without RECOMP_VBLANK_MULTI_SWAP keeps Multi(n) as an n-edge
+		 * delay, untouched. Risk: a thread that ticked its frame with
+		 * this wait now runs on to the next pacing point instead of
+		 * sleeping here (spin if a scene has no other pacing), and
+		 * vblank callbacks are delivered at the next CB wait/check,
+		 * not at a real edge -- phone test owed. */
+		reads_in_row = 0;
+		if (overlay_paused()) { int b = sched_block_begin(); while (overlay_paused()) usleep(2000); if (b) sched_block_end(); }
+		vb_last_target = vb_now();
+		vblanks_add(n);
+		RET(0); return;
+	}
 	uint64_t now = vb_now(), base = vb_last_target && vb_last_target + n > now ? vb_last_target : now;
 	if (getenv("RECOMP_VBLANK_TRACE")) { static int k; if (k++ < 40) fprintf(stderr, "    vblank wait multi(%u): last %llu now %llu\n", n, (unsigned long long)vb_last_target, (unsigned long long)now); }
 	vb_wait_until(base + n, n); RET(0);
@@ -415,6 +517,26 @@ static void h_wait_vblank_multi(Cpu *c) {
  * bumped to the one after -- 30 fps whatever n said. The fixed clock counts the n vblanks either way. */
 static void vb_wait_setbuf(uint64_t target, uint32_t count) {
 	if (clock_fixed()) count = (uint32_t)setbuf_guest_count(count);
+	if (frame_rate() == 90) {
+		/* Native 90 experimental: do not sleep to the 60 Hz grid edge
+		 * (target is vb_setbuf+1 on a 16.667 ms grid; a frame is
+		 * 11.111 ms, so this wait alone capped the flip callback at
+		 * 60/s). Pacing at 90 is h_set_frame_buf's absolute host grid
+		 * plus the guest's own pace target (pack ihook numerator);
+		 * this wait keeps only its bookkeeping: overlay pause and
+		 * vblanks_add(count) for the fixed guest clock. Risk: the
+		 * guest is told the buffer has been up before any real latch
+		 * edge, so code reusing that buffer on this signal could
+		 * race the panel/mailbox (newest frame wins there); buffer
+		 * reuse/tearing at 90 is a phone-test item, not proven here.
+		 * Every other rate keeps the exact old edge wait below. */
+		static int said; if (!said) { said = 1; fprintf(stderr, "    display: Native 90 setbuf/vblank-swap waits non-blocking (host grid pacing; vblank grid 90 Hz for read/single waits)\n"); }
+		reads_in_row = 0;
+		if (overlay_paused()) { int b = sched_block_begin(); while (overlay_paused()) usleep(2000); if (b) sched_block_end(); }
+		vb_last_target = vb_now();
+		vblanks_add(count);
+		return;
+	}
 	if (target > vb_now()) { vb_wait_until(target, count); return; }
 	reads_in_row = 0;
 	if (overlay_paused()) { int b = sched_block_begin(); while (overlay_paused()) usleep(2000); if (b) sched_block_end(); }
@@ -433,7 +555,7 @@ int display_frame_rates_allowed(void) { return fr_allowed_now(); }   /* (overlay
 int display_frame_rates_fast(void);
 int display_frame_rates_fast(void) { static int m = -1; if (m < 0) m = fr_fast(getenv("RECOMP_FRAME_RATES_FAST"), fr_allowed_now()); return m; }   /* (overlay.cpp: the rates its hint names) */
 static int requested_frame_rate(void) {
-	if (forced_rate >= 0) return fr_effective(forced_rate, FR_30 | FR_45 | FR_60 | FR_120);
+	if (forced_rate >= 0) return fr_effective(forced_rate, FR_30 | FR_45 | FR_60 | FR_90 | FR_120);
 	const int allowed = fr_allowed_now();
 	static int env = -2; static long from = -2;
 	if (env == -2) { const char *e = getenv("RECOMP_FRAME_RATE"); env = e && *e ? atoi(e) : -1; }
@@ -492,16 +614,18 @@ static int frame_rate(void) {
 	int old_eff = __atomic_exchange_n(&native_effective_v, eff, __ATOMIC_RELAXED);
 	int old_fb = __atomic_exchange_n(&native_fallback_v, fallback, __ATOMIC_RELAXED);
 	if ((old_req != req || old_eff != eff || old_fb != fallback) && (req > 30 || old_req > 30))
-		fprintf(stderr, "    native60: requested %d effective %d fallback %s (frame %llu movie_age %lld)\n",
-		        req, eff, fallback == 1 ? "movie" : "none", (unsigned long long)frames,
+		fprintf(stderr, "    native60: requested %d effective %d fallback %s%s (frame %llu movie_age %lld)\n",
+		        req, eff, fallback == 1 ? "movie" : "none",
+		        req >= 90 ? " experimental (guest rate; panel refresh caps unique frames displayed)" : "",
+		        (unsigned long long)frames,
 		        (long long)__atomic_load_n(&native_movie_age_v, __ATOMIC_RELAXED));
 	return eff;
 }
-int display_frame_rate(void) { return frame_rate(); }   /* effective: 30 | 45 | 60 | 120 */
+int display_frame_rate(void) { return frame_rate(); }   /* effective: 30 | 45 | 60 | 90 | 120 */
 int display_frame_rate_60(void) { return frame_rate() >= 60; }   /* effective 60+ (verify.c's label) */
-int display_frame_rate_native(void) { return frame_rate() >= 45; }   /* Senran v90: effective Native 45/60 (hooks.c frame-time hooks, pack swap hook; off in movie fallback) */
+int display_frame_rate_native(void) { return frame_rate() >= 45; }   /* Senran v90/vc217: effective Native 45/60/90/120 (hooks.c frame-time hooks, pack swap hook; off in movie fallback) */
 int display_native60_requested(void) { return requested_frame_rate() >= 60; }   /* setting/env, even while movie fallback holds 30 */
-int display_native_requested_rate(void) { return requested_frame_rate(); }   /* Senran v90: 30 | 45 | 60 | 120 as requested (window.c framegen base, overlay) */
+int display_native_requested_rate(void) { return requested_frame_rate(); }   /* Senran v90/vc217: 30 | 45 | 60 | 90 | 120 as requested (window.c framegen base, overlay) */
 int display_native_fallback(void) { return __atomic_load_n(&native_fallback_v, __ATOMIC_RELAXED); }   /* 1: movie fallback holds 30 (framegen suspends) */
 void display_native_stats(DisplayNativeStats *out) {
 	if (!out) return;
@@ -525,7 +649,7 @@ void display_native_stats(DisplayNativeStats *out) {
 }
 float display_frame_dt(void) {
 	uint64_t e = __atomic_load_n(clock_fixed() ? &frame_edges_g : &frame_edges, __ATOMIC_RELAXED);
-	float dt = fr_frame_dt(e, frame_rate() == 45 ? 45 : vb_grid_rate);   /* 1/60..1/30 s, 1/120.. at 120; v90: fixed 1/45 at Native 45 */
+	const int r = frame_rate(); float dt = fr_frame_dt(e, r == 45 || r == 90 ? r : vb_grid_rate);   /* 1/60..1/30 s, 1/120.. at 120; fixed 1/45, 1/90 at the host-paced rates */
 	__atomic_add_fetch(&native_dt_calls, 1, __ATOMIC_RELAXED);
 	float ms = dt * 1000.0f, old = native_float_load(&native_dt_ms_bits);
 	native_float_store(&native_dt_ms_bits, old > 0 ? old + (ms - old) * 0.1f : ms);
@@ -534,8 +658,12 @@ float display_frame_dt(void) {
 static uint32_t swap_interval(uint32_t n) { return fr_swap_interval(n, frame_rate()); }
 /* WaitVblankStartMulti(n): n edges, or a swap interval when the pack says the game ticks its frames with it
  * (RECOMP_VBLANK_MULTI_SWAP=1: Killzone Mercenary's Multi(2), frame_rates.h fr_vblank_multi) */
-static uint32_t vblank_multi(uint32_t n) {
+static int vblank_multi_swap(void) {
 	static int swap = -1; if (swap < 0) { const char *e = getenv("RECOMP_VBLANK_MULTI_SWAP"); swap = e && *e == '1'; }
+	return swap;
+}
+static uint32_t vblank_multi(uint32_t n) {
+	const int swap = vblank_multi_swap();
 	uint32_t out = fr_vblank_multi(n, swap ? frame_rate() : 30, swap);
 	if (swap && n > 1 && out < n) __atomic_add_fetch(&native_vblank_capped, 1, __ATOMIC_RELAXED);
 	return out;
@@ -608,12 +736,38 @@ static void vb_wait_until_cb(Cpu *c, uint64_t target, uint32_t count) {
 static void h_wait_vblank_cb(Cpu *c) { vb_wait_until_cb(c, vb_now() + 1, 1); RET(0); }
 static void h_wait_vblank_multi_cb(Cpu *c) {
 	uint32_t n = vblank_multi(A0);
+	if (vblank_multi_swap() && frame_rate() == 90) {
+		/* Native 90 swap path, CB form of h_wait_vblank_multi above:
+		 * no sleep to the 60 Hz edge; callbacks checked before/after
+		 * the vblanks_add instead of once per real edge (risk noted
+		 * there). Non-swap packs keep the edge-by-edge wait. */
+		kernel_check_callbacks(c);
+		if (overlay_paused()) { int b = sched_block_begin(); while (overlay_paused()) usleep(2000); if (b) sched_block_end(); }
+		vb_last_target = vb_now();
+		vblanks_add(n);
+		kernel_check_callbacks(c);
+		RET(0); return;
+	}
 	uint64_t now = vb_now(), base = vb_last_target && vb_last_target + n > now ? vb_last_target : now;
 	vb_wait_until_cb(c, base + n, n); RET(0);
 }
 /* the CB forms of the SetFrameBuf waits: the same "already up: return" rule (vb_wait_setbuf), with the
  * pending callbacks delivered; under the fixed clock they keep their edge-by-edge callback rounds */
 static void vb_wait_setbuf_cb(Cpu *c, uint64_t target, uint32_t count) {
+	if (frame_rate() == 90) {
+		/* Native 90, CB form of vb_wait_setbuf above: no sleep to the
+		 * 60 Hz edge (it capped the callback thread at 60/s); host
+		 * grid pacing instead, callbacks checked once, overlay pause
+		 * and vblanks_add kept. Under the fixed clock the per-edge
+		 * callback rounds collapse to this one check -- replay at 90
+		 * is not the deterministic path; other rates unchanged. */
+		if (clock_fixed()) count = (uint32_t)setbuf_guest_count(count);
+		kernel_check_callbacks(c);
+		if (overlay_paused()) { int b = sched_block_begin(); while (overlay_paused()) usleep(2000); if (b) sched_block_end(); }
+		vb_last_target = vb_now();
+		vblanks_add(count);
+		return;
+	}
 	if (clock_fixed()) {   /* the guest's vblanks still to go, edge by edge with their callback rounds; none: the callbacks only */
 		count = (uint32_t)setbuf_guest_count(count);
 		if (count) vb_wait_until_cb(c, target, count); else { kernel_check_callbacks(c); vb_last_target = vb_now(); }

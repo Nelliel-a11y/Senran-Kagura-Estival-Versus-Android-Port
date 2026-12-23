@@ -294,6 +294,24 @@ static inline int senran_practice_brain_identity_match(
 	       cast == want_cast && generation == want_generation;
 }
 
+/* vc213 Naraku pl33 mati instan sebagai musuh level-max Keduanya
+ * (log 2026-12-22 gen1 pemain pl34 musuh pl33, descriptor level
+ * 0->49): tabel HP musuh ai33_param1/ai34_param1 (base Chunk00,
+ * patch size0 = warisan base, identik keduanya) baris 45-49 =
+ * (0,0,0,0,8,0) HP NOL, beda ai00-ai28 yang baris 45-49-nya cap
+ * (5000,100,100,100,8,0) dan ai29-ai32 placeholder linear HP2550
+ * di baris49. Baris terkuat asli ai33/ai34 = 44 (2500,120,85,55,
+ * 9,0). Init HP musuh fn_810b0dce menimpa HP dari baris aiNN
+ * indeks level descriptor, jadi memaksa 49 = HP0 = tergeletak
+ * mati saat spawn, walau pl33_param1 baris49 HP1500 (alias
+ * id6360 benar; pemain pl34 baris49 HP1520 hidup). Cap musuh
+ * pl33/pl34 di 44 di semua jalur (descriptor + init umum +
+ * init HP musuh); pemain pl33/pl34 tetap 49 dari tabel plNN.
+ * Nilai 5000 cap ai00-28 TIDAK dikarang untuk ai33/34. */
+static inline int senran_fb_enemy_level_cap(int enemy_param) {
+	return enemy_param == 33 || enemy_param == 34
+	     ? 44 : SENRAN_LEVEL_MAX_INDEX;
+}
 /* Level yang dipaksa di hook init cast, atau -1 = biarkan asli.
  * is_enemy: param id >= 0x23 (aiNN/zako) atau init HP musuh;
  * pemain dikenali dari id pilihan + param id pemain, musuh boss dari
@@ -314,7 +332,8 @@ static inline int senran_fb_init_level(int fb_active, int level_mode,
 	/* is_enemy sudah diputuskan pemanggil (param id >= 0x23 di init
 	 * umum, atau init HP musuh fn_810b0dce yang selalu musuh) */
 	if (cast_id != enemy) return -1;
-	if (level_mode == SENRAN_FB_LEVEL_BOTH) return SENRAN_LEVEL_MAX_INDEX;
+	if (level_mode == SENRAN_FB_LEVEL_BOTH)
+		return senran_fb_enemy_level_cap(enemy);
 	(void)practice; (void)ai; (void)orig_level; /* v173: AI tidak mengubah level */
 	return -1;
 }

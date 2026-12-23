@@ -12,6 +12,7 @@
 #include "hle.h"
 #include "hle_small.h"
 #include "memblock_budget.h"
+#include "cri_audit.h"   /* CRI audit: the shared clock-spin bucket (pure logic, tested) */
 #include "settings.h"
 
 /* ---- kernel: time, memory blocks (threads and locks: kernel.c) */
@@ -33,7 +34,20 @@
  * not dodge it by switching calls). RECOMP_TIME_SPIN=0: the old behaviour exactly. The fixed
  * test clock never sleeps here (its time does not advance on its own). Counters log the
  * caller (LR) and thread name: first sleep, then every 50M calls. */
-static uint64_t time_spin_check(Cpu *c, uint64_t t) {
+/* CRI audit (G85 vc202: CRI Server 20.8% median of a big core in battle,
+ * blocked 0 waits/frame): the bucket above only guarded Low/Wide, so a spin
+ * polling a sibling clock -- sceKernelGetProcessTime (pointer form),
+ * sceKernelLibcClock, sceKernelGetSystemTimeWide, sceRtcGetAccumulativeTime,
+ * sceRtcGetCurrentTick -- dodged it entirely and burned its core. Every
+ * process-time reader now shares the one bucket (cri_audit.h): switching
+ * calls cannot dodge it, the threshold (512 reads/2 ms) is 13x above an
+ * audio server metering a 5.3 ms grain, and the returned value is re-read
+ * after any sleep, so no clock semantics change and no audio buffer is
+ * delayed by more than the 1 ms cap against a >=10 ms queue. The fixed
+ * test clock never sleeps and is never read an extra time here (its reads
+ * advance it), so replay determinism is untouched. RECOMP_TIME_SPIN=0:
+ * the old behaviour exactly, for every reader. */
+int recomp_time_spin_sleep(Cpu *c, uint64_t t) {   /* t: guest_time_us() already read; 1 if it slept (re-read your clock) */
 	static int spin_on = -1, spin_n, spin_sleep_us, spin_sleep_max_us;
 	if (spin_on < 0) { const char *e = getenv("RECOMP_TIME_SPIN");
 		spin_on = !(e && *e == '0');
@@ -43,35 +57,29 @@ static uint64_t time_spin_check(Cpu *c, uint64_t t) {
 		if (spin_sleep_us < 0) spin_sleep_us = 0;
 		spin_sleep_max_us = getenv("RECOMP_TIME_SPIN_SLEEP_MAX_US") ? atoi(getenv("RECOMP_TIME_SPIN_SLEEP_MAX_US")) : 1000;
 		if (spin_sleep_max_us < spin_sleep_us) spin_sleep_max_us = spin_sleep_us; }
-	if (!spin_on || guest_clock_fixed()) return t;
-	static __thread uint64_t burst_t0, calls, sleeps, last_sleep_end;
-	static __thread int burst, sleep_cur_us;
-	calls++;
-	if (t - burst_t0 >= 2000) { burst_t0 = t; burst = 0; }
-	if (++burst < spin_n) return t;
-	burst = 0; sleeps++;
-	if (!sleep_cur_us) sleep_cur_us = spin_sleep_us;
-	else if (spin_sleep_us && t - last_sleep_end < 5000 && sleep_cur_us < spin_sleep_max_us) {
-		sleep_cur_us *= 2;
-		if (sleep_cur_us > spin_sleep_max_us) sleep_cur_us = spin_sleep_max_us;
-	} else sleep_cur_us = spin_sleep_us;
-	if (sleeps == 1 || calls % 50000000ull < (uint64_t)spin_n) {
+	if (!spin_on || guest_clock_fixed()) return 0;
+	static __thread CriSpinBucket bucket;
+	int sleep_us = cri_spin_step(&bucket, t, spin_n, spin_sleep_us, spin_sleep_max_us);
+	if (!sleep_us && bucket.burst) return 0;   /* no burst filled: ordinary reader */
+	if (bucket.sleeps == 1 || bucket.calls % 50000000ull < (uint64_t)spin_n) {
 		extern const char *recomp_cur_tname(void);
 		fprintf(stderr, "    time-spin: thread '%s' lr %#x: %llu calls, %llu sleeps (burst %d/2ms, sleep %d us)\n",
-		        recomp_cur_tname(), c->r[14] & ~1u, (unsigned long long)calls,
-		        (unsigned long long)sleeps, spin_n, sleep_cur_us);
+		        recomp_cur_tname(), c->r[14] & ~1u, (unsigned long long)bucket.calls,
+		        (unsigned long long)bucket.sleeps, spin_n, sleep_us);
 	}
-	if (sleep_cur_us > 0) { struct timespec ts = { sleep_cur_us / 1000000, (long)(sleep_cur_us % 1000000) * 1000 }; nanosleep(&ts, 0); }
+	if (sleep_us > 0) { struct timespec ts = { sleep_us / 1000000, (long)(sleep_us % 1000000) * 1000 }; nanosleep(&ts, 0); }
 #ifndef _WIN32
 	else sched_yield();   /* RECOMP_TIME_SPIN_SLEEP_US=0: v10's yield (the A/B) */
 #endif
-	t = guest_time_us();   /* the value after the sleep: never a stale clock */
-	burst_t0 = t; last_sleep_end = t;
-	return t;
+	cri_spin_slept(&bucket, guest_time_us());
+	return 1;
+}
+static uint64_t time_spin_check(Cpu *c, uint64_t t) {
+	return recomp_time_spin_sleep(c, t) ? guest_time_us() : t;   /* the value after the sleep: never a stale clock */
 }
 static void h_time_wide(Cpu *c) { uint64_t t = time_spin_check(c, guest_time_us()); c->r[0] = (uint32_t)t; c->r[1] = (uint32_t)(t >> 32); }
 static void h_time_low(Cpu *c) { RET(time_spin_check(c, guest_time_us())); }
-static void h_time(Cpu *c) { uint64_t t = guest_time_us(); if (A0) WR64(A0, t); RET(0); }
+static void h_time(Cpu *c) { uint64_t t = guest_time_us(); t = time_spin_check(c, t); if (A0) WR64(A0, t); RET(0); }   /* CRI audit: sibling clock, same bucket */
 /* uid -> base, size; size 0 is a free slot (never used, or freed: the UID/slot is up for reuse). This used to be a fixed
  * blocks[256] with nblocks++ never checked against it: a long session making more than 256 (freed or not) allocations over
  * its lifetime silently overflowed into whatever static data followed it. */
@@ -233,13 +241,13 @@ static uint32_t dt_check(uint32_t dt) {   /* sceRtcCheckValid's order: year, mon
 	if (RD32(dt + 12) > 999999) return 0x80251087u;
 	return 0;
 }
-static void h_rtc_tick(Cpu *c) { if (!A0) { RET(RTC_EPTR); return; } WR64(A0, rtc_now()); RET(0); }   /* (SceRtcTick *) */
+static void h_rtc_tick(Cpu *c) { if (!A0) { RET(RTC_EPTR); return; } if (!guest_clock_fixed()) recomp_time_spin_sleep(c, guest_time_us()); WR64(A0, rtc_now()); RET(0); }   /* CRI audit: bucket keyed on guest time, tick re-read after */   /* (SceRtcTick *) */
 /* the network clock: the console keeps it adjusted from the network; the host's clock is the one clock */
 static void h_rtc_network_tick(Cpu *c) { h_rtc_tick(c); }
 static void h_rtc_resolution(Cpu *c) { RET(1000000); }   /* ticks per second */
 /* (HLE-LIB-06) sceRtcGetAccumulativeTime: a microsecond counter that wall-clock changes never reset (psp2kern rtc.h:
  * kernel system time plus the RTC's baselines; before those exist, the system time) -- the host's system time */
-static void h_rtc_accumulative(Cpu *c) { uint64_t t = guest_time_us(); c->r[0] = (uint32_t)t; c->r[1] = (uint32_t)(t >> 32); }
+static void h_rtc_accumulative(Cpu *c) { uint64_t t = time_spin_check(c, guest_time_us()); c->r[0] = (uint32_t)t; c->r[1] = (uint32_t)(t >> 32); }
 /* (HLE-LIB-06) sceRtcGetLastReincarnatedTick(SceRtcTick *): when the console's clock was last set up from nothing (its
  * first boot, or a reset that lost the time). The host's "console" clock starts the first time a game asks: that
  * tick, kept in the shared settings ("rtc_reincarnated_tick") so it stays the same across runs and games; a scripted
@@ -462,7 +470,7 @@ static void h_libc_gettimeofday(Cpu *c) {
  * game's clock: Unit 13's Kynapse pathfinder meters its per-frame time slice with clock() (six
  * reads a frame on KynapseThread), saw its budget gone before it had searched anything, and no
  * enemy ever found a path -- they turned to face the player and never walked. */
-static void h_libc_clock(Cpu *c) { RET((uint32_t)guest_time_us()); }
+static void h_libc_clock(Cpu *c) { RET((uint32_t)time_spin_check(c, guest_time_us())); }   /* CRI audit: clock() was a bucket dodge */
 /* the kernel half of SceLibc's mktime / localtime_r / gmtime_r. Its struct tm is nine ints -- sec,
  * min, hour, mday, mon (0-11), year, wday, yday, isdst -- with the year in FULL (SceLibc adds 1900
  * on the way in and subtracts it on the way out); time_t is 32 bits. Local time is UTC (the host's

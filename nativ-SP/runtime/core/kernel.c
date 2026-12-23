@@ -27,11 +27,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>   /* vc240: SYS_gettid, host TID registry ADPF produsen */
 #include <time.h>
 #include <unistd.h>
 #include "hle.h"
 #include "thread_place.h" /* Senran v10: single-core guest threads on distinct big cores */
 #include "platform.h"
+#include "fulllog.h"   /* fulllog: thread create/start/exit */
 
 /* SceKernelThreadMgr's error codes (vitasdk psp2/kernel/error.h); the games compare against
  * SCE_KERNEL_ERROR_WAIT_TIMEOUT (all three do) and libkernel's own code against the mutex ones */
@@ -175,30 +177,102 @@ static void klock_give(void) { klock_held = 0; pthread_mutex_unlock(&klock); }
  * event counted even in a quiet run, whose log has no import lines to grep. Printed by the bounded
  * stall dump and the exit summary (kernel_report_obj_counts). */
 #define OBJEV 256
-static struct { uint32_t uid; uint64_t n; } objev[OBJEV]; static uint64_t objev_lost;
+/* vc203: this counter took the global klock on every SignalSema/SetEvent
+ * -- the same mutex by_work misses and object creation bounce between
+ * cores -- purely for a diagnostic count. Lock-free now: a slot is
+ * claimed by CAS uid 0->uid (uids are never 0), counts are relaxed
+ * atomic adds, lost is atomic. Same 8-probe bound and semantics; a
+ * racing claim of a different uid just moves the probe on. */
+typedef struct { uint32_t uid; uint64_t n; } ObjevEntry;
+static ObjevEntry objev[OBJEV]; static uint64_t objev_lost;
 static void objev_count(uint32_t uid) {
-	klock_take();
 	unsigned h = (uid >> 1) & (OBJEV - 1);
 	for (int i = 0; i < 8; i++) {
-		if (objev[(h + i) & (OBJEV - 1)].uid == uid || !objev[(h + i) & (OBJEV - 1)].uid) {
-			objev[(h + i) & (OBJEV - 1)].uid = uid; objev[(h + i) & (OBJEV - 1)].n++;
-			klock_give(); return;
+		ObjevEntry *e = &objev[(h + i) & (OBJEV - 1)];
+		uint32_t cur = __atomic_load_n(&e->uid, __ATOMIC_ACQUIRE);
+		if (cur == uid || (!cur && __atomic_compare_exchange_n(&e->uid, &cur, uid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) {
+			__atomic_add_fetch(&e->n, 1, __ATOMIC_RELAXED);
+			return;
 		}
 	}
-	objev_lost++; klock_give();
+	__atomic_add_fetch(&objev_lost, 1, __ATOMIC_RELAXED);
 }
 void kernel_report_obj_counts(void) {
-	klock_take();
-	for (int i = 0; i < OBJEV; i++) if (objev[i].n)
-		fprintf(stderr, "  obj-events uid %#x n %llu\n", objev[i].uid, (unsigned long long)objev[i].n);
-	if (objev_lost) fprintf(stderr, "  obj-events LOST %llu\n", (unsigned long long)objev_lost);
-	klock_give();
+	for (int i = 0; i < OBJEV; i++) {
+		uint64_t n = __atomic_load_n(&objev[i].n, __ATOMIC_RELAXED);
+		if (n) fprintf(stderr, "  obj-events uid %#x n %llu\n",
+		               __atomic_load_n(&objev[i].uid, __ATOMIC_RELAXED), (unsigned long long)n);
+	}
+	uint64_t lost = __atomic_load_n(&objev_lost, __ATOMIC_RELAXED);
+	if (lost) fprintf(stderr, "  obj-events LOST %llu\n", (unsigned long long)lost);
 }
 static __thread Thread *cur_thread;                         /* 0 on the main thread */
 static __thread struct Fiber *cur_fiber;                    /* on a fiber's host thread: the fiber (defined with the fibers, below) */
+static __thread const char *my_fiber_name;                  /* vc203 queue census: this strand's fiber name (set in fiber_identity) */
 static int fiber_dead(struct Fiber *f);                     /* v22: incarnation killed (finalize/clone/re-init) */
 #define SELF() (cur_thread ? cur_thread : &main_thread)
+/* vc240 ADPF produsen: registry host TID thread yang benar-benar menjalankan
+ * guest main + CThread job producer, dicatat runtime saat thread lahir/mati
+ * (bukan tebakan nama comm dari Java: fiber bernama CThread juga ada dan
+ * strand-nya churn). PerfHint.java menerima daftar "main:tid,CThread:tid,..."
+ * lewat display.c perfFrame(String) hanya saat versi berubah; session
+ * dibuat ulang aman saat set berubah. Slot dikunci owner Thread*: restart
+ * guest thread yang sama mengganti TID lama, thread_done mencabutnya. */
+#define ADPF_PRODUCERS_MAX 8
+static struct { Thread *owner; int tid; const char *role; } adpf_producers[ADPF_PRODUCERS_MAX];
+static pthread_mutex_t adpf_m = PTHREAD_MUTEX_INITIALIZER;
+static unsigned adpf_version;
+static int host_tid(void) { return (int)syscall(SYS_gettid); }
+static void adpf_register(Thread *owner, const char *role) {
+	int tid = host_tid();
+	if (tid <= 0) return;
+	pthread_mutex_lock(&adpf_m);
+	int slot = -1;
+	for (int i = 0; i < ADPF_PRODUCERS_MAX; i++) {
+		if (adpf_producers[i].owner == owner) { slot = i; break; }
+		if (!adpf_producers[i].owner && slot < 0) slot = i;
+	}
+	if (slot >= 0 && (adpf_producers[slot].owner != owner || adpf_producers[slot].tid != tid)) {
+		adpf_producers[slot].owner = owner;
+		adpf_producers[slot].tid = tid;
+		adpf_producers[slot].role = role;
+		__atomic_add_fetch(&adpf_version, 1, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&adpf_m);
+}
+static void adpf_unregister(Thread *owner) {
+	int tid = host_tid();
+	pthread_mutex_lock(&adpf_m);
+	for (int i = 0; i < ADPF_PRODUCERS_MAX; i++)
+		if (adpf_producers[i].owner == owner && adpf_producers[i].tid == tid) {
+			adpf_producers[i].owner = 0;
+			adpf_producers[i].tid = 0;
+			adpf_producers[i].role = 0;
+			__atomic_add_fetch(&adpf_version, 1, __ATOMIC_RELEASE);
+		}
+	pthread_mutex_unlock(&adpf_m);
+}
+unsigned kernel_adpf_producer_version(void) { return __atomic_load_n(&adpf_version, __ATOMIC_ACQUIRE); }
+unsigned kernel_adpf_producers(char *buf, int n) {   /* "main:tid,CThread:tid" + versi */
+	pthread_mutex_lock(&adpf_m);
+	unsigned v = adpf_version;
+	int off = 0;
+	if (n > 0) buf[0] = 0;
+	for (int i = 0; i < ADPF_PRODUCERS_MAX && off < n - 1; i++)
+		if (adpf_producers[i].tid > 0)
+			off += snprintf(buf + off, (size_t)(n - off), "%s%s:%d",
+			                off ? "," : "", adpf_producers[i].role, adpf_producers[i].tid);
+	pthread_mutex_unlock(&adpf_m);
+	return v;
+}
 static int strand_dead(void) { return cur_fiber && fiber_dead(cur_fiber); }   /* v53: v48 identity (no generation) */
+/* vc203 queue census: a fiber strand used to be recorded under its owner
+ * guest thread's name, hiding Deploy/Load/ADV job producers behind e.g.
+ * CThread. Diagnostik labels now read "DeployThread@CThread". */
+static void diag_strand_label(char *dst, size_t n) {
+	if (cur_fiber && my_fiber_name) snprintf(dst, n, "%s@%s", my_fiber_name, SELF()->name);
+	else snprintf(dst, n, "%s", SELF()->name);
+}
 /* ---- Senran v23: execution token + per-strand TLS keys 0x41/0x43 ----
  * TLS key 0x41 is the running fiber (libfiber's record; here the SceFiber guest address,
  * 0 on the thread itself) and 0x43 is libult's current-ULT pointer. Both live in the
@@ -321,7 +395,8 @@ void kernel_exec_enter(void) {
 			(void *)__atomic_load_n(&t->exec_owner_fiber, __ATOMIC_ACQUIRE), n);
 	}
 }
-int waitstats_on(void); uint64_t waitstats_now(void); void waitstats_begin(uint64_t t0); void waitstats_wait(uint64_t t0, uint64_t woken_at); void waitstats_sleep(uint64_t t0); void waitstats_name(const char *n);   /* (debug/waitstats.c) */
+int waitstats_on(void); uint64_t waitstats_now(void); void waitstats_begin(uint64_t t0); void waitstats_wait(uint64_t t0, uint64_t woken_at); void waitstats_sleep(uint64_t t0); void waitstats_name(const char *n);
+void waitstats_queue_edge(const char *,const char *,uint32_t,int,const char *,uint32_t,uint32_t,uint32_t,uint32_t,int,uint64_t);   /* (debug/waitstats.c queue census) */
 uint32_t recomp_cur_tid(void) { return cur_tid; }           /* the calling host thread's guest uid (verify.c's RECOMP_WATCH_*) */
 const char *recomp_cur_tname(void) { return SELF()->name; }
 
@@ -673,6 +748,7 @@ extern uint32_t process_param;
  * ask for (SceProcessParam +0x14 sceUserMainThreadPriority, +0x28 sceUserMainThreadCpuAffinityMask:
  * pointers to the values, 0 for the defaults) and admits it */
 void kernel_sched_init(void) {
+	adpf_register(&main_thread, "main");   /* vc240: thread ini yang menjalankan guest entry (main.c) */
 	lwm_count_on = getenv("RECOMP_LWM_COUNT") != NULL;
 	const char *e = getenv("RECOMP_SCHED");
 	/* the main thread's priority and affinity are the process parameters' (sceUserMainThreadPriority
@@ -748,7 +824,9 @@ static void h_unregister_thread_event(Cpu *c) {
 
 static void h_create_thread(Cpu *c) {   /* (name, entry, priority, stack size, attr, affinity, opt) */
 	klock_take();
-	if (nthreads >= MAX_THREADS) { klock_give(); fprintf(stderr, "thread table full (%d)\n", MAX_THREADS); RET(0x80028020u); return; }   /* THREAD_ERROR */
+	if (nthreads >= MAX_THREADS) { klock_give(); fprintf(stderr, "thread table full (%d)\n", MAX_THREADS);
+		fulllog_line("thread", "create name=\"%s\" entry=%#x result=%#x why=table-full lr=%#x", A0 ? (char *)G(A0) : "?", A1, 0x80028020u, c->r[14]);
+		RET(0x80028020u); return; }   /* THREAD_ERROR */
 	Thread *t = &threads[nthreads];
 	memset(t, 0, sizeof *t);
 	t->uid = 0x40010100 + 2 * nthreads++;
@@ -760,9 +838,14 @@ static void h_create_thread(Cpu *c) {   /* (name, entry, priority, stack size, a
 	snprintf(t->name, sizeof t->name, "%s", A0 ? (char *)G(A0) : "?");
 	klock_give();
 	fprintf(stderr, "    thread '%s' uid %#x entry %#x stack %#x+%#x prio %d affinity %#x\n", t->name, t->uid, t->entry, t->stack, t->stack_size, t->prio, t->affinity);
+	{ char q[256]; fulllog_line("thread", "create name=\"%s\" uid=%#x entry=%#x stack=%#x stack_size=%#x prio=%d affinity=%#x attr=%#x result=%#x lr=%#x",
+	                            fulllog_q(t->name, q, sizeof q), t->uid, t->entry, t->stack, t->stack_size, t->prio, t->affinity, t->attr, t->uid, c->r[14]); }
 	RET(t->uid);
 }
 static void thread_done(Thread *t, uint32_t status) {
+	adpf_unregister(t);   /* vc240: TID produsen mati dicabut sebelum done=1 membuka restart */
+	{ char q[256]; fulllog_line("thread", "exit name=\"%s\" uid=%#x entry=%#x status=%#x",
+	                            fulllog_q(t->name, q, sizeof q), t->uid, t->entry, status); }
 	exec_clear_if_owner(t);   /* v23: a finished thread strand releases the token (a fiber ending the thread transfers it in fiber_thread_exits first) */
 	sched_thread_exit(t);
 	klock_take();
@@ -783,6 +866,7 @@ static void *thread_main(void *p) {
 	}
 	plat_thread_guard();   /* room for the fault handlers on a stack overflow (platform.h) */
 	recomp_runfast();   /* FPCR is per host thread */
+	if (!strcmp(t->name, "CThread")) adpf_register(t, "CThread");   /* vc240: job producer aktual */
 	cur_tid = t->uid; cur_thread = t;
 	thread_place_guest(t->name, t->affinity);
 	extern uint32_t tls_block(void);
@@ -795,7 +879,9 @@ static void *thread_main(void *p) {
 		thread_event(t->cpu, t, 4);
 		f(t->cpu);
 		thread_event(t->cpu, t, 8);
-	} else fprintf(stderr, "thread '%s': entry %#x is not recompiled code\n", t->name, t->entry);
+	} else { fprintf(stderr, "thread '%s': entry %#x is not recompiled code\n", t->name, t->entry);
+		char q[256]; fulllog_line("thread", "start-failed name=\"%s\" uid=%#x entry=%#x why=entry-not-recompiled",
+		                          fulllog_q(t->name, q, sizeof q), t->uid, t->entry); }
 	thread_done(t, t->cpu->r[0]);
 	return 0;
 }
@@ -805,11 +891,17 @@ static void spawn(Thread *t, Cpu *n) {
 	pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 16u << 20);   /* host stack: recompiled frames are big */
 	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);   /* nobody joins: WaitThreadEnd uses kcond */
 	sched_admit(t);
-	{ int e = pthread_create(&t->th, &at, thread_main, t); if (e) fprintf(stderr, "thread '%s': pthread_create failed %d\n", t->name, e); }
+	{ int e = pthread_create(&t->th, &at, thread_main, t);
+	  char q[256];
+	  fulllog_line("thread", "start name=\"%s\" uid=%#x entry=%#x result=%d%s", fulllog_q(t->name, q, sizeof q),
+	               t->uid, t->entry, e, e ? " why=pthread_create-failed" : "");
+	  if (e) fprintf(stderr, "thread '%s': pthread_create failed %d\n", t->name, e); }
 }
 static void h_start_thread(Cpu *c) {   /* (uid, arg size, arg block): the block is copied to the new stack */
 	Thread *t = thread_of(A0);
-	if (!t || t == &main_thread) { RET(E_UNKNOWN_THREAD_ID); return; }
+	if (!t || t == &main_thread) {
+		fulllog_line("thread", "start uid=%#x result=%#x why=unknown-thread lr=%#x", A0, E_UNKNOWN_THREAD_ID, c->r[14]);
+		RET(E_UNKNOWN_THREAD_ID); return; }
 	/* NOT_DORMANT only while it runs: a thread that ended (returned or sceKernelExitThread) is DORMANT again and
 	 * starts anew, as the firmware's does (a game's worker thread started once per job; refused, every job after the
 	 * first was dropped -- NIGHT-01 batch B). The old host thread is past thread_done and touches nothing of t (its
@@ -819,7 +911,10 @@ static void h_start_thread(Cpu *c) {   /* (uid, arg size, arg block): the block 
 	if (!running) { t->done = 0; t->status = 0; t->signal_pending = 0; t->signal_waiters = 0; memset(t->signal_waiter, 0, sizeof t->signal_waiter); __atomic_store_n(&t->cb_pending, 0, __ATOMIC_RELAXED); t->wait_type = t->wait_id = 0; t->fiber = 0; t->exec_fiber = 0; t->run_active = 0; t->fgo = t->fexit = 0;
 		__atomic_add_fetch(&t->epoch, 1, __ATOMIC_SEQ_CST); exec_clear(t); t->run_caller_strand = 0; }   /* v23: restart releases any zombie's token; v20 audit: every start clears signal/callback state (Vita3K thread.cpp:220); v22: the epoch bump kills every wait a previous incarnation's strand still holds, so it cannot consume this incarnation's wake/grant or decrement its registry */
 	klock_give();
-	if (running) { RET(E_NOT_DORMANT); return; }
+	if (running) { char q[256];
+		fulllog_line("thread", "start name=\"%s\" uid=%#x result=%#x why=not-dormant lr=%#x",
+		             fulllog_q(t->name, q, sizeof q), t->uid, E_NOT_DORMANT, c->r[14]);
+		RET(E_NOT_DORMANT); return; }
 	thread_kill_strands(t, 0);   /* v22: no strand of the previous incarnation survives the restart */
 	Cpu *n = t->cpu ? t->cpu : calloc(1, sizeof *n);
 	memset(n, 0, sizeof *n);
@@ -842,6 +937,8 @@ uint32_t kernel_run_thread(const char *name, uint32_t entry) {
 	t->init_prio = t->prio = 160;
 	snprintf(t->name, sizeof t->name, "%s", name);
 	klock_give();
+	{ char q[256]; fulllog_line("module", "run-thread name=\"%s\" uid=%#x entry=%#x",
+	                            fulllog_q(name, q, sizeof q), t->uid, entry); }
 	Cpu *n = calloc(1, sizeof *n);
 	n->r[13] = t->stack + t->stack_size - 16; n->r[14] = 0xfffffffe; n->fpscr = 0x03000000;
 	spawn(t, n);
@@ -850,6 +947,8 @@ uint32_t kernel_run_thread(const char *name, uint32_t entry) {
 	while (!t->done) { if (!b) b = sched_block_begin(); pthread_cond_wait(&kcond, &klock); }
 	klock_give();
 	if (b) sched_block_end();
+	{ char q[256]; fulllog_line("module", "run-thread-returned name=\"%s\" uid=%#x entry=%#x status=%#x",
+	                            fulllog_q(name, q, sizeof q), t->uid, entry, t->status); }
 	return t->status;
 }
 static void fiber_thread_exits(void);   /* below: a fiber ending its thread releases the thread's host thread too */
@@ -857,7 +956,10 @@ static void h_exit_thread(Cpu *c) {
 	Thread *t = cur_thread;
 	fiber_thread_exits();
 	if (t && !cur_fiber) exec_clear_if_owner(t);   /* v23 */
-	if (!t) { fprintf(stderr, "main thread exited (%#x)\n", A0); exit(0); }
+	if (!t) { fprintf(stderr, "main thread exited (%#x)\n", A0);
+		fulllog_line("thread", "exit name=\"main\" status=%#x why=sceKernelExitThread", A0);
+		fulllog_close("main-thread-exit");
+		exit(0); }
 	if (!cur_fiber) thread_kill_strands(t, 0);   /* v22: fibers left blocked by the exiting thread die with it */
 	uint32_t status = A0;
 	thread_event(c, t, 8);
@@ -867,9 +969,16 @@ static void h_exit_thread(Cpu *c) {
 static void h_exit_delete_thread(Cpu *c) { if (cur_thread) cur_thread->deleted = 1; h_exit_thread(c); }
 static void h_delete_thread(Cpu *c) {
 	Thread *t = thread_of(A0);
-	if (!t || t == &main_thread) { RET(E_UNKNOWN_THREAD_ID); return; }
-	if (t->started && !t->done) { RET(E_NOT_DORMANT); return; }   /* only a dormant thread can be deleted */
+	if (!t || t == &main_thread) {
+		fulllog_line("thread", "delete uid=%#x result=%#x why=unknown-thread lr=%#x", A0, E_UNKNOWN_THREAD_ID, c->r[14]);
+		RET(E_UNKNOWN_THREAD_ID); return; }
+	if (t->started && !t->done) { char q[256];
+		fulllog_line("thread", "delete name=\"%s\" uid=%#x result=%#x why=not-dormant lr=%#x",
+		             fulllog_q(t->name, q, sizeof q), t->uid, E_NOT_DORMANT, c->r[14]);
+		RET(E_NOT_DORMANT); return; }   /* only a dormant thread can be deleted */
 	t->deleted = 1;
+	{ char q[256]; fulllog_line("thread", "delete name=\"%s\" uid=%#x result=0 lr=%#x",
+	                            fulllog_q(t->name, q, sizeof q), t->uid, c->r[14]); }
 	RET(0);
 }
 /* the *CB system calls (WaitSemaCB, WaitEventFlagCB, ...): while the thread sleeps, a notification
@@ -1265,6 +1374,7 @@ typedef struct Waiter {
 	uint32_t bits, mode, out, udata;/* event flag / simple event: the pattern wanted, the wait mode, where the result pattern and user data go */
 	int woken; uint32_t result;   /* v53: no granted flag -- v51 grant-undo reverted, a granted zombie consumes its grant as in v48 */
 	uint64_t wake_ns;               /* when wake() signalled it (RECOMP_WAIT_STATS: the hand-off's latency) */
+	char diag_producer[32]; uint32_t diag_producer_tid; /* queue census: who released this wait */
 	pthread_cond_t *cv;
 	struct Waiter *next, *prev;
 } Waiter;
@@ -1412,14 +1522,70 @@ static Obj *by_uid(uint32_t uid, int kind) {   /* one reference held on success 
 typedef struct WorkNode { Obj *o; struct WorkNode *next; } WorkNode;
 static WorkNode *by_work_hash[1 << 16];
 static WorkNode *work_free_list;   /* v47: unlinked nodes are reused, not freed (same fragmentation argument, 16 B at a time) */
+/* vc202 queue audit: every LwMutex/Ult/LwCond operation resolved its work
+ * area through the one global klock (vc202 G85: 1.57M LwMutex lock/unlock
+ * + Ult/LwCond lookups in one session, all bouncing that mutex between
+ * the 2 big cores and the little set the guest job threads sit on).
+ * A per-host-thread cache skips klock+hash walk on a hit. Safety:
+ * the entry holds a reference (the Obj can never be recycled under it),
+ * and a generation bumped by every new_obj_at/unlink_work invalidates
+ * entries, so a work area re-created (newest-first semantics) or
+ * deleted is never served stale; a delete that skips unlink (Ult
+ * destroy) is caught by the deleted check, and the generation is
+ * re-read after validation so a create that completed meanwhile turns
+ * the hit into a slow-path lookup. RECOMP_BYWORK_CACHE=0: old path.
+ * vc203: battle still missed 341/frame against 593 hits/frame -- the
+ * 4-entry direct-mapped slot ((work>>2)^kind)&3 thrashes when CRI's
+ * ~316 lock pairs/frame cycle through more than 4 work areas, and one
+ * global generation meant any kind's create/delete invalidated every
+ * entry. Now 32 entries with a splitmix slot hash and a generation per
+ * kind (a LwCond churn no longer evicts LwMutex entries). Hit/miss
+ * counters are Diagnostik-only: they were two global atomic RMWs on one
+ * cacheline per lookup (~934/frame) paid even in production. Bounded
+ * leak: <=32 pinned Objs per host thread ever created. */
+static uint32_t by_work_gen[16];   /* per kind (kinds are 1..11) */
+static uint64_t by_work_hits, by_work_misses;
+static int by_work_cache_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_BYWORK_CACHE"); v = !(e && *e == '0'); } return v; }
+static uint32_t *by_work_gen_of(int kind) { return &by_work_gen[kind >= 0 && kind < 16 ? kind : 0]; }
+typedef struct { uint32_t work, gen; int kind; Obj *o; } ByWorkEntry;   /* o: one reference held */
+#define BY_WORK_CACHE_N 32
+static __thread ByWorkEntry by_work_cache[BY_WORK_CACHE_N];
+static unsigned by_work_slot(uint32_t work, int kind) {
+	uint64_t x = ((uint64_t)work << 8) ^ (uint64_t)(uint32_t)kind;
+	x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 27; x *= 0x94d049bb133111ebull; x ^= x >> 31;
+	return (unsigned)x & (BY_WORK_CACHE_N - 1);
+}
 static Obj *by_work(uint32_t work, int kind) {   /* one reference held on success (obj_put it) */
+	uint32_t *genp = by_work_gen_of(kind);
+	if (by_work_cache_on()) {
+		ByWorkEntry *e = &by_work_cache[by_work_slot(work, kind)];
+		uint32_t gen = __atomic_load_n(genp, __ATOMIC_ACQUIRE);
+		Obj *o = e->o;
+		if (o && e->work == work && e->kind == kind && e->gen == gen
+		    && o->work == work && o->kind == kind && !__atomic_load_n(&o->deleted, __ATOMIC_ACQUIRE)
+		    && __atomic_load_n(genp, __ATOMIC_ACQUIRE) == gen) {
+			__atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+			if (waitstats_on()) __atomic_add_fetch(&by_work_hits, 1, __ATOMIC_RELAXED);
+			return o;
+		}
+	}
 	klock_take();
 	Obj *r = 0;
 	for (WorkNode *n = by_work_hash[(work >> 2) & 0xffff]; n; n = n->next) if (n->o->work == work && n->o->kind == kind && !n->o->deleted) { r = n->o; break; }
 	if (r) __atomic_add_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
+	uint32_t gen = __atomic_load_n(genp, __ATOMIC_RELAXED);
 	klock_give();
+	if (by_work_cache_on()) {
+		if (waitstats_on()) __atomic_add_fetch(&by_work_misses, 1, __ATOMIC_RELAXED);
+		ByWorkEntry *e = &by_work_cache[by_work_slot(work, kind)];
+		Obj *old = e->o;
+		if (r) __atomic_add_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);   /* the cache's own reference */
+		e->work = work; e->kind = kind; e->gen = gen; e->o = r;
+		if (old) obj_put(old);
+	}
 	return r;
 }
+void kernel_by_work_stats(uint64_t *hits, uint64_t *misses) { *hits = __atomic_load_n(&by_work_hits, __ATOMIC_RELAXED); *misses = __atomic_load_n(&by_work_misses, __ATOMIC_RELAXED); }
 static Obj *new_obj_at(int kind, uint32_t name, uint32_t attr, uint32_t work) {   /* a lightweight object, found by its work area (newest first: a work area can be reused) */
 	Obj *o = new_obj(kind, name, attr);
 	o->work = work;
@@ -1427,12 +1593,14 @@ static Obj *new_obj_at(int kind, uint32_t name, uint32_t attr, uint32_t work) { 
 	WorkNode *n = work_free_list;
 	if (n) work_free_list = n->next; else n = malloc(sizeof *n);
 	n->o = o; n->next = by_work_hash[(work >> 2) & 0xffff]; by_work_hash[(work >> 2) & 0xffff] = n;
+	__atomic_add_fetch(by_work_gen_of(kind), 1, __ATOMIC_ACQ_REL);   /* invalidate this kind's by_work caches (newest-first) */
 	klock_give();
 	return o;
 }
 static void unlink_work(Obj *o) {
 	klock_take();
 	for (WorkNode **pp = &by_work_hash[(o->work >> 2) & 0xffff]; *pp; pp = &(*pp)->next) if ((*pp)->o == o) { WorkNode *n = *pp; *pp = n->next; n->next = work_free_list; work_free_list = n; break; }
+	__atomic_add_fetch(by_work_gen_of(o->kind), 1, __ATOMIC_ACQ_REL);   /* invalidate this kind's by_work caches */
 	klock_give();
 }
 /* v47 mem-log counters: live (created, not deleted), deleted/recycled totals, free-list and
@@ -1461,7 +1629,7 @@ static void dequeue(Obj *o, Waiter *w) {
 	if (w->next) w->next->prev = w->prev; else o->tail = w->prev;
 	w->next = w->prev = 0; o->nwait--;
 }
-static void wake(Obj *o, Waiter *w, uint32_t result) { dequeue(o, w); w->result = result; if (waitstats_on()) w->wake_ns = waitstats_now(); __atomic_store_n(&w->woken, 1, __ATOMIC_RELEASE); pthread_cond_signal(w->cv); }
+static void wake(Obj *o, Waiter *w, uint32_t result) { dequeue(o, w); w->result = result; if (waitstats_on()) { w->wake_ns = waitstats_now(); diag_strand_label(w->diag_producer, sizeof w->diag_producer); w->diag_producer_tid = cur_tid; } __atomic_store_n(&w->woken, 1, __ATOMIC_RELEASE); pthread_cond_signal(w->cv); }
 /* Senran v22: is this queued waiter still its incarnation's live strand? A killed clone/zombie
  * (fiber re-init/clone/finalize over it, thread restart) stays queued until a grant, a delete or
  * its timeout reaches it; every grant path prunes dead waiters FIRST, waking them with the
@@ -1492,7 +1660,7 @@ static uint32_t wait_on(Obj *o, Waiter *w, uint32_t timeout_p, uint32_t edelete,
 	struct timespec ts; int timed = deadline(timeout_p, &ts);
 	const uint64_t ws_t0 = waitstats_on() ? waitstats_now() : 0;
 	if (ws_t0) waitstats_begin(ws_t0);
-	w->tid = cur_tid; w->prio = cur_prio(); w->cv = wait_cv();
+	w->tid = cur_tid; w->prio = cur_prio(); w->cv = wait_cv(); w->diag_producer[0] = 0; w->diag_producer_tid = 0;
 	w->thread = SELF(); w->fiber = cur_fiber; w->epoch = __atomic_load_n(&w->thread->epoch, __ATOMIC_ACQUIRE);
 	if (strand_dead()) return E_DEAD_STRAND;   /* v22: never queue a killed incarnation */
 	enqueue(o, w);
@@ -1513,7 +1681,14 @@ static uint32_t wait_on(Obj *o, Waiter *w, uint32_t timeout_p, uint32_t edelete,
 	}
 	if (t) cb_publish(t, 0, 0);
 	thread_waits(0, 0);
-	if (ws_t0) waitstats_wait(ws_t0, w->woken ? w->wake_ns : 0);
+	if (ws_t0) {
+		const char *prod = w->woken && w->diag_producer[0] ? w->diag_producer
+			: o->deleted ? "(delete)" : (t && cb_pending(t)) ? "(callback)" : !waiter_live(w) ? "(dead-strand)" : "(timeout)";
+		char waiter_label[48]; diag_strand_label(waiter_label, sizeof waiter_label);
+		waitstats_queue_edge(waiter_label, prod, w->diag_producer_tid, o->kind, o->name,
+		                     o->uid, o->work, w->bits, w->mode, w->need, waitstats_now() - ws_t0);
+		waitstats_wait(ws_t0, w->woken ? w->wake_ns : 0);
+	}
 	if (b) {   /* a slot again, without o->m: a slot holder may need o->m meanwhile (the wake, the result, a deletion are all re-read under it below) */
 		pthread_mutex_unlock(&o->m);
 		sched_block_end();
@@ -2469,7 +2644,15 @@ static void h_delay_cb(Cpu *c) {
 	uint32_t us = A0 ? A0 : 1;
 	run_callbacks(c);
 	thread_waits(2, 0);
+	/* CRI audit: DelayThreadCB was invisible in the waits report (only the
+	 * non-CB h_delay counted sleeps), so CRI's server loop read as pure CPU
+	 * with 0.00 sleeps ms/frame and spin-vs-work was undecidable from the
+	 * log. Count it the same way (diag only; includes any callback guest
+	 * work run inside the sleep, which is the point: that work is CRI's). */
+	const uint64_t ws_t0 = waitstats_on() ? waitstats_now() : 0;
+	if (ws_t0) waitstats_begin(ws_t0);
 	kernel_cb_sleep(c, mono_us() + us);
+	if (ws_t0) waitstats_sleep(ws_t0);
 	thread_waits(0, 0);
 	guest_time_slept(us);
 	RET(0);
@@ -2892,7 +3075,7 @@ static void fiber_kill_at_locked(uint32_t addr, Fiber *except) {
 static pthread_cond_t *thread_fcv(Thread *t) { if (!t->fcv) { t->fcv = malloc(sizeof *t->fcv); pthread_cond_init(t->fcv, 0); } return t->fcv; }   /* flock held */
 static void fiber_identity(Fiber *f) {   /* the fiber's host thread is the thread it runs under: uid, TLS (sceKernelGetThreadId, errno, ...) */
 	Thread *t = f->thread;
-	cur_tid = t->uid; cur_thread = t == &main_thread ? 0 : t; recomp_tpidruro = t->tls; cur_fiber = f;
+	cur_tid = t->uid; cur_thread = t == &main_thread ? 0 : t; recomp_tpidruro = t->tls; cur_fiber = f; my_fiber_name = f->name;
 	my_fiber_addr = f->addr; f->host_strand = my_strand();
 	/* v24: this incarnation's real strand into the owner records fiber_resume filled
 	 * with 0 (fresh/clone) -- only where this Fiber is the recorded owner. */
@@ -2910,6 +3093,7 @@ static void fiber_park(Fiber *f) {   /* flock held: until a Run/Switch resumes i
 	f->parked = 0;
 	f->go = 0;
 	if (f->finalize) { pthread_mutex_unlock(&flock); exec_clear_if_owner(f->thread); sched_dead_strand_exit(); fiber_unregister(f); pthread_exit(0); }   /* v67: v48 strand-exit unregister restored */
+	thread_place_fiber(f->name);   /* vc203: parked job strand off little cores before guest code (repeat = pointer compare) */
 	if (f->restart) {   /* v73: fresh entry on this same strand; flock released here, the caller's unlock/RET is abandoned with its frame */
 		f->restart = 0;
 		/* v74: mimic a fresh host thread (clone): stale TLS 0x43 of the previous
@@ -2934,6 +3118,7 @@ static void *fiber_main(void *p) {
 #endif
 	  if (waitstats_on()) waitstats_name(f->name);
 	}
+	thread_place_fiber(f->name);   /* vc203: job fiber strand placement (Dynamic 2-big only) */
 	plat_thread_guard();
 	recomp_runfast();
 restart_entry:   /* v73: a context-less restart longjmps here from fiber_park (flock already released there) */
@@ -3412,7 +3597,10 @@ static void h_tls_addr(Cpu *c) {   /* the guest thread's, not the host thread's:
 	if (exec_is_owner(t)) tls_restore_strand(t);   /* v23: 0x41/0x43 are this strand's at the read point (pure import: no dispatch gate) */
 	RET(A0 < 256 ? t->tls_keys + 4 * A0 : 0);
 }
-static void h_system_time_wide(Cpu *c) { uint64_t t = guest_time_us(); c->r[0] = (uint32_t)t; c->r[1] = (uint32_t)(t >> 32); }
+/* CRI audit: sceKernelGetSystemTimeWide shares sysmem.c's clock-spin bucket
+ * (weak: kernel_test links kernel.c without sysmem.c and keeps the plain read) */
+__attribute__((weak)) int recomp_time_spin_sleep(Cpu *c, uint64_t t);
+static void h_system_time_wide(Cpu *c) { uint64_t t = guest_time_us(); if (recomp_time_spin_sleep && recomp_time_spin_sleep(c, t)) t = guest_time_us(); c->r[0] = (uint32_t)t; c->r[1] = (uint32_t)(t >> 32); }
 /* the kernel timers (CreateTimer/StartTimer/GetTimerTimeWide): the game's task subsystem keeps its
  * deadlines on one of these -- with a stub that always read 0 its poll conditions could never fire.
  * Reference semantics (Vita3K Timer, kernel/src/sync_primitives.cpp + SceThreadmgr.cpp): a restart

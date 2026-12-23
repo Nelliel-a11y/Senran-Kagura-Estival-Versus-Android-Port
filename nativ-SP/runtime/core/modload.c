@@ -18,6 +18,7 @@
 #include <string.h>
 #include <ctype.h>
 #include "hle.h"
+#include "fulllog.h"   /* fulllog: module load/start/unload */
 
 /* main.c's loader (a test supplies its own): an image's segments and exports in; its module_start / module_stop
  * (0: none) and the address range it covers out; 0 on success */
@@ -84,20 +85,32 @@ static void h_load_start_module(Cpu *c) {
 	if (i == nmods) {
 		if (!strncmp(key, "sce_module/", 11)) {   /* the game's start-up modules: MODULES loaded and started them before the game */
 			fprintf(stderr, "    modload: %s: loaded with the program (MODULES), id %#x\n", raw, PRELOADED_ID);
+			fulllog_serve("module", raw, "preloaded", 0, 0, "why=sce_module-loaded-at-start");
 			if (status) WR32(status, 0);
 			RET(PRELOADED_ID); return;
 		}
-		fprintf(stderr, "    modload: %s: no module image (pack LOAD_MODULES) -> %#x\n", raw, E_NOENT); RET(E_NOENT); return;
+		fprintf(stderr, "    modload: %s: no module image (pack LOAD_MODULES) -> %#x\n", raw, E_NOENT);
+		{ char extra[256]; snprintf(extra, sizeof extra, "result=%#x why=no-module-image lr=%#x", E_NOENT, c->r[14]);
+		  fulllog_miss("module", raw, "app0", extra); }
+		RET(E_NOENT); return;
 	}
 	if (!mods[i].loaded) {
 		if (image_load_module(mods[i].img, &mods[i].start, &mods[i].stop, &mods[i].lo, &mods[i].hi)) {
-			fprintf(stderr, "    modload: %s: image %s unreadable\n", raw, mods[i].img); RET(E_MODULEMGR_START_FAILED); return;
+			fprintf(stderr, "    modload: %s: image %s unreadable\n", raw, mods[i].img);
+			{ char extra[900], q[700]; snprintf(extra, sizeof extra, "image=\"%s\" result=%#x why=image-unreadable lr=%#x",
+			                                    fulllog_hostq(mods[i].img, q, sizeof q), E_MODULEMGR_START_FAILED, c->r[14]);
+			  fulllog_miss("module", raw, "app0", extra); }
+			RET(E_MODULEMGR_START_FAILED); return;
 		}
 		mods[i].loaded = 1;
 		imports_reset();
 	}
 	uint32_t r = mods[i].start ? guest_call4(c, mods[i].start, args, argp, 0, 0) : 0;
 	fprintf(stderr, "    modload: %s loaded at %#x-%#x, module_start -> %#x, id %#x\n", raw, mods[i].lo, mods[i].hi, r, modid(i));
+	{ char extra[1100], q[700];
+	  snprintf(extra, sizeof extra, "image=\"%s\" range=%#x-%#x start=%#x stop=%#x module_start_result=%#x id=%#x args=%u lr=%#x",
+	           fulllog_hostq(mods[i].img, q, sizeof q), mods[i].lo, mods[i].hi, mods[i].start, mods[i].stop, r, modid(i), args, c->r[14]);
+	  fulllog_serve("module", raw, "app0", mods[i].hi > mods[i].lo ? mods[i].hi - mods[i].lo : 0, 0, extra); }
 	if (status) WR32(status, r);
 	RET(modid(i));
 }
@@ -107,13 +120,16 @@ static void h_stop_unload_module(Cpu *c) {
 	table();
 	int i = index_of(A0);
 	uint32_t args = A1, argp = A2, status = STK(1);
-	if (A0 == PRELOADED_ID) { if (status) WR32(status, 0); RET(0); return; }
-	if (i < 0) { RET(E_MODULEMGR_NOENT); return; }
+	if (A0 == PRELOADED_ID) { fulllog_line("module", "stop-unload id=%#x result=0 why=preloaded lr=%#x", A0, c->r[14]);
+		if (status) WR32(status, 0); RET(0); return; }
+	if (i < 0) { fulllog_line("module", "stop-unload id=%#x result=%#x why=unknown-id lr=%#x", A0, E_MODULEMGR_NOENT, c->r[14]);
+		RET(E_MODULEMGR_NOENT); return; }
 	uint32_t r = mods[i].stop ? guest_call4(c, mods[i].stop, args, argp, 0, 0) : 0;
 	image_drop_exports(mods[i].lo, mods[i].hi);
 	mods[i].loaded = 0;
 	imports_reset();
 	fprintf(stderr, "    modload: %s unloaded, module_stop -> %#x\n", mods[i].path, r);
+	fulllog_line("module", "stop-unload path=\"%s\" id=%#x module_stop_result=%#x result=0 lr=%#x", mods[i].path, A0, r, c->r[14]);
 	if (status) WR32(status, r);
 	RET(0);
 }

@@ -14,12 +14,26 @@
  *
  * The memo therefore caches ONLY that negative answer, keyed by the
  * full descriptor plus a serial the caller bumps at every structural
- * change (scene begin, target/depth entry create/repurpose/recreate).
+ * change (target/depth entry create/repurpose/recreate, depth
+ * fmt/type/ms change, target kind switch, render-scale change).
  * A hit skips the scan; get_texture() still runs its own per-frame
  * freshness/watch check afterwards, so texture content changes are
  * detected exactly as before. Positive resolutions (exact target,
  * colour/depth view, guest-memory sync) are never memoised: their
  * generation checks run on every bind as before.
+ *
+ * vc215-fix: scene begin no longer bumps the serial. It changed no
+ * table structure by itself -- get_target/depth_entry_for below it
+ * bump on actual create/repurpose/recreate -- but it invalidated
+ * the memo every scene (~2.6 scenes/frame; vc215 G85 serial 5741,
+ * 277035 scans vs 440038 hits), so the first bind of every texture
+ * in every scene rescanned both tables. Audit of the remaining
+ * mutations: idle release only removes overlap (a negative answer
+ * stays negative; recreation bumps), apply_render_scale and the
+ * target kind switch now bump explicitly, scene_region_read is
+ * still evaluated fresh before every lookup (a snapshot read never
+ * takes the memo), and the negative path's sampled-flag side
+ * effect is empty by construction (no containing target).
  *
  * Direct-mapped, 2048 slots: a collision just evicts (next bind rescans
  * and re-stores). RECOMP_BIND_MEMO=0 in gfx_gpu.c disables it entirely.

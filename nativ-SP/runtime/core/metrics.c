@@ -45,6 +45,7 @@
 void display_native_stats(DisplayNativeStats *out) __attribute__((weak));   /* display.c; absent in metrics_test */
 void window_framegen_info(int *, int *, int *, float *) __attribute__((weak));   /* window.c v90; absent headless */
 void window_pacing_info(unsigned long long *, unsigned long long *, unsigned long long *, float *, float *) __attribute__((weak));
+void thread_place_little_2big(const char *) __attribute__((weak));   /* thread_place.c; absent in metrics_test */
 float window_framegen_output_fps(void) __attribute__((weak));
 
 static uint64_t now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000; }
@@ -77,7 +78,9 @@ void metrics_add_lock_wait(uint64_t us) { __atomic_add_fetch(&acc_lock_wait_us, 
 void metrics_add_window_lock(uint64_t us) { __atomic_add_fetch(&acc_win_lock_us, us, __ATOMIC_RELAXED); }
 void metrics_add_window_acquire(uint64_t us) { __atomic_add_fetch(&acc_win_acq_us, us, __ATOMIC_RELAXED); }
 /* (DECKPERF-01) the performance log's renderer breakdown, ms per game frame over the last tick: the lock wait and hold above,
- * the window's swapchain acquire wait (window.c), then gfx_gpu_perf_steps' draw-path steps (gfx.h GFX_PERF_*) and what the steps leave of their total. -1: not collected */
+ * the window's swapchain acquire wait (window.c) -- those three are cheap and collected whenever the log or full overlay
+ * wants costs -- then gfx_gpu_perf_steps' draw-path steps (gfx.h GFX_PERF_*) and what the steps leave of their total, which
+ * exist only on frames whose per-draw timers ran. -1: not collected */
 #define PL_STEPS 12
 enum { PL_LOCK_WAIT, PL_WIN_LOCK, PL_WIN_ACQ, PL_GPU0, PL_OTHER = PL_GPU0 + PL_STEPS, PL_N };
 static const char *const pl_names = "lock_wait_ms,window_lock_ms,acquire_ms,draw_path_ms,setup_ms,vfetch_ms,shader_ms,pipe_ms,vbuf_ms,bind_ms,texhash_ms,texup_ms,scene_sync_ms,pass_ms,submit_ms,other_ms";
@@ -231,19 +234,32 @@ int metrics_perflog_on(void) {
 	return v;
 }
 void metrics_perflog_set(int on) { __atomic_store_n(&perflog_v, on ? 1 : 0, __ATOMIC_RELAXED); }
+/* Two different asks, deliberately not one gate. metrics_costs_wanted: the cheap
+ * per-frame accounting the full overlay and the perflog CSV both read (machine
+ * sampler, lock/window/acquire waits, build/upload/skip counts). The perflog must
+ * keep producing its CSV for Kirim log. metrics_timers_wanted: gfx_gpu.c's
+ * per-draw CPU timers (~20 clock reads a draw), which only the full overlay
+ * displays; the perflog alone must not turn them on, or a CSV test pays the very
+ * timer tax it is meant to measure the absence of. With timers off, the CSV's
+ * build_ms/wait_ms and draw-path step columns are -1 (not collected), while
+ * fps/frame/render_ms/present/draws and the lock/window/acquire columns stay
+ * measured. Explicit diagnostics (RECOMP_GPU_TIMERS=1, GPU_STATS, hitch/diag,
+ * record-stats) still enable timers in gfx_gpu.c's own gate. */
 int metrics_costs_wanted(void) { return metrics_osd_level() == 2 || metrics_perflog_on(); }
+int metrics_timers_wanted(void) { return metrics_osd_level() == 2; }
 static int win_w, win_h;
 void metrics_set_window_size(int w, int h) { win_w = w; win_h = h; }   /* (two ints, read once a second: no lock) */
 void metrics_set_gpu_name(const char *name) { pthread_mutex_lock(&mx); snprintf(gpu_name_v, sizeof gpu_name_v, "%s", name ? name : ""); pthread_mutex_unlock(&mx); }
 
 /* the renderer's per-frame work while the full level shows (gfx_gpu.c's frame costs), summed until the next tick */
-static uint64_t rc_frames, rc_builds, rc_uploads, rc_skipped, rc_build_us, rc_wait_us; static int rc_have;
+static uint64_t rc_frames, rc_timer_frames, rc_builds, rc_uploads, rc_skipped, rc_build_us, rc_wait_us; static int rc_have;
 
 /* the sampler thread: the machine's numbers twice a second while the full level shows, then it ends (the next full
  * level starts another). The lows are sorted here too: up to 4096 frame times, off the game's thread. */
 static int sampler_running;   /* guarded by mx */
 static void *sampler(void *arg) {
 	(void)arg;
+	if (thread_place_little_2big) thread_place_little_2big("metrics sampler");   /* vc215: inherits window core otherwise (dynamic 2-big only) */
 	static float lows_buf[RING_CAP];
 	char cpu_name[64]; plat_cpu_name(cpu_name, sizeof cpu_name);
 	pthread_mutex_lock(&mx); char want[96]; snprintf(want, sizeof want, "%s", gpu_name_v); pthread_mutex_unlock(&mx);
@@ -546,7 +562,7 @@ static void plog_open(uint64_t now) {
 	        tv && *tv ? tv : "-", tid && *tid ? tid : "-", gv && *gv ? gv : "", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, plat_cpu_count());
 	fputs("# cpu: ", plog); for (const char *c = cpu; *c; c++) if (*c != '\n' && *c != '\r') fputc(*c, plog);
 	fputs("\n# gpu: ", plog); for (const char *c = gpu_name_v; *c; c++) if (*c != '\n' && *c != '\r') fputc(*c, plog);
-	fprintf(plog, "\n# renderer: %s, render scale %g, window %dx%d\n# -1 = no value on this machine or renderer; cpu_game_pct is the game process, percent of all cores; cpu_total_pct -1 on Android (/proc/stat restricted); render_ms is the renderer's CPU time per game frame; build/upload/wait columns are per game frame (gpu renderer only)\n", gpu ? "gpu" : "soft", rs, win_w, win_h);
+	fprintf(plog, "\n# renderer: %s, render scale %g, window %dx%d\n# -1 = no value on this machine or renderer, or not collected; cpu_game_pct is the game process, percent of all cores; cpu_total_pct -1 on Android (/proc/stat restricted); render_ms is the renderer's CPU time per game frame; build/upload/wait columns are per game frame (gpu renderer only); build_ms, wait_ms and the draw_path_ms..other_ms step columns are -1 unless per-draw timers were collected (full overlay or an explicit timer diagnostic) -- the perflog alone does not enable them; lock_wait_ms, window_lock_ms and acquire_ms are always collected with the log\n", gpu ? "gpu" : "soft", rs, win_w, win_h);
 	fputs("t_s,fps,frame_avg_ms,frame_max_ms,frame_low1_ms,low1pct_fps_10s,speed,window_fps,render_ms,present_ms,scenes,draws,gpu_draws,fallback_draws,shader_builds,build_ms,tex_uploads,wait_ms,skipped_draws,cpu_game_pct,cpu_total_pct,threads,ram_game_mb,ram_used_mb,gpu_pct,gpu_clock_mhz,gpu_temp_c,gpu_power_w,vram_used_mb,audio_queued_ms,audio_underruns,renderer,res,", plog); fputs(pl_names, plog); fputs(",native_requested,native_effective,native_fallback,guest_unique_s,dt_ms,dt_calls_s,edges,setbuf_capped_s,vblank_capped_s,input_edges_s,movie_age_frames,pace45_waits_s,pace45_resyncs_s,pace45_wait_ms,pace45_late_max_ms,fg_base,fg_mult,fg_target,fg_output_fps,present_dropped_cum,present_repeat_cum,present_fast_cum,frame_age_ms,panel_refresh_hz,mapped_on,mapped_entries,mapped_kb,mapped_budget_kb,memcpy_vertex_kb_s,memcpy_index_kb_s,memcpy_ldst_kb_s,memcpy_uniform_kb_s,upload_vertex_kb_s,upload_index_kb_s,upload_ldst_kb_s,upload_uniform_kb_s,clean_reuse_s,clean_kb_s,dirty_s,dirty_kb_s,small_s,large_s,push_uniform_s,push_uniform_kb_s,cache_hit_s,cache_miss_s,cache_evict_s,cache_fallback_s,hash_ms_s,cache_upload_ms_s,vtx_hit_s,vtx_miss_s,vtx_clean_kb_s,vtx_hash_ms_s,vtx_entries,vtx_kb,dedup_hit_s,dedup_kb_s,dedup_cmp_s,dedup_cmp_ms_s,gen_hit_s,gen_dirty_s,gen_hash_avoided_kb_s,uniform_bda_hit_s,uniform_bda_fallback_s,uniform_bda_avoided_kb_s,uniform_recording_ms_s,protect_calls_s,protect_pages_s,false_dirty_s,effects_mode,shadow_mode,fx_effect_draws_s,fx_skipped_s,fx_thinned_s,shadow_pass_skipped_s,shadow_white_binds_s\n", plog);   /* v90/v99 appended, order of old columns kept */
 	plog_bytes = (unsigned long)ftell(plog); fflush(plog);
 }
@@ -675,10 +691,15 @@ static void maybe_tick(uint64_t now) {
 		native_last = ns; native_last_us = now;
 	}
 	if (rc_have && rc_frames) {
-		snap.builds = (float)rc_builds / rc_frames; snap.build_ms = (float)(rc_build_us / 1000.0 / rc_frames);
-		snap.tex_uploads = (float)rc_uploads / rc_frames; snap.waits_ms = (float)(rc_wait_us / 1000.0 / rc_frames); snap.skipped = (float)rc_skipped / rc_frames;
+		snap.builds = (float)rc_builds / rc_frames;
+		snap.tex_uploads = (float)rc_uploads / rc_frames; snap.skipped = (float)rc_skipped / rc_frames;
+		/* build/wait times exist only on frames whose per-draw timers ran;
+		 * averaging the zero accumulators of timer-off frames would print a
+		 * measured-looking 0.00, so they are -1 (not collected) instead */
+		snap.build_ms = rc_timer_frames ? (float)(rc_build_us / 1000.0 / rc_timer_frames) : -1;
+		snap.waits_ms = rc_timer_frames ? (float)(rc_wait_us / 1000.0 / rc_timer_frames) : -1;
 	} else snap.builds = snap.build_ms = snap.tex_uploads = snap.waits_ms = snap.skipped = -1;
-	rc_frames = rc_builds = rc_uploads = rc_skipped = rc_build_us = rc_wait_us = 0;
+	rc_frames = rc_timer_frames = rc_builds = rc_uploads = rc_skipped = rc_build_us = rc_wait_us = 0;
 	for (int k = 0; k < PL_N; k++) {
 		const uint32_t nf = k < PL_GPU0 ? pl_frames : pl_gpu_frames;
 		pl_ms[k] = nf ? (float)((k == PL_OTHER ? (double)(int64_t)pl_acc[k] : (double)pl_acc[k]) / 1000.0 / nf) : -1.0f; pl_acc[k] = 0;
@@ -715,9 +736,13 @@ void metrics_game_frame(void) {
 	extern int gfx_gpu_overlay_costs(uint32_t *builds, uint32_t *uploads, uint32_t *skipped, uint64_t *build_us, uint64_t *wait_us);
 	uint32_t c_b = 0, c_u = 0, c_s = 0; uint64_t c_bu = 0, c_w = 0;
 	int c_have = metrics_costs_wanted() && gfx_gpu_overlay_costs(&c_b, &c_u, &c_s, &c_bu, &c_w);
+	/* gfx_gpu_overlay_costs reports build/wait as UINT64_MAX when that frame's
+	 * per-draw timers did not run (perflog alone, or RECOMP_GPU_TIMERS=0): the
+	 * counts are still real, the times are not collected */
+	int c_timers = c_have && c_bu != UINT64_MAX && c_w != UINT64_MAX;
 	uint64_t lw = __atomic_exchange_n(&acc_lock_wait_us, 0, __ATOMIC_RELAXED), wl = __atomic_exchange_n(&acc_win_lock_us, 0, __ATOMIC_RELAXED), wa = __atomic_exchange_n(&acc_win_acq_us, 0, __ATOMIC_RELAXED);
 	extern int gfx_gpu_perf_steps(uint64_t *us, int n);
-	uint64_t st[PL_STEPS] = {0}; int st_have = c_have && gfx_gpu_perf_steps(st, PL_STEPS) == PL_STEPS;
+	uint64_t st[PL_STEPS] = {0}; int st_have = c_timers && gfx_gpu_perf_steps(st, PL_STEPS) == PL_STEPS;
 
 	pthread_mutex_lock(&mx);
 	lf_render_us = render_us; lf_scenes = scenes; lf_draws = draws;
@@ -727,7 +752,7 @@ void metrics_game_frame(void) {
 	cum_gpu_seen = cum_gpu; cum_fb_seen = cum_fb;
 	if (last_game_t) gring_push(now, (uint32_t)(now - last_game_t));
 	last_game_t = now;
-	if (c_have) { rc_have = 1; rc_frames++; rc_builds += c_b; rc_uploads += c_u; rc_skipped += c_s; rc_build_us += c_bu; rc_wait_us += c_w; }
+	if (c_have) { rc_have = 1; rc_frames++; rc_builds += c_b; rc_uploads += c_u; rc_skipped += c_s; if (c_timers) { rc_timer_frames++; rc_build_us += c_bu; rc_wait_us += c_w; } }
 	if (metrics_costs_wanted()) {
 		pl_frames++; pl_acc[PL_LOCK_WAIT] += lw; pl_acc[PL_WIN_LOCK] += wl; pl_acc[PL_WIN_ACQ] += wa;
 		if (st_have) {   /* (other: the total less the named steps -- signed, as RECOMP_GPU_STATS prints it; the syncs at present and guest-write time are outside the total) */

@@ -4,6 +4,8 @@
 #include <string.h>
 #include <stdint.h>
 #include <pthread.h>
+#include <unistd.h>
+#include <fcntl.h>
 #include "settings.h"
 
 #define MAXSET 640   /* v44: osb_pos/scale/label per mode x 25 controls (225) + osb_macro_* (24) on top of the base keys; v43's 320 could silently drop keys */
@@ -20,7 +22,7 @@ unsigned settings_gen(void) { return __atomic_load_n(&gen_counter, __ATOMIC_ACQU
 static int game_key(const char *key) {
 	static const char *const own[] = {"fov", "view_distance", "scenery_detail", "character_detail", "private_server", "net_redirect",
 	                                  "skip_mission_intros", "menu_hint_shown", "controller_layout", "cheats_on",
-	                                  "cheat_hp", "cheat_sp", "cheat_zeni", "miyabi_body_normal", "miyabi_body_transform", NULL};   /* (cheats_on: CHEAT-01; cheat_hp/sp/zeni: v113 built-in Senran cheats; miyabi_body_*: v122 body options; own file only) */
+	                                  "cheat_hp", "cheat_sp", "cheat_zeni", "miyabi_body_normal", "miyabi_body_transform", "yoruichi_body", NULL};   /* (cheats_on: CHEAT-01; cheat_hp/sp/zeni: v113 built-in Senran cheats; miyabi_body_*: v122 body options; own file only) */
 	for (int i = 0; own[i]; i++) if (!strcmp(own[i], key)) return 1;
 	return 0;
 }
@@ -158,8 +160,11 @@ static int save_layer(int layer, const char *header, const char *const *keep) {
 	if (!f) return 0;
 	fprintf(f, "%s\n", header);
 	for (int j = 0; j < m.n; j++) fprintf(f, "%s = %s\n", m.key[j], m.val[j]);
+	if (fflush(f) != 0 || fsync(fileno(f)) != 0) { fclose(f); return 0; }
 	if (fclose(f) != 0) return 0;
 	if (rename(tmp, file[layer]) != 0) return 0;   /* whole or not at all */
+	{ char dir[512]; snprintf(dir, sizeof dir, "%s", file[layer]); char *sl = strrchr(dir, '/');
+	  if (sl) { *sl = 0; int dfd = open(dir[0] ? dir : "/", O_RDONLY); if (dfd >= 0) { fsync(dfd); close(dfd); } } }
 	for (int i = 0; i < ntab; i++) if (tab[i].layer == layer && tab[i].dirty) tab[i].dirty = 0;   /* only now: a failed
 	                                * write keeps the change pending, so the next save retries it (kept values included) */
 	return 1;

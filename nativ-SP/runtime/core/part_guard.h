@@ -321,3 +321,47 @@ static inline int part_guard_placeholder_create(
 	                         e_c0_8, e_c4_8, e_c4_80, e_c8_10) ==
 	               PART_GUARD_OK;
 }
+
+/* vc233 Free Battle gen2 (log 2026-12-23 12.19, dua sesi pola
+ * sama): visibility setter part fn_810f5fee(owner,index,byte)
+ * call-to-0 lr 0x810f6097, r5=cast type2 param50 (zako yang
+ * descriptor-nya disuppress sesi), index0, byte0. Decode fn:
+ * flag part byte0 bit1=visible sekarang, bit0=terbangun
+ * (fn_810f1622 orr #1; fn_810f1328 install bics #1). Jalur
+ * crash hanya bila bit1 != byte, [owner+0x18]==0, bit0==1:
+ * lalu blx [[part+0xc4]] vtable+0x64 tanpa cek, disusul
+ * +0x48/+0x50 (hide) atau fn_810f2238 + +0x64/+0x44 (show).
+ * Vtable c4 sehat 0x813deb30 entry+0x64=0x8120c685, jadi
+ * entry 0 berarti c4 null / vptr-nya nol (subobjek mati,
+ * mis. sisa generasi sebelumnya), bukan vtable kelas rusak.
+ * Guard keluarga yang sama v172: part sehat tidak disentuh;
+ * part yang virtual-nya tidak sah tidak dipanggil, flag
+ * dibersihkan bit0=0 + bit1=byte (persis jalur flag-saja
+ * guest 0x810f6070, dan panggilan berikutnya aman karena
+ * bit0=0 membuat guest sendiri melewati virtual). */
+static inline int part_guard_visibility_reason(
+		uint32_t owner, uint32_t index, uint32_t count,
+		uint32_t parts, int flag, int owner18, int want,
+		uint32_t c4, uint32_t vt4, uint32_t e64,
+		uint32_t e44, uint32_t e48, uint32_t e50) {
+	if (!part_guard_ptr_ok(owner)) return PART_GUARD_OWNER;
+	if (!count || count > 512 || index >= count) return PART_GUARD_COUNT;
+	if (!part_guard_ptr_ok(parts)) return PART_GUARD_PARTS;
+	/* Jalur guest yang tidak memanggil virtual sama sekali:
+	 * visible sudah sama, owner+0x18 terisi, atau part belum
+	 * terbangun (bit0=0). Biarkan fn asli jalan persis. */
+	if (((flag >> 1) & 1) == (want & 1)) return PART_GUARD_OK;
+	if (owner18) return PART_GUARD_OK;
+	if (!(flag & 1)) return PART_GUARD_OK;
+	if (!part_guard_ptr_ok(c4)) return PART_GUARD_SUBOBJ;
+	if (!part_guard_vt_ok(vt4)) return PART_GUARD_VTABLE;
+	if (!part_guard_fn_ok(e64)) return PART_GUARD_ENTRY;
+	if ((want & 1) && !part_guard_fn_ok(e44)) return PART_GUARD_ENTRY;
+	if (!(want & 1) && (!part_guard_fn_ok(e48) ||
+	                    !part_guard_fn_ok(e50)))
+		return PART_GUARD_ENTRY;
+	return PART_GUARD_OK;
+}
+static inline int part_guard_visibility_flag_sanitized(int flag, int want) {
+	return (flag & ~3) | ((want & 1) << 1);   /* bit0=0, bit1=want */
+}

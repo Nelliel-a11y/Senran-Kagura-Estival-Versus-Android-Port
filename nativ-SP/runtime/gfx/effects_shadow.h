@@ -21,11 +21,12 @@
  * the documented cost of Off, and why Reduced (not Off) is the Lowest
  * preset choice.
  *
- * Reduced: the large transparent/2D candidate layer renders at 0.5x
- * (the proven Lowest effect layer) and every second effect draw is
- * thinned by a per-frame sequence number, so the same half is dropped
- * each frame while draw order is stable (v114: large effect meshes
- * included -- they are the overdraw that matters on G85-class GPUs).
+ * Reduced (vc217): transparent effect draws render in a 0.5x half
+ * layer (half_layer.h, gfx_gpu.c) and are all kept; a segment/batch
+ * that cannot use the layer is issued whole at scene scale. No
+ * effect draw is dropped by sequence parity in any mode (the old
+ * parity thinning flickered skill/cutin draws, kedip 2026-12-23).
+ * fx_skip below is only the Off rule.
  * Off: every effect draw is skipped; the 2D candidate layer stays at 1x
  * so UI/dialogue lettering is untouched.
  * Full: nothing skipped, layer 1x (Pintar still routes candidates to the
@@ -79,13 +80,45 @@ static inline int fx_reject(const FxDrawInfo *d) {
 }
 static inline int fx_is_effect(const FxDrawInfo *d) { return fx_reject(d) == FX_REJ_NONE; }
 
-/* 1 = skip this draw. seq: per-frame effect-draw sequence (stable order). */
+/* 1 = skip this draw. seq: per-frame effect-draw sequence, kept in
+ * the signature for callers/tests; it no longer decides anything --
+ * Reduced never parity-thins (kedip 2026-12-23), only Off skips. */
 static inline int fx_skip(int mode, const FxDrawInfo *d, uint32_t seq) {
+	(void)seq;
 	if (!fx_is_effect(d)) return 0;
-	mode = fx_mode_clamp(mode);
-	if (mode == FX_OFF) return 1;
-	if (mode == FX_REDUCED && (seq & 1u)) return 1;   /* v114: halve ALL effect draws, large meshes too (was <=96 only) */
-	return 0;
+	return fx_mode_clamp(mode) == FX_OFF;
+}
+
+/* Kedip diagnostic buckets (2026-12-23, aggregate counters only, no
+ * per-draw log): the Shinobi Transformation lettering has no known
+ * shader/texture identity here, so it cannot be marked per draw
+ * without guessing. What can be recorded safely is which class the
+ * presented-scene blended draws fell into in the same window as the
+ * present/shadow/post/fb-blend counters: depth-tested effects
+ * (fx_is_effect, the skill layer) vs depth-ALWAYS blended draws
+ * (UI/cutin/lettering candidates), the latter split by blend shape
+ * and FRAGCOLOR fetch. If the lettering is depth-ALWAYS its bucket
+ * is ui-always-*; if depth-tested it is inside fx draws and, in
+ * Reduced, fx-half / fx-blocked-untagged / fx-whole-fallback. */
+enum { KEDIP_UI_OTHER = 0, KEDIP_UI_ADD, KEDIP_UI_ALPHA_OVER,
+       KEDIP_UI_FRAG, KEDIP_UI_N };
+static inline int kedip_ui_always_blend(const FxDrawInfo *d) {
+	return d->presented && d->depth_func == 7 && !d->fp_disabled
+	    && (d->blended || d->frag_blend);
+}
+/* blend shape of a kedip_ui_always_blend draw. GXM factors: 1 ONE,
+ * 4 SRC_ALPHA, 5 ONE_MINUS_SRC_ALPHA; func 1 = ADD. frag_color_used
+ * is the raw FRAGCOLOR read (fetch/fb-blend path), whatever the GXM
+ * blend says. */
+static inline int kedip_ui_blend_bucket(int blended, uint32_t color_func,
+                                        uint32_t color_src, uint32_t color_dst,
+                                        int frag_color_used) {
+	if (frag_color_used) return KEDIP_UI_FRAG;
+	if (blended && color_func == 1 && color_src == 1 && color_dst == 1)
+		return KEDIP_UI_ADD;
+	if (blended && color_func == 1 && color_src == 4 && color_dst == 5)
+		return KEDIP_UI_ALPHA_OVER;
+	return KEDIP_UI_OTHER;
 }
 
 /* The learned shadow-caster scene: ds surface + size from a receiver bind. */

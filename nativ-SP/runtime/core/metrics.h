@@ -99,7 +99,7 @@ typedef struct {
 	int native_requested, native_effective, native_fallback;   /* Senran v82: 30/60 requested vs effective; fallback 1 = movie */
 	float native_dt_ms, native_edges;
 	float render_ms, present_ms;             /* the renderer's CPU time in the last frame; the window's blit */
-	float builds, build_ms, tex_uploads, waits_ms, skipped;   /* per frame over the last 0.5 s: shader + pipeline builds and their time, texture uploads, waits (target downloads, readbacks, ring wraps), draws skipped for an unfinished build; -1 on the software backend */
+	float builds, build_ms, tex_uploads, waits_ms, skipped;   /* per frame over the last 0.5 s: shader + pipeline builds and their time, texture uploads, waits (target downloads, readbacks, ring wraps), draws skipped for an unfinished build; counts -1 on the software backend, build_ms/waits_ms -1 when per-draw timers were not collected (e.g. perflog alone) */
 	int gpu_backend; float render_scale; unsigned scenes, draws, fallback;   /* render_scale 1.5 at Senran's 1440x816 */
 	int machine;                             /* 1 once the sampler has delivered */
 	float cpu_total_pct, cpu_game_pct;       /* the whole machine and this game, percent of all logical processors */
@@ -146,7 +146,8 @@ typedef struct {
 	uint32_t effects_mode, shadow_mode;   /* 0 full/native, 1 reduced/half, 2 off */
 } FxShadowStats;
 void gfx_gpu_fx_stats(FxShadowStats *out);
-int metrics_costs_wanted(void);   /* the renderer should collect its per-frame costs: the full overlay or the log */
+int metrics_costs_wanted(void);   /* cheap per-frame costs are wanted: the full overlay or the perflog (sampler, lock/window/acquire, counts, CSV) */
+int metrics_timers_wanted(void);  /* per-draw CPU timers are wanted: only the full overlay (level 2), never the perflog alone */
 void metrics_set_window_size(int w, int h);   /* overlay.cpp: the drawable size, for the log */
 void metrics_lows(float *ms, int n, float *low1_fps, float *low01_fps);
 
