@@ -104,8 +104,9 @@ typedef struct {
 	int movie;             /* movie/cutscene frame: native ratio, untouched */
 	uint32_t gw, gh;       /* guest stride size (batch.gw: TargetEntry.width = t->stride, 1024 for the 960-wide frame) */
 	uint32_t vw, vh;       /* v117: visible guest size (scene_target.width/height, 960x544) */
-	int gsx, gsy;          /* scene scale, half units (2 = 1x, 3 = 1.5x, 4 = 2x) */
+	int gsx, gsy;          /* scene scale, quarter units (4 = 1x, 6 = 1.5x, 8 = 2x) */
 	int has_depth;
+	float widen;           /* Hor+ camera widening k (1 = native aspect) */
 	int depth_cleared;     /* batch clears depth (not force-loaded) */
 	int whole_scene;       /* flush at scene end: one batch holds the scene */
 	int debug_clear;
@@ -115,11 +116,20 @@ typedef struct {
 /* fallback reasons, counted in the log so a no-op prototype is visible */
 enum { SUB3D_OK = 0, SUB3D_R_OFF, SUB3D_R_SCENE, SUB3D_R_MOVIE, SUB3D_R_SCALE,
        SUB3D_R_DEPTH, SUB3D_R_SPLIT, SUB3D_R_LIGHT, SUB3D_R_RUNS, SUB3D_R_BLOCK,
-       SUB3D_R_N };
+       SUB3D_R_WIDEN, SUB3D_R_N };
 static inline int sub3d_batch_ok(const Sub3dBatch *b) {
 	if (sub3d_clamp(b->mode) == SUB3D_OFF) return SUB3D_R_OFF;
 	if (!b->presented || b->debug_clear) return SUB3D_R_SCENE;
 	if (b->movie) return SUB3D_R_MOVIE;
+	/* vc204 G85 (2026-12-21): the first phone sessions where this layer
+	 * actually engaged (render raised 0.75x -> 1x/1.5x, Hor+ fullscreen,
+	 * Render 3D 0.5x) showed a screen-fixed V: normal above, washed/
+	 * exploded below, HUD normal. At render 0.75x the layer never ran
+	 * (scale fallback) and no V was reported. Until the composite path
+	 * is proven under a widened camera, fall back whole-batch under
+	 * Hor+ (the CPU queue gains are untouched; only the sub-1x GPU
+	 * saving is given up). RECOMP_SUB3D_HORPLUS=1 re-enables for A/B. */
+	if (b->widen > 1.01f) return SUB3D_R_WIDEN;
 	/* v117 root-cause fix: v116 compared the STRIDE (1024) with the
 	 * visible width (960), so every presented batch fell back "scale"
 	 * on G85 and T820 and the layer never ran. Gate on the visible
@@ -129,7 +139,7 @@ static inline int sub3d_batch_ok(const Sub3dBatch *b) {
 	 * when the player picked Render 2x + Render 3D 0.5x). Maksimal
 	 * still forces mode 0 in NativActivity, so it never reaches here. */
 	if (b->vw != 960 || b->vh != 544 || b->gw < b->vw || b->gh < b->vh
-	    || b->gsx < 2 || b->gsx > 4 || b->gsy < 2 || b->gsy > 4) return SUB3D_R_SCALE;
+	    || b->gsx < 4 || b->gsx > 8 || b->gsy < 4 || b->gsy > 8) return SUB3D_R_SCALE;   /* quarter units: scene 1x..2x only; a sub-1x MAIN scale (0.5x/0.75x) never double-cuts through this layer */
 	if (!b->has_depth || !b->depth_cleared) return SUB3D_R_DEPTH;
 	if (!b->whole_scene) return SUB3D_R_SPLIT;
 	if (b->blockers > 0) return SUB3D_R_BLOCK;
@@ -141,10 +151,10 @@ static inline int sub3d_batch_ok(const Sub3dBatch *b) {
 }
 
 /* scene texels -> layer texels for viewport/scissor. The layer is an
- * absolute guest factor, so at scene scale gs (half units) the ratio
- * is factor / (gs/2): 0.75 at 1x, 0.375 at 2x for the 0.75x layer. */
+ * absolute guest factor, so at scene scale gs (quarter units) the ratio
+ * is factor / (gs/4): 0.75 at 1x, 0.375 at 2x for the 0.75x layer. */
 static inline float sub3d_ratio(int mode, int gs) {
-	return sub3d_factor(mode) / (gs > 0 ? gs * 0.5f : 1.0f);
+	return sub3d_factor(mode) / (gs > 0 ? gs * 0.25f : 1.0f);
 }
 static inline float sub3d_map(float v, int mode) { return v * sub3d_factor(mode); }
 static inline float sub3d_map_gs(float v, int mode, int gs) { return v * sub3d_ratio(mode, gs); }
@@ -152,8 +162,8 @@ static inline int sub3d_scissor_lo(int v, int mode) { return (int)floorf((float)
 static inline int sub3d_scissor_hi(int v, int mode) { return (int)ceilf((float)v * sub3d_factor(mode)); }
 static inline int sub3d_scissor_lo_gs(int v, int mode, int gs) { return (int)floorf((float)v * sub3d_ratio(mode, gs)); }
 static inline int sub3d_scissor_hi_gs(int v, int mode, int gs) { return (int)ceilf((float)v * sub3d_ratio(mode, gs)); }
-/* visible guest dimension -> scene texels at half-unit scale gs */
+/* visible guest dimension -> scene texels at quarter-unit scale gs */
 static inline uint32_t sub3d_scene_dim(uint32_t v, int gs) {
-	return (uint32_t)(((uint64_t)v * (uint32_t)(gs > 0 ? gs : 2) + 1) / 2);
+	return (uint32_t)(((uint64_t)v * (uint32_t)(gs > 0 ? gs : 4) + 2) / 4);
 }
 #endif

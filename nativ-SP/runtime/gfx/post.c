@@ -182,7 +182,8 @@ static SDL_GPUTextureFormat cas_quad_fmt = SDL_GPU_TEXTUREFORMAT_INVALID; static
 static SDL_GPUSampler *smp;
 static SDL_GPUTexture *aa_tex, *out_tex, *blend_tex, *cache_tex; static uint32_t cache_w, cache_h;
 static float post_enh[3] = { 0, 1, 1 };   /* Senran v42 Smart Enhance: brightness, saturation, contrast (identity when off) */
-static uint64_t cache_key; static float cache_rect[4], cache_sharp, cache_enh[3]; static unsigned n_post_cache_hit; static uint32_t aa_w, aa_h, aa_l, out_w, out_h, blend_w, blend_h, blend_l;
+static uint64_t cache_key; static float cache_rect[4], cache_sharp, cache_enh[3]; static unsigned n_post_cache_hit;
+static uint32_t aa_w, aa_h, aa_l, out_w, out_h, blend_w, blend_h, blend_l;
 static int broken;
 static unsigned n_post_present, n_post_fxaa, n_post_fused, n_post_cas;
 static unsigned n_post_fxaa_fetch, n_post_cas_dontcare, n_post_overlay, n_post_blend;   /* Senran v86 window-split counts */
@@ -197,12 +198,20 @@ void post_window_stats(unsigned long long out[9]) {
 }
 static int fxaa_fetch_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_FXAA_TEXELFETCH"); v = !(e && *e == '0'); } return v; }
 static int cas_dontcare_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_CAS_DONT_CARE"); v = !(e && *e == '0'); } return v; }
-static int cas_quad_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_CAS_QUAD"); v = !(e && *e == '0'); } return v; }
+static int cas_quad_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_CAS_QUAD"); v = e && atoi(e) != 0; } return v; }   /* vc217: default OFF as documented since v89 (was on when env unset; the APK env RECOMP_CAS_QUAD=0 hid it -- a build without that env would silently use the rejected quad module) */
 /* v86: DONT_CARE only when the CAS viewport covers the destination exactly
  * (float equality: dx/dy/dw/dh are the present rect, swap_w/h its size);
  * pillars keep the CLEAR that blacks them. */
 static SDL_GPULoadOp cas_load_op(float dx, float dy, float dw, float dh, uint32_t dst_w, uint32_t dst_h) {
 	if (cas_dontcare_on() && dst_w && dst_h && dx == 0 && dy == 0 && dw == (float)dst_w && dh == (float)dst_h) { n_post_cas_dontcare++; return SDL_GPU_LOADOP_DONT_CARE; }
+	return SDL_GPU_LOADOP_CLEAR;
+}
+/* vc217 (Vita TBDR lesson: never load/clear a tile you fully overwrite):
+ * a present blit covering the swapchain exactly does not need its CLEAR --
+ * every destination pixel is written by the blit. Pillars keep the CLEAR
+ * that blacks them. Same kill switch as the CAS DONT_CARE. */
+static SDL_GPULoadOp blit_load_op(float dx, float dy, float dw, float dh, uint32_t dst_w, uint32_t dst_h) {
+	if (cas_dontcare_on() && dst_w && dst_h && dx == 0 && dy == 0 && dw == (float)dst_w && dh == (float)dst_h) return SDL_GPU_LOADOP_DONT_CARE;
 	return SDL_GPU_LOADOP_CLEAR;
 }
 static void (*post_overlay_cb)(SDL_GPUCommandBuffer *, SDL_GPURenderPass *);
@@ -394,7 +403,11 @@ static int present_tex(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *cmd, SDL_GPUTex
 	if ((++n_post_present % 300) == 0) fprintf(stderr, "    post v89: presents %u aa %d lean %d post-fast %d fxaa passes %u fetch %u fused-capture %u cas passes %u cas-dontcare %u cas-quad %u quad-fallback %u cache-hits %u overlay %u enhance %d sat %.0f%% sharp %.0f%% contrast %.0f%% bright %+.0f%%\n", n_post_present, aa, lean, post_fast, n_post_fxaa, n_post_fxaa_fetch, n_post_fused, n_post_cas, n_post_cas_dontcare, n_post_cas_quad, n_post_cas_quad_fallback, n_post_cache_hit, n_post_overlay, enh, post_enh[1] * 100, (double)settings_float("smart_sharp", 100), post_enh[2] * 100, post_enh[0] * 100);
 	SDL_GPUTexture *cur = src;
 	if (aa && !already_fxaa) {   /* FXAA at the frame's own resolution, into a copy with the same mip levels (rebuilt from it) */
-		if (!ensure(gpu, &aa_tex, &aa_w, &aa_h, &aa_l, sw, sh, levels)) return 0;
+		if (!ensure(gpu, &aa_tex, &aa_w, &aa_h, &aa_l, sw, sh, levels)) {   /* frame-sized: plain blit this present, render scale steps down if >2x */
+			extern void gfx_gpu_render_scale_alloc_failed(const char *, uint32_t, uint32_t);
+			gfx_gpu_render_scale_alloc_failed("post FXAA texture", sw, sh);
+			return 0;
+		}
 		pass(cmd, aa_tex, SDL_GPU_LOADOP_DONT_CARE, fxaa_pipe(), src, 0, 0, (float)sw, (float)sh, 0, aa == 2 ? 1.0f : 0.0f); n_post_fxaa++;
 		if (levels > 1) SDL_GenerateMipmapsForGPUTexture(cmd, aa_tex);
 		cur = aa_tex;
@@ -404,7 +417,7 @@ static int present_tex(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *cmd, SDL_GPUTex
 	if (sharp <= 0 && !enh) {   /* AA only: the scaled blit straight into the swapchain */
 		SDL_GPUBlitInfo bl = { .source = { .texture = cur, .mip_level = lv, .x = (Uint32)px >> lv, .y = (Uint32)py >> lv, .w = (Uint32)pw >> lv, .h = (Uint32)ph >> lv },
 			.destination = { .texture = swap, .x = (Uint32)dx, .y = (Uint32)dy, .w = (Uint32)dw, .h = (Uint32)dh },
-			.load_op = SDL_GPU_LOADOP_CLEAR, .clear_color = { 0, 0, 0, 1 }, .filter = SDL_GPU_FILTER_LINEAR };
+			.load_op = blit_load_op(dx, dy, dw, dh, swap_w, swap_h), .clear_color = { 0, 0, 0, 1 }, .filter = SDL_GPU_FILTER_LINEAR };
 		SDL_BlitGPUTexture(cmd, &bl);
 		return 1;
 	}
@@ -421,7 +434,7 @@ static int present_tex(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *cmd, SDL_GPUTex
 		        1.0f / (float)sw, 1.0f / (float)sh, 0, 0, sw, sh);
 		SDL_GPUBlitInfo bl = { .source = { .texture = out_tex, .w = sw, .h = sh },
 			.destination = { .texture = swap, .x = (Uint32)dx, .y = (Uint32)dy, .w = (Uint32)dw, .h = (Uint32)dh },
-			.load_op = SDL_GPU_LOADOP_CLEAR, .clear_color = { 0, 0, 0, 1 }, .filter = SDL_GPU_FILTER_LINEAR };
+			.load_op = blit_load_op(dx, dy, dw, dh, swap_w, swap_h), .clear_color = { 0, 0, 0, 1 }, .filter = SDL_GPU_FILTER_LINEAR };
 		SDL_BlitGPUTexture(cmd, &bl);
 		return 1;
 	}
@@ -517,7 +530,11 @@ int post_present_blend_ex(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *cmd, SDL_GPU
 		if (!p_blend) SDL_Log("post: framegen blend unavailable (%s): framegen presents plain frames", SDL_GetError());   /* not broken: FXAA/CAS carry on */
 	}
 	if (!p_blend) return 0;
-	if (!ensure(gpu, &blend_tex, &blend_w, &blend_h, &blend_l, sw, sh, levels)) return 0;
+	if (!ensure(gpu, &blend_tex, &blend_w, &blend_h, &blend_l, sw, sh, levels)) {   /* framegen blend copy at frame size: curr presents plainly, scale steps down if >2x */
+		extern void gfx_gpu_render_scale_alloc_failed(const char *, uint32_t, uint32_t);
+		gfx_gpu_render_scale_alloc_failed("framegen blend texture", sw, sh);
+		return 0;
+	}
 	pass_blend(cmd, blend_tex, prev, curr, sw, sh, alpha); n_post_blend++;
 	if (levels > 1) SDL_GenerateMipmapsForGPUTexture(cmd, blend_tex);
 	if (present_tex(gpu, cmd, blend_tex, sw, sh, levels, px, py, pw, ph, swap, swap_fmt, dx, dy, dw, dh, already_fxaa, swap_w, swap_h, 0)) return 1;   /* blend: a new picture every present, no cache */
@@ -525,7 +542,7 @@ int post_present_blend_ex(SDL_GPUDevice *gpu, SDL_GPUCommandBuffer *cmd, SDL_GPU
 	while (lv + 1 < levels && ph / (float)(2u << lv) >= dh && pw / (float)(2u << lv) >= dw) lv++;
 	SDL_GPUBlitInfo bl = { .source = { .texture = blend_tex, .mip_level = lv, .x = (Uint32)px >> lv, .y = (Uint32)py >> lv, .w = (Uint32)pw >> lv, .h = (Uint32)ph >> lv },
 		.destination = { .texture = swap, .x = (Uint32)dx, .y = (Uint32)dy, .w = (Uint32)dw, .h = (Uint32)dh },
-		.load_op = SDL_GPU_LOADOP_CLEAR, .clear_color = { 0, 0, 0, 1 }, .filter = SDL_GPU_FILTER_LINEAR };
+		.load_op = blit_load_op(dx, dy, dw, dh, swap_w, swap_h), .clear_color = { 0, 0, 0, 1 }, .filter = SDL_GPU_FILTER_LINEAR };
 	SDL_BlitGPUTexture(cmd, &bl);
 	return 1;
 }

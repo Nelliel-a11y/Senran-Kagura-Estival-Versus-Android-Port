@@ -19,6 +19,7 @@
 #include "hle.h"     /* guest_alloc; brings in rt.h (G/RD32/.../recomp_mem) */
 #include "usse.h"
 #include "usse_internal.h"   /* UOp/UOperand + the enums below: shared with usse_spirv.c */
+#include "usse_memo.h"       /* usse_get lookup memo state machine (guestwatch-validated) */
 #include "gaps.h"   /* GAPS-01 */
 
 /* ---------------------------------------------------------------- 1. bit helpers / tables */
@@ -696,6 +697,7 @@ struct UsseProgram {
 	UsseSmpSource *smp; int nsmp, smp_ok;   /* smp_ok 0: list not built (alloc) -- key scans the program */
 	int8_t additive;   /* usse_fragment_fb_blend's answer + 1, once asked (0: not yet) */
 	int8_t packed8;    /* usse_fragment_colour_packed8's answer + 1, once asked (0: not yet) */
+	UsseMemo memo;     /* usse_get lookup memo for THIS address (not shared by the content copy) */
 	struct UsseProgram *next, *hnext;   /* the address table's chain; the content table's chain (decoded entries only) */
 };
 typedef struct {
@@ -1740,6 +1742,12 @@ static UOp *decode_slice(uint32_t code_base, int n, int secondary, int *supporte
 static int setup_memo = -1;
 int usse_setup_memo_on(void) { if (setup_memo < 0) { const char *e = getenv("RECOMP_CPU_SETUP_MEMO"); setup_memo = !(e && *e == '0'); } return setup_memo; }
 void usse_set_setup_memo(int on) { setup_memo = on != 0; }
+/* usse_get lookup memo (usse_memo.h): hooks registered by gfx_gpu.c */
+static UsseWatchHooks watch_hooks;
+void usse_set_watch_hooks(const UsseWatchHooks *hooks) { if (hooks) watch_hooks = *hooks; }
+static int get_memo = -1;
+static int get_memo_mode(void) { if (get_memo < 0) { const char *e = getenv("RECOMP_USSE_GET_MEMO"); get_memo = e && *e == '0' ? 0 : e && *e == '2' ? 2 : 1; } return get_memo; }
+void usse_set_get_memo(int mode) { get_memo = mode; }
 static UssePerfStats perf_stats;
 void usse_perf_stats(UssePerfStats *out) { if (out) *out = perf_stats; }
 void usse_perf_note_key(int smp_sources, int prim_ops) { perf_stats.key_calls++; perf_stats.key_smp += (uint64_t)smp_sources; perf_stats.key_prim += (uint64_t)prim_ops; }
@@ -1944,15 +1952,53 @@ static void decode_program(UsseProgram *p, uint32_t prog_addr, uint32_t hash, ui
 	setup_memo_build(p, prog_addr);   /* Senran v86 */
 }
 const UsseProgram *usse_get(uint32_t prog_addr) {
-	uint32_t size, hash = prog_content_hash(prog_addr, &size);
-	perf_stats.get_calls++; perf_stats.hash_bytes += size;   /* v86: the hash stays (ring reuse); count its bytes */
-	int h = (int)((prog_addr >> 4) % PROG_HASH_N), hc = (int)(hash % PROG_HASH_N);
+	perf_stats.get_calls++;
+	int h = (int)((prog_addr >> 4) % PROG_HASH_N);
 	UsseProgram *e = 0;
 	for (UsseProgram *p = prog_table[h]; p; p = p->next) if (p->addr == prog_addr) { e = p; break; }
-	if (e && e->hash == hash && e->size == size) return e;
+	/* lookup memo: an armed entry whose pages carry no newer stamp
+	 * holds byte-identical GXP bytes (usse_memo.h), so the content
+	 * hash -- the ring-reuse guard -- is skipped. Any doubt (dirty
+	 * stamp, watch off/broken, mode 0) takes the exact old hash path
+	 * below; shadow mode (2) hashes anyway and counts mismatches. */
+	const int memo_mode = get_memo_mode();
+	const int watch_on = memo_mode && e && !e->memo.disarmed && (e->memo.armed || e->memo.sightings >= 1)
+		&& watch_hooks.on && watch_hooks.on();   /* only memo candidates pay the watch check */
+	int was_dirty = 0;
+	if (e && e->memo.armed && watch_on) {
+		uint32_t since = e->memo.wclock;
+		if (watch_hooks.unchanged(prog_addr, e->size, &since)) {
+			e->memo.wclock = since; usse_memo_note_hit(&e->memo);
+			perf_stats.memo_hit++; perf_stats.memo_avoided_bytes += e->size;
+			if (memo_mode != 2) return e;
+			uint32_t vsize, vhash = prog_content_hash(prog_addr, &vsize);
+			perf_stats.hash_bytes += vsize;
+			if (vhash == e->hash && vsize == e->size) return e;
+			perf_stats.memo_verify_fail++;   /* must stay 0: stamp said clean, bytes differ */
+			was_dirty = 1;   /* fall through: rehash path re-arms/disarms */
+		} else was_dirty = 1;
+	}
+	/* protect BEFORE the hash when this lookup may arm/re-arm: first
+	 * the header page (the size field), then the whole program, so a
+	 * write during the hash stamps a clock newer than the one kept */
+	uint32_t memo_clock = 0; int can_arm = 0;
+	if (e && watch_on && usse_memo_want_protect(&e->memo) && (was_dirty || !e->memo.armed)) {
+		watch_hooks.protect(prog_addr, 4096);
+		uint32_t n = RD32(prog_addr + 8); if (n < 128 || n > (1u << 20)) n = 128;
+		memo_clock = watch_hooks.protect(prog_addr, n);
+		can_arm = watch_hooks.on();   /* a failed mprotect breaks the watch: do not arm */
+		perf_stats.memo_protect++;
+	}
+	uint32_t size, hash = prog_content_hash(prog_addr, &size);
+	perf_stats.hash_bytes += size;   /* v86: count the hashed bytes */
+	if (was_dirty) { perf_stats.memo_dirty++; if (e && hash == e->hash && size == e->size) perf_stats.memo_false_dirty++; }
+	int hc = (int)(hash % PROG_HASH_N);
+	const int existed = e != 0;
 	if (!e) { e = calloc(1, sizeof *e); e->addr = prog_addr; e->next = prog_table[h]; prog_table[h] = e; }
+	if (memo_mode) perf_stats.memo_disarm += (uint64_t)usse_memo_note_hash(&e->memo, hash, size, memo_clock, can_arm, was_dirty || (e->memo.armed && !watch_on));
+	if (existed && e->hash == hash && e->size == size) return e;
 	for (UsseProgram *q = content_table[hc]; q; q = q->hnext) if (q->hash == hash && q->size == size && q != e) {   /* the same program decoded at another address: share the decode */
-		UsseProgram *next = e->next; *e = *q; e->next = next; e->hnext = 0; e->addr = prog_addr;
+		UsseProgram *next = e->next; UsseMemo memo = e->memo; *e = *q; e->next = next; e->hnext = 0; e->addr = prog_addr; e->memo = memo;
 		e->literal_addr = prog_addr + H_LITERAL_DATA_OFF + RD32(prog_addr + H_LITERAL_DATA_OFF);
 		return e;
 	}

@@ -141,10 +141,21 @@ int usse_program_nsec(const UsseProgram *p);   /* Senran v72: secondary op count
  * many took the precomputed tables, spirv_key calls with the SMP sources
  * walked vs the primary ops the old scan walked. gfx_gpu.c's gpu mem2
  * line reports them; RECOMP_CPU_SETUP_MEMO=0 restores the old walks. */
-typedef struct { uint64_t get_calls, hash_bytes, setup_calls, setup_memo, key_calls, key_smp, key_prim; } UssePerfStats;
+typedef struct { uint64_t get_calls, hash_bytes, setup_calls, setup_memo, key_calls, key_smp, key_prim;
+	uint64_t memo_hit, memo_dirty, memo_false_dirty, memo_protect, memo_disarm, memo_avoided_bytes, memo_verify_fail; } UssePerfStats;
 void usse_perf_stats(UssePerfStats *out);
 void usse_typed_smp_stats(uint64_t out[3]);   /* v90 log-only: typed extract/insert + SMP emits per shader build */
 void usse_set_setup_memo(int on);   /* tests/diagnostics: override RECOMP_CPU_SETUP_MEMO */
+/* usse_get lookup memo (usse_memo.h): validate an armed program by
+ * guestwatch page stamps instead of re-hashing its GXP every call.
+ * The watch hooks are registered by gfx_gpu.c (usse.c stays linkable
+ * without guestwatch: no hooks = the exact old hash path).
+ * RECOMP_USSE_GET_MEMO: unset/1 on, 0 off (old path), 2 shadow (hit
+ * still hashes and counts memo_verify_fail, which must stay 0). */
+typedef struct { int (*on)(void); uint32_t (*protect)(uint32_t addr, uint32_t len);
+	int (*unchanged)(uint32_t addr, uint32_t len, uint32_t *since); } UsseWatchHooks;
+void usse_set_watch_hooks(const UsseWatchHooks *hooks);
+void usse_set_get_memo(int mode);   /* tests: -1 = env default, 0 off, 1 on, 2 shadow */
 void usse_set_trace(int on);   /* RECOMP_USSE_TRACE for one draw (RECOMP_TRACE_DRAW=k in gfx_soft.c) */
 
 /* run the primary program for one vertex/fragment instance. inst->pa must already hold the

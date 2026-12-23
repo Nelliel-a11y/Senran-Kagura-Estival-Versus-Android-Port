@@ -8,9 +8,9 @@ vec3 dec(vec3 x) { return mix(pow((x + 0.055) / 1.055, vec3(2.4)), x / 12.92, le
 // view_msl's main0_view: one texel of a colour target re-read in another format
 void main() {
 	if (u.mode == 7u || u.mode == 8u) {                                                            // a GXM transfer downscale: the 2x2 box of source guest pixels, on the stored bytes (8: sRGB)
-		uvec2 sc = uvec2(u.scale, u.scale_y), P = uvec2(gl_FragCoord.xy), p = P * 2u / sc, f = P - (p * sc + 1u) / 2u; uint o0 = u.off_bytes / 4u;   // scale in half units (view_common.glsl)
+		uvec2 sc = uvec2(u.scale, u.scale_y), P = uvec2(gl_FragCoord.xy), p = P * 4u / sc, f = P - (p * sc + 2u) / 4u; uint o0 = u.off_bytes / 4u;   // scale in quarter units (view_common.glsl)
 		uvec2 org = uvec2(o0 % u.tgt_stride, o0 / u.tgt_stride) + 2u * p, lim = uvec2(u.tgt_w - 1u, u.tgt_h - 1u); uvec4 s = uvec4(0u);
-		for (uint d = 0u; d < 4u; d++) { vec4 c = texelFetch(src, ivec2((min(org + uvec2(d & 1u, d >> 1u), lim) * sc + 1u) / 2u + f), 0); if (u.mode == 8u) c.rgb = enc(c.rgb); s += uvec4(clamp(c, 0.0, 1.0) * 255.0 + 0.5); }
+		for (uint d = 0u; d < 4u; d++) { vec4 c = texelFetch(src, ivec2((min(org + uvec2(d & 1u, d >> 1u), lim) * sc + 2u) / 4u + f), 0); if (u.mode == 8u) c.rgb = enc(c.rgb); s += uvec4(clamp(c, 0.0, 1.0) * 255.0 + 0.5); }
 		vec4 r = vec4((s + 2u) / 4u) / 255.0; if (u.mode == 8u) r.rgb = dec(r.rgb); o = r; return;
 	}
 	uint sub; uvec2 sp = srcpix(uvec2(gl_FragCoord.xy), sub); vec4 c = texelFetch(src, ivec2(sp), 0);

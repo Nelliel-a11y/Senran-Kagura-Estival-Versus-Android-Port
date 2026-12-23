@@ -30,17 +30,25 @@ static inline int target_scale_parse(const char *e, TargetScaleRule *r) {
 	return n;
 }
 /* the scale (sx, sy) of a w x h target at render scale rs (rx horizontally, a wider aspect's); full_res: the setting.
- * Senran v14: scales are in HALF units everywhere in gfx_gpu.c (1x = 2, 1.5x = 3, 2x = 4, ... 6x = 12),
- * so a fractional render scale stays exact integer arithmetic; rs/rx and sx/sy here are half units too.
+ * Scales are in QUARTER units everywhere in gfx_gpu.c (render_scale.h: 0.5x = 2, 0.75x = 3, 1x = 4,
+ * 1.5x = 6, 2x = 8, ... 6x = 24); rs/rx and sx/sy here are quarter units too. At a sub-1x main
+ * scale a factor-0 rule still holds its size at guest 1x (never below the main scale's own
+ * texels for other sizes), and a boost rule never goes below the main scale.
  * Returns the rule that decided it, -1 for none */
 static inline int target_scale_of(const TargetScaleRule *r, int n, uint32_t w, uint32_t h, int rs, int rx, int full_res, uint8_t *sx, uint8_t *sy) {
+	/* quarter units in, bounded before any division/cast: the main scale is
+	 * 1x..6x (4..24) and the Hor+ width at most the 8x target cap (32);
+	 * a 0/negative rs would divide by zero in the factor-0 rule below */
+	rs = rs < 1 ? 4 : rs > 32 ? 32 : rs;
+	rx = rx < 1 ? rs : rx > 32 ? 32 : rx;
 	int x = rx, y = rs, hit = -1;
-	for (int k = 0; k < n; k++) if (r[k].f == 0.0f && r[k].w == w && r[k].h == h) { x = ((rx + rs - 1) / rs) * 2; y = 2; hit = k; break; }   /* guest resolution (1x = 2 half units), a wider aspect still widening across by whole guest pixels */
+	for (int k = 0; k < n; k++) if (r[k].f == 0.0f && r[k].w == w && r[k].h == h) { x = ((rx + rs - 1) / rs) * 4; y = 4; hit = k; break; }   /* guest resolution (1x = 4 quarter units), a wider aspect still widening across by whole guest pixels */
 	if (hit < 0 && full_res) for (int k = 0; k < n; k++) if (r[k].f > 0.0f && r[k].w == w && r[k].h == h) {
-		int a = (int)((float)rx * r[k].f + 0.5f), b = (int)((float)rs * r[k].f + 0.5f);
+		/* rounded to the nearest HALF (even quarter) as before: old scales bit-identical */
+		int a = (int)((float)rx * r[k].f * 0.5f + 0.5f) * 2, b = (int)((float)rs * r[k].f * 0.5f + 0.5f) * 2;
 		if (a > x) x = a; if (b > y) y = b; hit = k; break;
 	}
-	*sx = (uint8_t)(x > 16 ? 16 : x); *sy = (uint8_t)(y > 16 ? 16 : y);   /* 16 half units = 8x */
+	*sx = (uint8_t)(x < 1 ? 1 : x > 32 ? 32 : x); *sy = (uint8_t)(y < 1 ? 1 : y > 32 ? 32 : y);   /* 32 quarter units = 8x, the boosted-target cap even at main 6x */
 	return hit;
 }
 #endif

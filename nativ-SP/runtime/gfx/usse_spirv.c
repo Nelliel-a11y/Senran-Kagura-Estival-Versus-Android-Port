@@ -2031,9 +2031,9 @@ static uint32_t sample_lod(Gen *g, int slot, int unit, uint32_t coord, int lod_m
 static uint32_t snap_fetch(Gen *g, int slot, int unit, uint32_t u, uint32_t v) {
 	Spv *s = &g->s; uint32_t tf = t_float(s), tb = t_bool(s), tu = t_uint(s), ti = t_int(s);
 	if (!g->cap_query) { g->cap_query = 1; INS(&s->caps, SpvOpCapability, 50 /*ImageQuery*/); }
-	uint32_t w3 = srgb_mask_comp(g, 3);   /* the render scale in HALF units (1x = 2, 1.5x = 3): x in the low half, y in the high (wider aspect ratios scale x more) */
-	uint32_t Sk[2] = { fop2(s, SpvOpFMul, result1(s, &s->func, SpvOpConvertUToF, tf, result2(s, &s->func, SpvOpBitwiseAnd, tu, w3, c_uint(s, 0xffffu))), c_float(s, 0.5f)),
-	                   fop2(s, SpvOpFMul, result1(s, &s->func, SpvOpConvertUToF, tf, result2(s, &s->func, SpvOpShiftRightLogical, tu, w3, c_uint(s, 16))), c_float(s, 0.5f)) };
+	uint32_t w3 = srgb_mask_comp(g, 3);   /* the render scale in QUARTER units (0.5x = 2, 0.75x = 3, 1x = 4, 1.5x = 6): x in the low half, y in the high (wider aspect ratios scale x more) */
+	uint32_t Sk[2] = { fop2(s, SpvOpFMul, result1(s, &s->func, SpvOpConvertUToF, tf, result2(s, &s->func, SpvOpBitwiseAnd, tu, w3, c_uint(s, 0xffffu))), c_float(s, 0.25f)),
+	                   fop2(s, SpvOpFMul, result1(s, &s->func, SpvOpConvertUToF, tf, result2(s, &s->func, SpvOpShiftRightLogical, tu, w3, c_uint(s, 16))), c_float(s, 0.25f)) };
 	uint32_t scaled = result2(s, &s->func, SpvOpINotEqual, tb, result2(s, &s->func, SpvOpBitwiseAnd, tu, srgb_mask_comp(g, 2), c_uint(s, 1u << (unit & 15))), c_uint(s, 0));
 	uint32_t su[2] = { result3(s, &s->func, SpvOpSelect, tf, scaled, Sk[0], c_float(s, 1.0f)), result3(s, &s->func, SpvOpSelect, tf, scaled, Sk[1], c_float(s, 1.0f)) };
 	uint32_t fc = load(s, t_vec(s, tf, 4), g->var_frag_coord), zero = c_float(s, 0), half = c_float(s, 0.5f);
@@ -2140,7 +2140,11 @@ static void emit_ldst_target(Gen *g, const UOp *op, const UOp *code, int i, int 
 		uint32_t row = uop2(s, 134 /*UDiv*/, rel, rowb), inrow = uop2(s, 137 /*UMod*/, rel, rowb);
 		uint32_t col = uop2(s, 134 /*UDiv*/, inrow, bpp), sub = uop2(s, SpvOpShiftRightLogical, uop2(s, 137 /*UMod*/, inrow, bpp), c_uint(s, 2));
 		row = result3(s, &s->func, SpvOpSelect, tu, inw, row, c_uint(s, 0)); col = result3(s, &s->func, SpvOpSelect, tu, inw, col, c_uint(s, 0));
-		uint32_t cx = result1(s, &s->func, SpvOpBitcast, ti, uop2(s, SpvOpIMul, col, sx)), cy = result1(s, &s->func, SpvOpBitcast, ti, uop2(s, SpvOpIMul, row, sy));
+		/* quarter units: guest (col,row) -> texel round(col*sx/4) (scaled_coord).
+		 * The old code multiplied by the HALF-unit scale directly (2*col at 1x):
+		 * an encoding slip this audit fixes; at 1x the fetch now lands on col. */
+		uint32_t cx = result1(s, &s->func, SpvOpBitcast, ti, uop2(s, SpvOpShiftRightLogical, uop2(s, SpvOpIAdd, uop2(s, SpvOpIMul, col, sx), c_uint(s, 2)), c_uint(s, 2))),
+		         cy = result1(s, &s->func, SpvOpBitcast, ti, uop2(s, SpvOpShiftRightLogical, uop2(s, SpvOpIAdd, uop2(s, SpvOpIMul, row, sy), c_uint(s, 2)), c_uint(s, 2)));
 		uint32_t coord = result2(s, &s->func, SpvOpCompositeConstruct, t_vec(s, ti, 2), cx, cy);
 		uint32_t img = result1(s, &s->func, SpvOpImage, g->t_img2d, load(s, g->t_simg, g->ldst_img[w]));
 		uint32_t texel = nid(s); INS(&s->func, SpvOpImageFetch, t_vec(s, tf, 4), texel, img, coord, 2 /*Lod*/, c_int(s, 0));

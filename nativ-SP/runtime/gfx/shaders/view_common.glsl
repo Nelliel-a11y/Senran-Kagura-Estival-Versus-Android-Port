@@ -20,13 +20,14 @@ float sfl(uint v, uint mbits) {
 	return ldexp(1.0 + float(m) / float(1u << mbits), int(e) - 15);
 }
 float q(float f, uint mbits) { return sfl(tsf(f, mbits), mbits); }
-// u.scale/scale_y are in HALF units (1x = 2, 1.5x = 3, 2x = 4): guest pixel p = P*2/sc, and f the
-// texel's offset inside that guest pixel's block (guest blocks alternate 1/2 texels at 1.5x, their
-// starts at round(p*sc/2) -- gfx_gpu.c's scaled_coord). At integer scales this is P/sc, P%sc exactly.
+// u.scale/scale_y are in QUARTER units (0.5x = 2, 0.75x = 3, 1x = 4, 1.5x = 6, 2x = 8): guest
+// pixel p = P*4/sc, and f the texel's offset inside that guest pixel's block (guest blocks
+// alternate 1/2 texels at 1.5x, their starts at round(p*sc/4) -- gfx_gpu.c's scaled_coord;
+// below 1x f is 0 and p steps 2 guest pixels a texel at 0.5x). At integer scales P/sc, P%sc.
 uvec2 srcpix(uvec2 P, out uint sub) {
-	uvec2 sc = uvec2(u.scale, u.scale_y), p = P * 2u / sc, f = P - (p * sc + 1u) / 2u;
+	uvec2 sc = uvec2(u.scale, u.scale_y), p = P * 4u / sc, f = P - (p * sc + 2u) / 4u;
 	uint b = u.off_bytes + (p.y * u.tex_stride + p.x) * u.tex_bpp; uint pix = b / u.tgt_bpp; sub = (b % u.tgt_bpp) / 4u;
 	uvec2 q = min(uvec2(pix % u.tgt_stride, pix / u.tgt_stride) / max(uvec2(u.ms_x, u.ms_y), uvec2(1u)), uvec2(u.tgt_w - 1u, u.tgt_h - 1u));
-	return min((q * sc + 1u) / 2u + f, (uvec2(u.tgt_w, u.tgt_h) * sc + 1u) / 2u - 1u);
+	return min((q * sc + 2u) / 4u + f, (uvec2(u.tgt_w, u.tgt_h) * sc + 2u) / 4u - 1u);
 }
 float s8(uint bb) { int v = int(bb); if (v >= 128) v -= 256; return v <= -127 ? -1.0 : float(v) / 127.0; }

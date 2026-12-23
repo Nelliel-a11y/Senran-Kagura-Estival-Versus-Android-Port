@@ -20,6 +20,7 @@
 #include "rt.h"
 #include "gfx.h"
 #include "usse.h"
+#include "bounds_key.h"   /* clip-bounds cache key mixing (raw-input key) */
 #include "platform.h"
 #include "gaps.h"   /* GAPS-01 */
 
@@ -1755,41 +1756,114 @@ static void fetch_interp(const GfxDraw *d, const UsseProgram *vprog, const UsseV
  * max y in NDC, min w, max w. 0 when the program is beyond the interpreter or a vertex is behind the eye (w <= 0). The
  * results are cached by everything they depend on (the program, its SA words after the secondary program, the sampled
  * vertices' PA words): an element unchanged from the last frame costs a hash, not a run. */
-#define BOUNDS_CACHE 512
-static struct { uint64_t key; float b[6]; int ok; } bounds_cache[BOUNDS_CACHE];
-static uint64_t mix_words(uint64_t h, const void *p, size_t words) { const uint32_t *q = p; for (size_t i = 0; i < words; i++) { h ^= q[i]; h *= 0x9e3779b97f4a7c15ull; h ^= h >> 29; } return h; }
-int gfx_draw_clip_bounds(const GfxDraw *d, int samples, float out[6]) {
+/* vc203 record tail: Hor+ hud_classify pays this hash for every
+ * non-depth-writing draw (256 SA words + 16 sampled PA records), and the
+ * 512-entry direct-mapped cache evicted on any key collision, re-running
+ * the CPU vertex program. 4-way set-associative (512 sets) keeps four
+ * colliding extents resident; the hash mixes 64-bit word pairs (half
+ * the multiplies, every word still included). Key semantics unchanged. */
+#define BOUNDS_CACHE_SETS 512
+#define BOUNDS_CACHE_WAYS 4
+typedef struct { uint64_t key; float b[6]; int ok; } BoundsEntry;
+static BoundsEntry bounds_cache[BOUNDS_CACHE_SETS][BOUNDS_CACHE_WAYS];
+static BoundsEntry *bounds_lookup(uint64_t key) {
+	BoundsEntry *set = bounds_cache[key & (BOUNDS_CACHE_SETS - 1)];
+	for (int i = 0; i < BOUNDS_CACHE_WAYS; i++) if (set[i].key == key) return &set[i];
+	return 0;
+}
+static void bounds_store(uint64_t key, int ok, const float b[6]) {
+	BoundsEntry *set = bounds_cache[key & (BOUNDS_CACHE_SETS - 1)];
+	BoundsEntry *e = bounds_lookup(key);
+	if (!e) {   /* empty way first, else deterministic victim from the key */
+		e = &set[(key >> 9) & (BOUNDS_CACHE_WAYS - 1)];
+		for (int i = 0; i < BOUNDS_CACHE_WAYS; i++) if (!set[i].key) { e = &set[i]; break; }
+	}
+	e->key = key; e->ok = ok; memcpy(e->b, b, sizeof e->b);
+}
+static uint64_t mix_words(uint64_t h, const void *p, size_t words) { return bounds_mix_words(h, p, words); }
+/* vc215 perf (G85 hud 5.96 ms/frame): the cache key hashes the fetch's
+ * raw inputs (attribute descriptors, sampled indices, the guest bytes
+ * each attribute reads) instead of fetching all 16 sampled vertices
+ * into PA records first -- see bounds_key.h for the equivalence. The
+ * fetch then runs only on a miss, one sample at a time, so a hit pays
+ * no fetch at all and an early-exit miss fetches only up to the
+ * deciding sample. RECOMP_HUD_BOUNDS_RAWKEY=0 restores the PA-word key
+ * (fetch-all before lookup) for bisect; bounds identical either way. */
+static int bounds_rawkey_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_HUD_BOUNDS_RAWKEY"); v = !(e && *e == '0'); } return v; }
+static uint64_t n_bounds_hit, n_bounds_miss, n_bounds_early, n_bounds_fetch;
+void gfx_bounds_stats(uint64_t *hit, uint64_t *miss, uint64_t *early, uint64_t *fetch) {
+	*hit = n_bounds_hit; *miss = n_bounds_miss; *early = n_bounds_early; *fetch = n_bounds_fetch;
+}
+static int clip_bounds(const GfxDraw *d, int samples, float out[6], int hud_fast, int w_early) {
 	const UsseProgram *vp = d->vprog ? usse_get(d->vprog) : 0;
 	if (!vp || !usse_supported(vp) || !d->count || samples < 2 || gfx_prim_kind(d->prim) == GFX_PRIM_POINTS) return 0;
 	const UsseVertexLayout *vl = usse_vertex_layout(vp);
 	static UsseDraw vd; static UsseInst pa[64]; UsseInst inst;   /* (static: big; the render thread's only) */
 	if (samples > 64) samples = 64;
 	const uint32_t n = d->count < (uint32_t)samples ? d->count : (uint32_t)samples;
-	memset(&vd, 0, sizeof vd);
-	usse_setup_registers(vp, &vd, d->vuniforms, d->vubuf);
+	usse_setup_registers(vp, &vd, d->vuniforms, d->vubuf);   /* memsets sa+sa_unit, the whole UsseDraw */
 	memset(&inst, 0, sizeof inst); usse_run_secondary(vp, &inst, &vd);
 	const int npa = usse_program_pa_words(vp) > 0 && usse_program_pa_words(vp) <= 160 ? usse_program_pa_words(vp) : 160;
-	uint64_t key = mix_words(0x84222325cbf29ce4ull ^ d->vprog ^ ((uint64_t)d->count << 20) ^ ((uint64_t)(uint32_t)d->prim << 44) ^ ((uint64_t)(uint32_t)samples << 52), vd.sa, sizeof vd.sa / 4);   /* v93: count/prim/samples in key -- a text draw whose sampled vertices coincide with a shorter string's must not inherit its box (2D/text flicker suspect) */
-	for (uint32_t k = 0; k < n; k++) {
-		uint32_t i = n == 1 ? 0 : (uint32_t)((uint64_t)k * (d->count - 1) / (n - 1));
-		gfx_fetch_vertex_pa(d, vl, index_at(d, i), &pa[k]);
-		key = mix_words(key, pa[k].pa, (size_t)npa);
+	int rawkey = bounds_rawkey_on();
+	if (rawkey) for (int i = 0; i < d->nattr; i++) if (d->attr[i].stream >= 16) { rawkey = 0; break; }
+	uint64_t key = 0x84222325cbf29ce4ull ^ d->vprog ^ ((uint64_t)d->count << 20) ^ ((uint64_t)(uint32_t)d->prim << 44) ^ ((uint64_t)(uint32_t)samples << 52) ^ (hud_fast ? 0x4855444656415354ull : 0) ^ (w_early ? 0x574541524c590001ull : 0);   /* v93: count/prim/samples in key -- a text draw whose sampled vertices coincide with a shorter string's must not inherit its box (2D/text flicker suspect); vc203: HUD-verdict entries keyed apart so partial bounds never reach full-bounds callers; vc204 V audit: w_early in key too (constant per process today, unsafe API otherwise) */
+	if (rawkey) {
+		key = bounds_mix_words_sparse(key ^ 0x5241574b4559ull, vd.sa, sizeof vd.sa / 4);
+		key = bounds_mix64(key, (uint64_t)(uint32_t)d->nattr | ((uint64_t)(uint32_t)npa << 16));
+		for (int i = 0; i < d->nattr; i++) {
+			const GfxAttr *a = &d->attr[i];
+			key = bounds_mix64(key, (uint64_t)a->reg | ((uint64_t)a->offset << 16) |
+			                   ((uint64_t)a->format << 32) | ((uint64_t)a->comps << 40) |
+			                   ((uint64_t)d->stride[a->stream] << 48));
+		}
+		for (uint32_t k = 0; k < n; k++) {
+			uint32_t i = n == 1 ? 0 : (uint32_t)((uint64_t)k * (d->count - 1) / (n - 1));
+			uint32_t ix = index_at(d, i);
+			key = bounds_mix64(key, ix);
+			for (int j = 0; j < d->nattr; j++) {
+				const GfxAttr *a = &d->attr[j];
+				uint32_t at = d->stream[a->stream] + ix * d->stride[a->stream] + a->offset;
+				key = bounds_mix_bytes(key, G(at), (size_t)bounds_attr_raw_bytes(a->format, a->comps));
+			}
+		}
+	} else {
+		key = mix_words(key, vd.sa, sizeof vd.sa / 4);
+		for (uint32_t k = 0; k < n; k++) {
+			uint32_t i = n == 1 ? 0 : (uint32_t)((uint64_t)k * (d->count - 1) / (n - 1));
+			gfx_fetch_vertex_pa(d, vl, index_at(d, i), &pa[k]); n_bounds_fetch++;
+			key = mix_words(key, pa[k].pa, (size_t)npa);
+		}
 	}
-	int slot = (int)(key % BOUNDS_CACHE);
-	if (bounds_cache[slot].key == key) { memcpy(out, bounds_cache[slot].b, sizeof bounds_cache[slot].b); return bounds_cache[slot].ok; }
+	BoundsEntry *hit = bounds_lookup(key);
+	if (hit) { n_bounds_hit++; memcpy(out, hit->b, sizeof hit->b); return hit->ok; }
+	n_bounds_miss++;
 	float b[6] = { 1e30f, -1e30f, 1e30f, -1e30f, 1e30f, -1e30f };
 	int ok = 1;
-	for (uint32_t k = 0; k < n && ok; k++) {
+	for (uint32_t k = 0; k < n && ok == 1; k++) {
+		if (rawkey) {   /* fetch only the samples the verdict actually runs */
+			uint32_t i = n == 1 ? 0 : (uint32_t)((uint64_t)k * (d->count - 1) / (n - 1));
+			gfx_fetch_vertex_pa(d, vl, index_at(d, i), &pa[k]); n_bounds_fetch++;
+		}
 		usse_run_primary(vp, &pa[k], &vd, (void *)d->vtex, usse_texfn);
 		float x = pa[k].o[0].f, y = pa[k].o[1].f, w = pa[k].o[3].f;
 		if (!(w > 0) || !isfinite(x) || !isfinite(y) || !isfinite(w)) { ok = 0; break; }
 		x /= w; y /= w;
 		if (x < b[0]) b[0] = x; if (x > b[1]) b[1] = x; if (y < b[2]) b[2] = y; if (y > b[3]) b[3] = y; if (w < b[4]) b[4] = w; if (w > b[5]) b[5] = w;
+		/* vc203 HUD verdict early exit: the full run's verdict is already
+		 * decided -- not-HUD iff any sampled w is outside the 2D band
+		 * (w_early) or the y extent reaches 2.2; extents only grow with
+		 * more samples, so stopping here is verdict-identical. Audit:
+		 * record correlates r=0.94-0.97 with depth-always draws at
+		 * ~0.17-0.24 ms each, upper bound 8-11 ms/frame in heavy
+		 * segments. Partial bounds stay in the HUD-keyed cache entry. */
+		if (hud_fast && ((w_early && (w <= 0.999f || w >= 1.001f)) || b[3] - b[2] >= 2.2f)) { ok = 2; n_bounds_early++; }
 	}
-	bounds_cache[slot].key = key; bounds_cache[slot].ok = ok; memcpy(bounds_cache[slot].b, b, sizeof b);
+	bounds_store(key, ok, b);
 	memcpy(out, b, sizeof b);
 	return ok;
 }
+int gfx_draw_clip_bounds(const GfxDraw *d, int samples, float out[6]) { return clip_bounds(d, samples, out, 0, 0); }
+int gfx_draw_clip_bounds_hud(const GfxDraw *d, int samples, float out[6], int w_early) { return clip_bounds(d, samples, out, 1, w_early); }
 struct GfxBoundsJob {
 	const UsseProgram *vp; UsseDraw vd; GfxTexture vtex[16];
 	uint32_t *pa; int cap, nv, npa;   /* nv distinct vertices' first npa PA words */
@@ -1820,9 +1894,9 @@ int gfx_bounds_prepare(GfxBoundsJob *j, const GfxDraw *d) {
 		key = mix_words(key, w, (size_t)j->npa);
 	}
 	j->key = key;
-	int slot = (int)(key % BOUNDS_CACHE);
 	const int cache = !usse_primary_reads_memory(vp);   /* (an LDST's bytes, a skinned mesh's bones, aren't in the key) */
-	if (cache && bounds_cache[slot].key == key) { j->ok = bounds_cache[slot].ok; memcpy(j->b, bounds_cache[slot].b, sizeof j->b); return 2; }
+	BoundsEntry *hit = cache ? bounds_lookup(key) : 0;
+	if (hit) { j->ok = hit->ok; memcpy(j->b, hit->b, sizeof j->b); return 2; }
 	j->cache = cache;
 	return 1;
 }
@@ -1842,8 +1916,7 @@ void gfx_bounds_run(GfxBoundsJob *j) {
 	j->ok = ok; memcpy(j->b, b, sizeof b);
 }
 int gfx_bounds_result(GfxBoundsJob *j, float out[6]) {
-	int slot = (int)(j->key % BOUNDS_CACHE);
-	if (j->cache) { bounds_cache[slot].key = j->key; bounds_cache[slot].ok = j->ok; memcpy(bounds_cache[slot].b, j->b, sizeof j->b); }
+	if (j->cache) bounds_store(j->key, j->ok, j->b);
 	memcpy(out, j->b, sizeof j->b);
 	return j->ok;
 }
