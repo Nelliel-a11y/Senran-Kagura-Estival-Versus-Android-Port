@@ -16,14 +16,15 @@ int main(void) {
 	CHECK(fx_is_effect(&d));
 	CHECK(fx_skip(FX_OFF, &d, 0) && fx_skip(FX_OFF, &d, 1));
 	CHECK(!fx_skip(FX_FULL, &d, 0) && !fx_skip(FX_FULL, &d, 1));
-	CHECK(!fx_skip(FX_REDUCED, &d, 0) && fx_skip(FX_REDUCED, &d, 1));   /* thin every 2nd small */
+	/* kedip 2026-12-23: Reduced never parity-thins, any seq */
+	for (uint32_t seq = 0; seq < 64; seq++) CHECK(!fx_skip(FX_REDUCED, &d, seq));
 	CHECK(fx_layer_scale(FX_FULL) == 1.0f && fx_layer_scale(FX_REDUCED) == 0.5f && fx_layer_scale(FX_OFF) == 1.0f);
 	CHECK(fx_mode_clamp(-3) == 0 && fx_mode_clamp(9) == 2);
 
-	d = particle(); d.count = 600;   /* v114 large effect mesh: Off skips, Reduced thins half */
-	CHECK(fx_skip(FX_OFF, &d, 1) && fx_skip(FX_REDUCED, &d, 1) && !fx_skip(FX_REDUCED, &d, 0));
-	d = particle(); d.count = 96; CHECK(fx_skip(FX_REDUCED, &d, 3));
-	d = particle(); d.count = 97; CHECK(fx_skip(FX_REDUCED, &d, 3));
+	d = particle(); d.count = 600;   /* large effect mesh: Off skips, Reduced keeps whole */
+	CHECK(fx_skip(FX_OFF, &d, 1) && !fx_skip(FX_REDUCED, &d, 1) && !fx_skip(FX_REDUCED, &d, 0));
+	d = particle(); d.count = 96; CHECK(!fx_skip(FX_REDUCED, &d, 3));
+	d = particle(); d.count = 97; CHECK(!fx_skip(FX_REDUCED, &d, 3));
 
 	/* never effects, even at Off: */
 	d = particle(); d.presented = 0; CHECK(!fx_skip(FX_OFF, &d, 0));        /* offscreen/post scene */
@@ -53,11 +54,10 @@ int main(void) {
 	CHECK(!shadow_pass_skip(SHADOW_OFF, 0, 1));   /* unlearned: pass runs, white bind still hides shadow */
 
 
-	/* v114: Reduced halves ALL effect draws (large meshes too), not only
-	 * <=96-index quads -- G85 Lowest/Reduced would otherwise keep the
-	 * large transparent effect meshes that dominate overdraw. */
+	/* kedip: Reduced keeps ALL effect draws (large meshes too);
+	 * the saving is the 0.5x layer or nothing, never a dropped draw. */
 	d = particle(); d.count = 600;
-	CHECK(!fx_skip(FX_REDUCED, &d, 0) && fx_skip(FX_REDUCED, &d, 1));
+	CHECK(!fx_skip(FX_REDUCED, &d, 0) && !fx_skip(FX_REDUCED, &d, 1));
 	/* v114 rejection reasons for the diagnostic counter line */
 	d = particle(); CHECK(fx_reject(&d) == FX_REJ_NONE);
 	d = particle(); d.presented = 0; CHECK(fx_reject(&d) == FX_REJ_OFFSCREEN);
@@ -65,6 +65,20 @@ int main(void) {
 	d = particle(); d.depth_write = 1; CHECK(fx_reject(&d) == FX_REJ_DEPTH_WRITE);
 	d = particle(); d.depth_func = 7; CHECK(fx_reject(&d) == FX_REJ_DEPTH_ALWAYS);
 	d = particle(); d.stencil_writes = 1; CHECK(fx_reject(&d) == FX_REJ_STENCIL_VIS_FP);
+	/* kedip diag buckets: depth-ALWAYS blended presented draws are
+	 * the UI/cutin/lettering candidates; depth-tested effects and
+	 * opaque UI are not in that bucket */
+	d = particle(); d.depth_func = 7; CHECK(kedip_ui_always_blend(&d));
+	d = particle(); CHECK(!kedip_ui_always_blend(&d));            /* depth-tested fx */
+	d = particle(); d.depth_func = 7; d.blended = 0; CHECK(!kedip_ui_always_blend(&d));
+	d = particle(); d.depth_func = 7; d.presented = 0; CHECK(!kedip_ui_always_blend(&d));
+	d = particle(); d.depth_func = 7; d.blended = 0; d.frag_blend = 1;
+	CHECK(kedip_ui_always_blend(&d));
+	CHECK(kedip_ui_blend_bucket(1, 1, 1, 1, 0) == KEDIP_UI_ADD);
+	CHECK(kedip_ui_blend_bucket(1, 1, 4, 5, 0) == KEDIP_UI_ALPHA_OVER);
+	CHECK(kedip_ui_blend_bucket(1, 1, 4, 5, 1) == KEDIP_UI_FRAG);  /* fetch wins */
+	CHECK(kedip_ui_blend_bucket(0, 0, 0, 0, 1) == KEDIP_UI_FRAG);
+	CHECK(kedip_ui_blend_bucket(1, 2, 4, 5, 0) == KEDIP_UI_OTHER);
 	printf("effects_shadow: %d checks, %d failed\n", checks, failed);
 	return failed != 0;
 }

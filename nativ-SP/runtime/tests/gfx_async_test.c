@@ -64,6 +64,7 @@ void metrics_add_render(uint64_t us) { (void)us; }
 void metrics_add_scene(void) {}
 void metrics_add_window_lock(uint64_t us) { (void)us; }
 int metrics_costs_wanted(void) { return 0; }
+int metrics_timers_wanted(void) { return 0; }
 int metrics_on(void) { return 0; }
 void metrics_set_backend(int gpu) { (void)gpu; }
 uint64_t plat_now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000; }
@@ -74,6 +75,8 @@ void waitstats_begin(uint64_t t0) { (void)t0; }
 void waitstats_lock(uint64_t t0) { (void)t0; }
 void waitstats_held(uint64_t t0) { (void)t0; }
 void waitstats_name(const char *n) { (void)n; }
+void thread_place_aq(void) {}
+void thread_place_little_2big(const char *what) { (void)what; }
 
 static int fails;
 static void check(const char *name, int ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", name); fails += !ok; }

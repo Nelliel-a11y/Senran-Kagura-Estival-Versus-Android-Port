@@ -50,6 +50,7 @@ typedef int socklen_t;
 #define CLOSESOCK close
 #endif
 #include "hle.h"
+#include "../core/freebattle_session.h"   /* vc234: adhoc CONNECTED hanya selama mendarat pane Nirkabel sesudah exit Free Battle */
 #include "settings.h"
 #include "net.h"
 #include "platform.h"
@@ -887,7 +888,16 @@ static void h_netctl_nat(Cpu *c) {   /* (SceNetCtlNatInfo *): {size, stun_status
 }
 static void h_netctl_register(Cpu *c) { if (A2) WR32(A2, 1); RET(0); }   /* (func, arg, *cid): the state never changes, so it never runs */
 static void h_netctl_zero(Cpu *c) { RET(0); }
-static void h_netctl_adhoc_state(Cpu *c) { if (A0) WR32(A0, 0); RET(0); }
+static void h_netctl_adhoc_state(Cpu *c) {   /* vc234: CONNECTED hanya jendela mendarat pane Nirkabel sesudah exit Free Battle, selain itu 0 asli */
+	const int generation = fb_adhoc_connected_generation();
+	if (generation > 0) {
+		static int logged_gen;
+		if (__atomic_exchange_n(&logged_gen, generation, __ATOMIC_ACQ_REL) != generation)
+			fprintf(stderr, "    net: AdhocGetState CONNECTED generation=%d (popup koneksi vc234, online)\n", generation);
+		if (A0) WR32(A0, 3);
+	} else if (A0) WR32(A0, 0);
+	RET(0);
+}
 /* SceNetCtl_E8E8DF18(int *state): np_matching2's signaling waits for 4 before it starts STUN (with sceNetCtlGetNatInfo's
  * STUN status set) -- connected, as far as it is concerned */
 static void h_netctl_if_state(Cpu *c) { if (A0) WR32(A0, 4); RET(0); }

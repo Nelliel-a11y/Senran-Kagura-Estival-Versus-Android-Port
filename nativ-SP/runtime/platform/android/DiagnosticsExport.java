@@ -21,9 +21,33 @@ import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+/* Ekspor diagnostik lokal (Save As / laporan crash): session.log +
+ * fulllog.log (log penuh dari native, folder data yang sama) beserta
+ * .prev masing-masing, disanitasi sama seperti bundle Kirim log
+ * (path absolut -> ~, identitas dibuang). Tidak ada batas endpoint
+ * 5 MB di sini, tapi ekor fulllog tetap dibatasi + penanda supaya
+ * file hasil tidak raksasa bila sesi sangat panjang.
+ * Salinan identik di nativ-SP/runtime/platform/android/ — ubah dua-duanya. */
 final class DiagnosticsExport {
-    private static final String[] LOGS = {"session.log", "session.prev.log"};
+    private static final String[] LOGS = {
+            "session.log", "session.prev.log", "fulllog.log", "fulllog.prev.log"};
+    static final long FULLLOG_TAIL_BYTES = 16_000_000L;
+    static final long FULLLOG_PREV_TAIL_BYTES = 8_000_000L;
     private static final Pattern IDENTITY = Pattern.compile("^([ \t]*(?:open_psid|online_id|np_[a-z_]*)[ \t]*=[ \t]*).*$");
+
+    /* Batas ekor per file; session log tidak dibatasi (perilaku lama). */
+    static long tailCapFor(String name) {
+        if ("fulllog.log".equals(name)) return FULLLOG_TAIL_BYTES;
+        if ("fulllog.prev.log".equals(name)) return FULLLOG_PREV_TAIL_BYTES;
+        return Long.MAX_VALUE;
+    }
+
+    static String sanitizeLogLine(String line, String dataPath, String internalPath) {
+        if (dataPath != null && !dataPath.isEmpty()) line = line.replace(dataPath, "~");
+        if (internalPath != null && !internalPath.isEmpty())
+            line = line.replace(internalPath, "~");
+        return IDENTITY.matcher(line).replaceFirst("$1<removed>");
+    }
 
     static boolean hasLogs(File data) {
         for (String name : LOGS) {
@@ -51,7 +75,7 @@ final class DiagnosticsExport {
         }
     }
 
-    private static void writeArchive(OutputStream output, File data, File internalData, String report) throws IOException {
+    static void writeArchive(OutputStream output, File data, File internalData, String report) throws IOException {
         try (ZipOutputStream zip = new ZipOutputStream(output)) {
             if (report != null) {
                 zip.putNextEntry(new ZipEntry("report.txt"));
@@ -62,24 +86,57 @@ final class DiagnosticsExport {
             for (String name : LOGS) {
                 File log = new File(data, name);
                 if (!log.isFile()) continue;
-                try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                        new FileInputStream(log), StandardCharsets.UTF_8))) {
-                    ZipEntry entry = new ZipEntry(name);
-                    entry.setTime(log.lastModified());
-                    zip.putNextEntry(entry);
-                    for (String line; (line = reader.readLine()) != null; ) {
-                        line = line.replace(data.getAbsolutePath(), "~")
-                                   .replace(internalData.getAbsolutePath(), "~");
-                        line = IDENTITY.matcher(line).replaceFirst("$1<removed>");
-                        zip.write(line.getBytes(StandardCharsets.UTF_8));
-                        zip.write('\n');
-                    }
-                    zip.closeEntry();
-                    wroteLog = true;
-                }
+                writeSanitizedLog(zip, log, name, data.getAbsolutePath(),
+                        internalData.getAbsolutePath(), tailCapFor(name));
+                wroteLog = true;
             }
-            if (!wroteLog && report == null) throw new IOException("No session logs found");
+            if (!wroteLog && report == null) throw new IOException("No logs found");
         }
+    }
+
+    /* Tulis ekor tailBytes terakhir log yang sudah disanitasi;
+     * dipotong -> penanda jelas di baris pertama. Sama seperti
+     * LogUpload.writeSanitizedLog, tapi file ini harus berdiri
+     * sendiri (salinan nativ-SP tidak punya LogUpload). */
+    static long writeSanitizedLog(ZipOutputStream zip, File log, String entry,
+                                  String dataPath, String internalPath,
+                                  long tailBytes) throws IOException {
+        ZipEntry e = new ZipEntry(entry);
+        e.setTime(log.lastModified());
+        zip.putNextEntry(e);
+        long written = 0;
+        long length = log.length();
+        if (tailBytes <= 0 && length > 0) {
+            byte[] marker = ("[" + entry + " tidak disertakan: ukuran asli "
+                    + length + " byte]\n").getBytes(StandardCharsets.UTF_8);
+            zip.write(marker);
+            zip.closeEntry();
+            return marker.length;
+        }
+        long skip = length - tailBytes;
+        if (skip > 0) {
+            byte[] marker = ("[" + entry + " dipotong: diambil dari " + tailBytes
+                    + " byte terakhir dari " + length
+                    + " byte; bagian awal tidak disertakan]\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            zip.write(marker);
+            written += marker.length;
+        }
+        try (FileInputStream fis = new FileInputStream(log)) {
+            if (skip > 0) fis.getChannel().position(skip);
+            BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    fis, StandardCharsets.UTF_8));
+            if (skip > 0) reader.readLine();   // buang baris parsial pertama
+            for (String line; (line = reader.readLine()) != null; ) {
+                byte[] bytes = sanitizeLogLine(line, dataPath, internalPath)
+                        .getBytes(StandardCharsets.UTF_8);
+                zip.write(bytes);
+                zip.write('\n');
+                written += bytes.length + 1;
+            }
+        }
+        zip.closeEntry();
+        return written;
     }
 
     private static String crashDetails(Context context) {

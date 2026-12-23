@@ -4,6 +4,15 @@
  * fb_apply/fb_disable/fb_current/fb_backup_save_if_none diverifikasi
  * byte-per-byte termasuk penghapusan placement basi karakter lain.
  * Build: cc -O1 -g -Wall -I ../ui freebattle_test.c */
+int repatch_dlc_daidoji_ready_shared;
+int repatch_dlc_rin_ready_shared;
+int repatch_dlc_ayame_ready_shared;
+int repatch_dlc_ayane29_ready_shared;
+int repatch_dlc_sonsaku_ready_shared;
+int repatch_dlc_ryofu_ready_shared;
+int repatch_dlc_kanu_ready_shared;
+int repatch_dlc_naraku_ready_shared;
+int repatch_dlc_kagura_ready_shared;
 #include "freebattle.h"
 #include <assert.h>
 
@@ -143,13 +152,105 @@ int main(void) {
 
 	/* guard: stage/musuh/pemain tidak valid ditolak, overlay lama utuh */
 	check("stage bg19 ditolak", fb_apply(fs, 15, 1, 19, &r, err, sizeof err) != 0);
-	check("enemy 25 ditolak", fb_apply(fs, 15, 25, 21, &r, err, sizeof err) != 0);
-	check("enemy 26/28/34 ditolak, Sayuri27 diterima roster",
+	check("enemy 25 ditolak belum siap", fb_apply(fs, 15, 25, 21, &r, err, sizeof err) != 0);
+	check("enemy 26/28/29/30/32/33/34 ditolak belum siap, Sayuri27 diterima roster",
 	      fb_apply(fs, 15, 26, 21, &r, err, sizeof err) != 0 &&
 	      fb_apply(fs, 15, 28, 21, &r, err, sizeof err) != 0 &&
+	      fb_apply(fs, 15, 29, 21, &r, err, sizeof err) != 0 &&
+	      fb_apply(fs, 15, 30, 21, &r, err, sizeof err) != 0 &&
+	      fb_apply(fs, 15, 32, 21, &r, err, sizeof err) != 0 &&
+	      fb_apply(fs, 15, 33, 21, &r, err, sizeof err) != 0 &&
 	      fb_apply(fs, 15, 34, 21, &r, err, sizeof err) != 0 &&
+	      FB_CHAR_N == 35 &&
 	      fb_char_ok(27) && !strcmp(fb_char_names[27], "Sayuri") &&
-	      fb_char_names[25] == NULL && fb_char_names[26] == NULL);
+	      !fb_char_ok(25) && !strcmp(fb_char_names[25], "Daidoji") &&
+	      !fb_char_ok(26) && !strcmp(fb_char_names[26], "Rin") &&
+	      !fb_char_ok(29) && !strcmp(fb_char_names[29], "Ayane") &&
+	      !fb_char_ok(30) && !strcmp(fb_char_names[30], "Sonsaku") &&
+	      !fb_char_ok(31) && !strcmp(fb_char_names[31], "Ryofu") &&
+	      !fb_char_ok(32) && !strcmp(fb_char_names[32], "Kan'u") &&
+	      !fb_char_ok(33) && !strcmp(fb_char_names[33], "Naraku") &&
+	      !fb_char_ok(34) && !strcmp(fb_char_names[34], "True Kagura"));
+	__atomic_store_n(&repatch_dlc_daidoji_ready_shared, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&repatch_dlc_kanu_ready_shared, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&repatch_dlc_naraku_ready_shared, 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&repatch_dlc_kagura_ready_shared, 1, __ATOMIC_RELEASE);
+	check("siap: enemy 25/32/33/34 diterima fb_apply",
+	      fb_char_ok(25) && fb_char_ok(32) && fb_char_ok(33) &&
+	      fb_char_ok(34) &&
+	      fb_apply(fs, 15, 25, 21, &r, err, sizeof err) == 0 &&
+	      fb_apply(fs, 15, 32, 21, &r, err, sizeof err) == 0 &&
+	      fb_apply(fs, 15, 33, 21, &r, err, sizeof err) == 0 &&
+	      fb_apply(fs, 15, 34, 21, &r, err, sizeof err) == 0 &&
+	      fb_apply(fs, 34, 33, 21, &r, err, sizeof err) == 0);
+	__atomic_store_n(&repatch_dlc_daidoji_ready_shared, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&repatch_dlc_kanu_ready_shared, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&repatch_dlc_naraku_ready_shared, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&repatch_dlc_kagura_ready_shared, 0, __ATOMIC_RELEASE);
+	check("OFF lagi: enemy 25/32/33/34 ditolak, pulih config lama",
+	      fb_apply(fs, 15, 25, 21, &r, err, sizeof err) != 0 &&
+	      fb_apply(fs, 15, 32, 21, &r, err, sizeof err) != 0 &&
+	      fb_apply(fs, 15, 33, 21, &r, err, sizeof err) != 0 &&
+	      fb_apply(fs, 15, 34, 21, &r, err, sizeof err) != 0 &&
+	      fb_apply(fs, 15, 1, 21, &r, err, sizeof err) == 0);
+	/* vc211 semua pl25-34 siap: player/enemy/mirror diterima;
+	 * ready-mask parsial log HP {25,26,28,29,30,32}: pesan
+	 * ikut mask sebenarnya, tanpa label siap statis. */
+	{
+		int *flags[10] = {
+			&repatch_dlc_daidoji_ready_shared,
+			&repatch_dlc_rin_ready_shared, 0,
+			&repatch_dlc_ayame_ready_shared,
+			&repatch_dlc_ayane29_ready_shared,
+			&repatch_dlc_sonsaku_ready_shared,
+			&repatch_dlc_ryofu_ready_shared,
+			&repatch_dlc_kanu_ready_shared,
+			&repatch_dlc_naraku_ready_shared,
+			&repatch_dlc_kagura_ready_shared };
+		for (int i = 0; i < 10; i++)
+			if (flags[i])
+				__atomic_store_n(flags[i], 1,
+				                 __ATOMIC_RELEASE);
+		int all = 1;
+		for (int id = 25; id <= 34; id++)
+			all = all && fb_char_ok(id) &&
+			      fb_apply(fs, id, 15, 21, &r, err,
+			               sizeof err) == 0 &&
+			      fb_apply(fs, 15, id, 21, &r, err,
+			               sizeof err) == 0 &&
+			      fb_apply(fs, id, id, 21, &r, err,
+			               sizeof err) == 0;
+		char ready[64]; fb_ready_list(ready, sizeof ready);
+		check("vc211 pl25-34 siap: player/enemy/mirror semua diterima",
+		      all && !strcmp(ready,
+		                     "25,26,27,28,29,30,31,32,33,34"));
+		__atomic_store_n(&repatch_dlc_ryofu_ready_shared, 0,
+		                 __ATOMIC_RELEASE);
+		__atomic_store_n(&repatch_dlc_naraku_ready_shared, 0,
+		                 __ATOMIC_RELEASE);
+		__atomic_store_n(&repatch_dlc_kagura_ready_shared, 0,
+		                 __ATOMIC_RELEASE);
+		fb_ready_list(ready, sizeof ready);
+		const int rej = fb_apply(fs, 31, 26, 21, &r, err,
+		                         sizeof err);
+		check("vc211 mask {25,26,28,29,30,32}: Ryofu ditolak label dinamis",
+		      rej != 0 &&
+		      !strcmp(ready, "25,26,27,28,29,30,32") &&
+		      strstr(err, "31 (Ryofu) belum siap") &&
+		      strstr(err, "DLC siap: 25,26,27,28,29,30,32") &&
+		      !strstr(err, "Ryofu31-siap") &&
+		      fb_apply(fs, 30, 29, 21, &r, err,
+		               sizeof err) == 0);
+		for (int i = 0; i < 10; i++)
+			if (flags[i])
+				__atomic_store_n(flags[i], 0,
+				                 __ATOMIC_RELEASE);
+		check("vc211 mask kosong lagi: pl31 ditolak, base jalan",
+		      fb_apply(fs, 31, 15, 21, &r, err,
+		               sizeof err) != 0 &&
+		      fb_apply(fs, 15, 1, 21, &r, err,
+		               sizeof err) == 0);
+	}
 	check("player -1 ditolak", fb_apply(fs, -1, 1, 21, &r, err, sizeof err) != 0);
 	fb_current(fs, &c);
 	check("sesudah gagal: config lama utuh", c.enabled && c.player == 15 && c.stage == 21);

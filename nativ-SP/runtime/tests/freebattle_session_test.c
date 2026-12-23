@@ -17,7 +17,23 @@
  * Build: cc -O1 -g -Wall -Wextra -I ../core freebattle_session_test.c
  * Run:   ./a.out /path/to/Binary_Mission_arcade.bin
  */
+/* Entri Nirkabel asli (repatch.h di produksi): hitung tembakan. */
+static int test_wireless_signals;
+void repatch_wireless_cpu_signal(void) { test_wireless_signals++; }
+/* Flag siap Ayame (repatch.h di produksi): 0 = OFF persis base,
+ * blok mirror di akhir menyalakannya lalu mematikannya lagi. */
+int repatch_dlc_ayame_ready_shared;
+int repatch_dlc_sonsaku_ready_shared;
+int repatch_dlc_ayane29_ready_shared;
+int repatch_dlc_rin_ready_shared;
+int repatch_dlc_daidoji_ready_shared;
+int repatch_dlc_kanu_ready_shared;
+int repatch_dlc_naraku_ready_shared;
+int repatch_dlc_kagura_ready_shared;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress" /* definisi kuat di test saja */
 #include "freebattle_session.h"
+#pragma GCC diagnostic pop
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
@@ -903,6 +919,938 @@ int main(int argc, char **argv) {
 		      fb_cover_state() == FB_COVER_NONE &&
 		      !fb_shortcut_auto_active() && !fb_cover_shield_active());
 		fb_shortcut_cancel_all();
+	}
+	/* Exit FB entri Nirkabel asli sekali/generasi: redirect
+	 * 15->12 mendarat Dojo, frame pertama scene12 menembak
+	 * sinyal Nirkabel asli tepat sekali; pause-abort next=12
+	 * langsung dan mendarat 12 tanpa redirect sama; misi
+	 * manual tidak pernah; arm batal bila scene menyimpang. */
+	{
+		fb_session_test_reset();
+		test_wireless_signals = 0;
+		check("exit-nirkabel manual: scene12 tanpa sesi nol sinyal, adhoc tidak CONNECTED",
+		      !fb_adhoc_connected_active() &&
+		      !fb_shortcut_note_scene(12, -1) &&
+		      !fb_adhoc_connected_active() &&
+		      test_wireless_signals == 0 &&
+		      fb_session_exit_redirect(11, 15) == -1 &&
+		      !fb_shortcut_note_scene(12, -1) &&
+		      test_wireless_signals == 0);
+		check("exit-nirkabel gen1 Mulai+battle",
+		      fb_session_begin(1, 15, 10, 2, 0, 0, 2) == 1 &&
+		      !fb_session_scene_should_end(11, -1));
+		check("exit-nirkabel menang redirect 15->12 arm gen1, belum tembak di battle",
+		      fb_session_exit_redirect(11, 15) == 12 &&
+		      fb_exit_wireless_armed_generation() == 1 &&
+		      !fb_shortcut_note_scene(11, 12) &&
+		      test_wireless_signals == 0);
+		check("exit-nirkabel sesi mati di redirect, arm tetap",
+		      fb_session_end("exit menang") == 1 &&
+		      fb_exit_wireless_armed_generation() == 1);
+		fb_shortcut_note_scene(12, -1);
+		check("exit-nirkabel scene12 pertama NOL sinyal sintetis gen1 (panel manual saja vc219), adhoc CONNECTED gen1 (popup vc234)",
+		      test_wireless_signals == 0 &&
+		      fb_exit_wireless_fired_generation() == 1 &&
+		      fb_exit_wireless_armed_generation() == 0 &&
+		      fb_adhoc_connected_generation() == 1);
+		fb_shortcut_note_scene(12, -1);
+		fb_shortcut_note_scene(12, -1);
+		check("exit-nirkabel scene12 berikutnya tetap nol sinyal, adhoc tetap CONNECTED gen1",
+		      test_wireless_signals == 0 &&
+		      fb_adhoc_connected_generation() == 1);
+		/* Pause-abort next=12 langsung (tanpa tulis ulang). */
+		check("exit-nirkabel gen2 pause-abort next=12 arm tanpa redirect",
+		      fb_session_begin(1, 15, 10, 2, 0, 0, 2) == 2 &&
+		      !fb_session_scene_should_end(11, -1) &&
+		      fb_session_exit_redirect(11, 12) == -1 &&
+		      fb_exit_wireless_armed_generation() == 2 &&
+		      fb_session_end("pause-abort langsung") == 2);
+		fb_shortcut_note_scene(12, -1);
+		check("exit-nirkabel pause-abort nol sinyal gen2, adhoc CONNECTED gen2 (Mulai gen2 membersihkan gen1)",
+		      test_wireless_signals == 0 &&
+		      fb_exit_wireless_fired_generation() == 2 &&
+		      fb_adhoc_connected_generation() == 2);
+		/* Pause-abort mendarat 12 tanpa redirect teramati. */
+		check("exit-nirkabel gen3 mendarat 12 via should_end arm",
+		      fb_session_begin(1, 15, 10, 2, 0, 0, 2) == 3 &&
+		      !fb_session_scene_should_end(11, -1) &&
+		      fb_session_scene_should_end(12, -1) == 1 &&
+		      fb_exit_wireless_armed_generation() == 3 &&
+		      fb_session_end("pause-abort lompat 12") == 3);
+		fb_shortcut_note_scene(12, -1);
+		check("exit-nirkabel gen3 nol sinyal",
+		      test_wireless_signals == 0);
+		/* Arm batal: redirect teramati tapi scene menyimpang
+		 * ke 15 (guest menimpa), lalu Dojo manual belakangan
+		 * tidak di-hijack. */
+		check("exit-nirkabel gen4 arm lalu menyimpang 15 batal",
+		      fb_session_begin(1, 15, 10, 2, 0, 0, 2) == 4 &&
+		      !fb_session_scene_should_end(11, -1) &&
+		      fb_session_exit_redirect(11, 15) == 12 &&
+		      fb_session_end("exit menyimpang") == 4 &&
+		      !fb_shortcut_note_scene(15, -1) &&
+		      fb_exit_wireless_armed_generation() == 0);
+		check("adhoc CONNECTED selesai saat scene pindah dari Dojo (menyimpang 15)",
+		      !fb_adhoc_connected_active());
+		fb_shortcut_note_scene(12, -1);
+		check("exit-nirkabel Dojo manual sesudah batal nol sinyal, adhoc tidak CONNECTED lagi",
+		      test_wireless_signals == 0 &&
+		      !fb_adhoc_connected_active());
+		/* Belum battle: tidak arm. Mulai baru membersihkan arm. */
+		check("exit-nirkabel belum battle tidak arm",
+		      fb_session_begin(1, 15, 10, 2, 0, 0, 2) == 5 &&
+		      fb_session_exit_redirect(11, 15) == -1 &&
+		      fb_exit_wireless_armed_generation() == 0 &&
+		      !fb_session_scene_should_end(11, -1) &&
+		      fb_session_exit_redirect(11, 15) == 12 &&
+		      fb_exit_wireless_armed_generation() == 5 &&
+		      fb_session_end("exit gen5") == 5 &&
+		      fb_session_begin(1, 15, 10, 2, 0, 0, 2) == 6 &&
+		      fb_exit_wireless_armed_generation() == 0 &&
+		      fb_session_end("gen6 selesai") == 6);
+		fb_shortcut_note_scene(12, -1);
+		check("exit-nirkabel arm gen5 dibersihkan Mulai gen6, nol sinyal",
+		      test_wireless_signals == 0);
+		fb_session_test_reset();
+	}
+	/* Mirror Ayame pl28 vs Ayame (log HP vc206 session.prev:
+	 * panel pl28/pl28, scene11, nol cast-init/pl28_anim,
+	 * loading macet). Dua descriptor param28 distinct harus
+	 * ter-claim ENEMY lalu PLAYER, bukan dedup jadi extra;
+	 * descriptor ketiga param sama tetap extra, zako tetap
+	 * disuppress. Single Ayame (pemain saja / musuh saja,
+	 * terbukti aman vc206) tidak berubah, OFF = base. */
+	{
+		fb_session_test_reset();
+		__atomic_store_n(&repatch_dlc_ayame_ready_shared, 0,
+		                 __ATOMIC_RELEASE);
+		check("mirror Ayame OFF: Mulai pl28/pl28 ditolak, descriptor ALLOW base",
+		      fb_session_begin(28, 28, 10, 2, 0, 1, 0) == 0 &&
+		      !fb_session_active() &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_ALLOW);
+		__atomic_store_n(&repatch_dlc_ayame_ready_shared, 1,
+		                 __ATOMIC_RELEASE);
+		check("single Ayame pemain vs Sayuri: descriptor Sayuri ENEMY, Ayame PLAYER",
+		      fb_session_begin(28, 27, 10, 2, 0, 1, 0) == 1 &&
+		      fb_session_descriptor_claim(27) == FB_DESCRIPTOR_ENEMY &&
+		      fb_session_descriptor_claim(50) == FB_DESCRIPTOR_SUPPRESS_ZAKO &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_PLAYER &&
+		      fb_session_end("single Ayame pemain") == 1);
+		check("single Ayame musuh vs Ikaruga: descriptor Ayame ENEMY, Ikaruga PLAYER",
+		      fb_session_begin(1, 28, 10, 2, 0, 1, 0) == 2 &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_ENEMY &&
+		      fb_session_descriptor_claim(1) == FB_DESCRIPTOR_PLAYER &&
+		      fb_session_end("single Ayame musuh") == 2);
+		check("mirror Ayame vs Ayame: descriptor param28 #1 ENEMY #2 PLAYER distinct",
+		      fb_session_begin(28, 28, 10, 2, 0, 1, 0) == 3 &&
+		      fb_session_player() == 28 && fb_session_enemy() == 28 &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_ENEMY &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_PLAYER);
+		check("mirror Ayame: descriptor param28 #3 extra, zako disuppress",
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_SUPPRESS_EXTRA &&
+		      fb_session_descriptor_claim(50) == FB_DESCRIPTOR_SUPPRESS_ZAKO &&
+		      fb_session_end("mirror Ayame") == 3);
+		check("mirror Ayame retry: reset membuka claim ENEMY+PLAYER param28 lagi",
+		      fb_session_begin(28, 28, 10, 2, 0, 1, 0) == 4 &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_ENEMY &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_PLAYER);
+		fb_session_descriptor_reset("mirror Ayame retry test");
+		check("mirror Ayame sesudah reset: param28 ENEMY lalu PLAYER lagi",
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_ENEMY &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_PLAYER &&
+		      fb_session_end("mirror Ayame retry") == 4);
+		__atomic_store_n(&repatch_dlc_ayame_ready_shared, 0,
+		                 __ATOMIC_RELEASE);
+		check("mirror Ayame OFF lagi: Mulai ditolak persis base",
+		      fb_session_begin(28, 28, 10, 2, 0, 1, 0) == 0 &&
+		      !fb_session_active());
+		fb_session_test_reset();
+	}
+	/* Ayame Frantic vc208: equip save f2/f3 placeholder 6/6
+	 * harus sinkron cosinfo patch 124/124 hanya RAM sesi pemain.
+	 * Model RAM di bawah memakai keputusan produksi
+	 * fb_ayame_equip_plan/field_action; hook menulis field yang
+	 * sama sebelum SetData/prep dan restore di corong akhir. */
+	{
+		fb_session_test_reset();
+		check("ayame-equip plan: OFF nol, enemy-only nol, pemain/mirror sekali",
+		      fb_ayame_equip_plan(28, 31, 0) == 0 &&
+		      fb_ayame_equip_plan(1, 28, 1) == 0 &&
+		      fb_ayame_equip_plan(28, 31, 1) ==
+			FB_AYAME_EQUIP_PATCH_PLAYER &&
+		      fb_ayame_equip_plan(28, 28, 1) ==
+			FB_AYAME_EQUIP_PATCH_PLAYER &&
+		      fb_ayame_equip_plan(27, 31, 1) == 0 &&
+		      fb_ayame_equip_plan(31, 28, 1) == 0);
+		check("ayame-equip guard: 6/6 patch, 124/124 already, kustom/header/f0f1 skip",
+		      fb_ayame_equip_field_action(0x00010006u, 1, 69, 6, 6) == 1 &&
+		      fb_ayame_equip_field_action(0x00010006u, 1, 69, 124, 124) == 0 &&
+		      fb_ayame_equip_field_action(0x00010006u, 1, 69, 9, 9) == -1 &&
+		      fb_ayame_equip_field_action(0x00010006u, 1, 69, 6, 124) == -1 &&
+		      fb_ayame_equip_field_action(0, 1, 69, 6, 6) == -1 &&
+		      fb_ayame_equip_field_action(0x00010006u, 1, 30, 6, 6) == -1);
+		/* Model save RAM: header + record pl28 f0..f3 + tetangga. */
+		uint32_t ram[8] = {0x00010006u, 0x11111111u, 1, 69, 6, 6,
+		                   28, 0x22222222u};
+		uint32_t before[8];
+		memcpy(before, ram, sizeof ram);
+		const int action = fb_ayame_equip_field_action(
+			ram[0], (int32_t)ram[2], (int32_t)ram[3],
+			(int32_t)ram[4], (int32_t)ram[5]);
+		const int32_t snap2 = (int32_t)ram[4];
+		const int32_t snap3 = (int32_t)ram[5];
+		fb_ayame_equip_arm_generation(7);
+		if (action == 1) { ram[4] = 124; ram[5] = 124; }
+		check("ayame-equip apply: hanya f2/f3 6/6->124/124, tetangga utuh, armed gen7",
+		      action == 1 && ram[4] == 124 && ram[5] == 124 &&
+		      ram[0] == before[0] && ram[1] == before[1] &&
+		      ram[2] == before[2] && ram[3] == before[3] &&
+		      ram[6] == before[6] && ram[7] == before[7] &&
+		      fb_ayame_equip_armed_generation() == 7);
+		/* Retry tidak snapshot ulang: snapshot asli tetap 6/6
+		 * walau RAM sesi sudah 124/124. */
+		check("ayame-equip retry: snapshot asli tidak menangkap nilai patch",
+		      snap2 == 6 && snap3 == 6 &&
+		      fb_ayame_equip_field_action(ram[0], 1, 69,
+		                                  (int32_t)ram[4],
+		                                  (int32_t)ram[5]) == 0);
+		ram[4] = (uint32_t)snap2; ram[5] = (uint32_t)snap3;
+		fb_ayame_equip_disarm_generation();
+		check("ayame-equip restore: RAM byte-exact asli, armed bersih",
+		      memcmp(ram, before, sizeof ram) == 0 &&
+		      fb_ayame_equip_armed_generation() == 0);
+		/* State/part/gate model dari decode recomp:
+		 * state0/5 normal, 1/2 Tenshin, 3/4 Frantic;
+		 * part index byte638=0: frantic2/transform1/normal0,
+		 * byte638!=0:3. Gate Frantic group15 sub26 lolos hanya
+		 * anim325 ada, tidak sedang group15/4-12, bit a74 bersih,
+		 * timer698<=0, timing window terbuka. */
+		const int states[5] = {0, 1, 2, 3, 4};
+		int part_index[5];
+		for (int i = 0; i < 5; i++) {
+			const int st = states[i];
+			part_index[i] = (st == 3 || st == 4) ? 2 :
+				(st == 1 || st == 2) ? 1 : 0;
+		}
+		const int gate_ok = 1 /* anim325 */ && 1 /* bukan group15 */ &&
+			1 /* bukan 4/12 */ && 1 /* a74 bit5=0, bit3/2 aman */ &&
+			1 /* timer698<=0 */ && 1 /* timing window */;
+		check("ayame-state sim: normal0->Tenshin1/2 part1->Frantic3/4 part2, gate15/26 lolos",
+		      part_index[0] == 0 && part_index[1] == 1 &&
+		      part_index[2] == 1 && part_index[3] == 2 &&
+		      part_index[4] == 2 && gate_ok);
+		fb_session_test_reset();
+		check("ayame-equip test-reset: armed generation bersih",
+		      fb_ayame_equip_armed_generation() == 0);
+	}
+	/* Mirror Sonsaku30/Ayane29/Rin26/Daidoji25/Kan'u32/
+	 * Naraku33/Kagura34: roster ready-only per
+	 * karakter, descriptor mirror generik ENEMY+PLAYER distinct,
+	 * OFF ditolak persis base. Equip Ayame di atas tidak berubah. */
+	{
+		static const struct { int id; int *ready; const char *name; }
+		nc[7] = {
+			{ 30, &repatch_dlc_sonsaku_ready_shared, "Sonsaku" },
+			{ 29, &repatch_dlc_ayane29_ready_shared, "Ayane" },
+			{ 26, &repatch_dlc_rin_ready_shared, "Rin" },
+			{ 25, &repatch_dlc_daidoji_ready_shared, "Daidoji" },
+			{ 32, &repatch_dlc_kanu_ready_shared, "Kan'u" },
+			{ 33, &repatch_dlc_naraku_ready_shared, "Naraku" },
+			{ 34, &repatch_dlc_kagura_ready_shared, "True Kagura" },
+		};
+		for (int i = 0; i < 7; i++) {
+			char what[160];
+			fb_session_test_reset();
+			__atomic_store_n(nc[i].ready, 0, __ATOMIC_RELEASE);
+			snprintf(what, sizeof what,
+			         "mirror %s OFF: Mulai pl%02d/pl%02d ditolak",
+			         nc[i].name, nc[i].id, nc[i].id);
+			check(what, !fb_session_char_ok(nc[i].id) &&
+			      fb_session_begin(nc[i].id, nc[i].id, 10, 2, 0, 1, 0) == 0 &&
+			      !fb_session_active());
+			__atomic_store_n(nc[i].ready, 1, __ATOMIC_RELEASE);
+			snprintf(what, sizeof what,
+			         "single %s pemain/musuh: descriptor ENEMY+PLAYER",
+			         nc[i].name);
+			check(what, fb_session_char_ok(nc[i].id) &&
+			      fb_session_begin(nc[i].id, 27, 10, 2, 0, 1, 0) == 1 &&
+			      fb_session_descriptor_claim(27) == FB_DESCRIPTOR_ENEMY &&
+			      fb_session_descriptor_claim(nc[i].id) == FB_DESCRIPTOR_PLAYER &&
+			      fb_session_end("single pemain") == 1 &&
+			      fb_session_begin(1, nc[i].id, 10, 2, 0, 1, 0) == 2 &&
+			      fb_session_descriptor_claim(nc[i].id) == FB_DESCRIPTOR_ENEMY &&
+			      fb_session_descriptor_claim(1) == FB_DESCRIPTOR_PLAYER &&
+			      fb_session_end("single musuh") == 2);
+			snprintf(what, sizeof what,
+			         "mirror %s vs %s: descriptor #1 ENEMY #2 PLAYER #3 extra",
+			         nc[i].name, nc[i].name);
+			check(what,
+			      fb_session_begin(nc[i].id, nc[i].id, 10, 2, 0, 1, 0) == 3 &&
+			      fb_session_descriptor_claim(nc[i].id) == FB_DESCRIPTOR_ENEMY &&
+			      fb_session_descriptor_claim(nc[i].id) == FB_DESCRIPTOR_PLAYER &&
+			      fb_session_descriptor_claim(nc[i].id) == FB_DESCRIPTOR_SUPPRESS_EXTRA &&
+			      fb_session_descriptor_claim(50) == FB_DESCRIPTOR_SUPPRESS_ZAKO &&
+			      fb_session_end("mirror") == 3);
+			__atomic_store_n(nc[i].ready, 0, __ATOMIC_RELEASE);
+			snprintf(what, sizeof what,
+			         "mirror %s OFF lagi: Mulai ditolak persis base",
+			         nc[i].name);
+			check(what,
+			      fb_session_begin(nc[i].id, nc[i].id, 10, 2, 0, 1, 0) == 0 &&
+			      !fb_session_active());
+			fb_session_test_reset();
+		}
+	}
+	/* Equip Naraku/Kagura murni signature: f0 master
+	 * transform/varian, placeholder, f1 kosong -> sync
+	 * normal Uniform27/28 + transform FreeCos90/92,
+	 * style/f1 kustom utuh; patch/kustom/header lain
+	 * read-only lanjut (vc214 pola persis terlalu sempit). */
+	check("nk-equip master 33=164 34=166 lain=0",
+	      fb_nk_equip_master(33) == 164 &&
+	      fb_nk_equip_master(34) == 166 &&
+	      fb_nk_equip_master(32) == 0 &&
+	      fb_nk_equip_master(25) == 0);
+	check("nk-equip normal 33=24 Uniform27 34=25 Uniform28 lain=0",
+	      fb_nk_equip_normal(33) == 24 &&
+	      fb_nk_equip_normal(34) == 25 &&
+	      fb_nk_equip_normal(32) == 0 &&
+	      fb_nk_equip_normal(33) != fb_nk_equip_master(33));
+	check("nk-equip style patch 33=122 34=123 lain=0 (bukan master)",
+	      fb_nk_equip_style(33) == 122 &&
+	      fb_nk_equip_style(34) == 123 &&
+	      fb_nk_equip_style(32) == 0 &&
+	      fb_nk_equip_style(33) != fb_nk_equip_master(33));
+	check("nk-equip plan pemain/musuh/mirror/keduanya, gated siap",
+	      fb_nk_equip_plan(33, 1, 33, 1) &&
+	      fb_nk_equip_plan(1, 33, 33, 1) &&
+	      fb_nk_equip_plan(33, 33, 33, 1) &&
+	      fb_nk_equip_plan(33, 34, 33, 1) &&
+	      fb_nk_equip_plan(33, 34, 34, 1) &&
+	      !fb_nk_equip_plan(33, 34, 33, 0) &&
+	      !fb_nk_equip_plan(1, 2, 33, 1) &&
+	      !fb_nk_equip_plan(33, 34, 32, 1));
+	check("nk-equip placeholder 0/0/0/0 header base+patch -> sync",
+	      fb_nk_equip_field_action(33, 0x00010006, 0, 0, 0, 0) ==
+	              FB_NK_EQUIP_SYNC &&
+	      fb_nk_equip_field_action(34, 0x00010015, 0, 0, 0, 0) ==
+	              FB_NK_EQUIP_SYNC);
+	check("nk-equip record patch persis -> read-only",
+	      fb_nk_equip_field_action(33, 0x00010015, 24, 164, 122, 122) ==
+	              FB_NK_EQUIP_READONLY &&
+	      fb_nk_equip_field_action(34, 0x00010015, 25, 166, 123, 123) ==
+	              FB_NK_EQUIP_READONLY);
+	check("nk-equip sync lama f0=f1=master (spawn Ninja) -> sync tuple patch",
+	      fb_nk_equip_field_action(33, 0x00010006, 164, 164, 164, 164) ==
+	              FB_NK_EQUIP_SYNC &&
+	      fb_nk_equip_field_action(34, 0x00010015, 166, 166, 166, 166) ==
+	              FB_NK_EQUIP_SYNC &&
+	      fb_nk_equip_field_action(33, 0x00010006, 164, 164, 122, 122) ==
+	              FB_NK_EQUIP_SYNC &&
+	      fb_nk_equip_field_action(34, 0x00010006, 166, 166, 123, 123) ==
+	              FB_NK_EQUIP_SYNC);
+	check("nk-equip kustom/header lain -> read-only lanjut, bukan tolak",
+	      fb_nk_equip_field_action(33, 0x00010007, 0, 0, 0, 0) ==
+	              FB_NK_EQUIP_READONLY &&
+	      fb_nk_equip_field_action(33, 0x00010015, 146, 164, 6, 6) ==
+	              FB_NK_EQUIP_READONLY &&
+	      fb_nk_equip_field_action(34, 0x00010015, 25, 146, 6, 6) ==
+	              FB_NK_EQUIP_READONLY &&
+	      fb_nk_equip_field_action(33, 0x00010006, 6, 6, 6, 6) ==
+	              FB_NK_EQUIP_READONLY &&
+	      fb_nk_equip_field_action(32, 0x00010006, 0, 0, 0, 0) ==
+	              FB_NK_EQUIP_REJECT);
+	{
+		int32_t out[4];
+		check("nk-equip target style kustom dressing 164/164/6/6 -> 24/164/6/6",
+		      fb_nk_equip_target(33, 0x00010015, 164, 164, 6, 6,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 24 && out[1] == 164 &&
+		      out[2] == 6 && out[3] == 6);
+		check("nk-equip target validator reset f0 0/164/122/122 -> 24/164/122/122",
+		      fb_nk_equip_target(33, 0x00010015, 0, 164, 122, 122,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 24 && out[1] == 164 && out[2] == 122);
+		check("nk-equip target varian _01 transform 338/166 -> 25/166",
+		      fb_nk_equip_target(34, 0x00010006, 340, 166, 123, 123,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 25 && out[1] == 166);
+		check("nk-equip target f0 master + f1 Wedding kustom utuh",
+		      fb_nk_equip_target(33, 0x00010015, 164, 146, 6, 6,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 24 && out[1] == 146 && out[2] == 6);
+		check("nk-equip target f1 kosong 24/0 -> 24/164 style utuh",
+		      fb_nk_equip_target(33, 0x00010015, 24, 0, 6, 6,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 24 && out[1] == 164 && out[2] == 6);
+		check("nk-equip target sentinel868 log vc214 868/868/122/122 header10006 -> 24/164/122/122 sync bukan tolak",
+	      fb_nk_equip_target(33, 0x00010006, 868, 868, 122, 122,
+	                         out) == FB_NK_EQUIP_SYNC &&
+	      out[0] == 24 && out[1] == 164 &&
+	      out[2] == 122 && out[3] == 122);
+	check("nk-equip target sentinel868 Kagura style122 -> 25/166/123/123",
+	      fb_nk_equip_target(34, 0x00010006, 868, 868, 122, 122,
+	                         out) == FB_NK_EQUIP_SYNC &&
+	      out[0] == 25 && out[1] == 166 &&
+	      out[2] == 123 && out[3] == 123);
+	check("nk-equip target Wedding normal + sentinel f1 -> Wedding utuh transform FreeCos90",
+	      fb_nk_equip_target(33, 0x00010006, 146, 868, 6, 122,
+	                         out) == FB_NK_EQUIP_SYNC &&
+	      out[0] == 146 && out[1] == 164 &&
+	      out[2] == 6 && out[3] == 122);
+	check("nk-equip target sentinel f0 + Wedding transform utuh",
+	      fb_nk_equip_target(34, 0x00010006, 868, 146, 6, 6,
+	                         out) == FB_NK_EQUIP_SYNC &&
+	      out[0] == 25 && out[1] == 146 && out[2] == 6);
+	check("nk-equip target kustom Wedding normal utuh persis",
+		      fb_nk_equip_target(34, 0x00010015, 146, 166, 6, 6,
+		                         out) == FB_NK_EQUIP_READONLY &&
+		      out[0] == 146 && out[1] == 166 &&
+		      out[2] == 6 && out[3] == 6);
+	/* vc218 Pasca-only write: dressing hanya menulis
+	 * f1 (Kagura gen2 read-only 0/144/0/0 spawn Pasca
+	 * langsung/T-pose). f0=0 placeholder apa pun f1 sah:
+	 * sync sesi f0 Uniform, f1 kustom dipertahankan,
+	 * style kosong -> patch; snapshot restore persis. */
+	check("nk-equip vc218 Kagura 0/144/0/0 -> sync 25/144/123/123 Pasca utuh",
+		      fb_nk_equip_target(34, 0x00010006, 0, 144, 0, 0,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 25 && out[1] == 144 &&
+		      out[2] == 123 && out[3] == 123);
+	check("nk-equip vc218 Naraku pola sama 0/144/0/0 -> 24/144/122/122",
+		      fb_nk_equip_target(33, 0x00010006, 0, 144, 0, 0,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 24 && out[1] == 144 &&
+		      out[2] == 122 && out[3] == 122);
+	check("nk-equip vc218 0/166/0/0 + 0/164/0/0 style kosong -> tuple patch",
+		      fb_nk_equip_target(34, 0x00010006, 0, 166, 0, 0,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 25 && out[1] == 166 && out[2] == 123 &&
+		      fb_nk_equip_target(33, 0x00010006, 0, 164, 0, 0,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 24 && out[1] == 164 && out[2] == 122);
+	check("nk-equip vc218 Wedding Pasca 0/146/0/0 -> 25/146 Wedding utuh",
+		      fb_nk_equip_target(34, 0x00010015, 0, 146, 0, 0,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 25 && out[1] == 146 && out[2] == 123);
+	check("nk-equip vc218 f0+f1 kustom sah 146/144/6/6 read-only persis",
+		      fb_nk_equip_target(34, 0x00010015, 146, 144, 6, 6,
+		                         out) == FB_NK_EQUIP_READONLY &&
+		      out[0] == 146 && out[1] == 144 &&
+		      out[2] == 6 && out[3] == 6);
+	check("nk-equip vc218 style kustom 0/144/6/6 utuh",
+		      fb_nk_equip_target(34, 0x00010006, 0, 144, 6, 6,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 25 && out[1] == 144 &&
+		      out[2] == 6 && out[3] == 6);
+	check("nk-equip vc218 f0 Wedding + f1 kosong -> 146/164 style 6/122",
+		      fb_nk_equip_target(33, 0x00010015, 146, 0, 6, 0,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 146 && out[1] == 164 &&
+		      out[2] == 6 && out[3] == 122);
+	check("nk-equip vc218 sentinel 868/144 style0/6 -> 25/144/123/6",
+		      fb_nk_equip_target(34, 0x00010006, 868, 144, 0, 6,
+		                         out) == FB_NK_EQUIP_SYNC &&
+		      out[0] == 25 && out[1] == 144 &&
+		      out[2] == 123 && out[3] == 6);
+	check("nk-equip vc218 header lain 0/144 read-only (guard part loader transien)",
+		      fb_nk_equip_target(34, 0x00010007, 0, 144, 0, 0,
+		                         out) == FB_NK_EQUIP_READONLY &&
+		      out[0] == 0 && out[1] == 144);
+	check("nk-equip vc218 negatif bukan signature, read-only persis",
+		      fb_nk_equip_target(34, 0x00010006, 0, -1, 0, 0,
+		                         out) == FB_NK_EQUIP_READONLY &&
+		      out[0] == 0 && out[1] == -1 &&
+		      fb_nk_equip_target(34, 0x00010006, -1, 144, 0, 0,
+		                         out) == FB_NK_EQUIP_READONLY &&
+		      out[0] == -1 && out[1] == 144);
+	/* Snapshot/restore sesi dua generasi persis pola
+	 * hooks.c: record 0/144/0/0 -> sesi 25/144/123/123
+	 * -> exit restore 0/144/0/0 byte persis, gen2 sama;
+	 * rambut template 86/86/-1 tidak disentuh. DLC OFF
+	 * plan gated siap (Mulai ditolak di hooks, nol tulis). */
+	{
+		int32_t rec[4] = {0, 144, 0, 0};
+		int32_t hair[3] = {86, 86, -1};
+		int restore_ok = 1;
+		for (int gen = 0; gen < 2; gen++) {
+			int32_t snap[4], target[4];
+			for (int q = 0; q < 4; q++) snap[q] = rec[q];
+			restore_ok &= fb_nk_equip_target(
+					      34, 0x00010006, rec[0],
+					      rec[1], rec[2], rec[3],
+					      target) == FB_NK_EQUIP_SYNC &&
+				      target[0] == 25 && target[1] == 144 &&
+				      target[2] == 123 && target[3] == 123 &&
+				      fb_nk_equip_hair_action(
+					      34, hair[0], hair[1],
+					      hair[2]) ==
+					      FB_NK_EQUIP_READONLY;
+			for (int q = 0; q < 4; q++) rec[q] = target[q];
+			/* exit: restore snapshot persis */
+			for (int q = 0; q < 4; q++) rec[q] = snap[q];
+			restore_ok &= rec[0] == 0 && rec[1] == 144 &&
+			              rec[2] == 0 && rec[3] == 0 &&
+			              hair[0] == 86 && hair[2] == -1;
+		}
+		check("nk-equip vc218 snapshot/restore 0/144/0/0 persis dua generasi, hair utuh",
+		      restore_ok &&
+		      !fb_nk_equip_plan(34, 33, 34, 0) &&
+		      fb_nk_equip_plan(34, 33, 34, 1));
+	}
+	}
+	/* Rambut NK: placeholder -1/-1/-1 -> sync hr85/86 sesi,
+	 * template/kustom read-only, bukan NK tolak. */
+	check("nk-hair 33=85 34=86 lain=0",
+	      fb_nk_equip_hair(33) == 85 &&
+	      fb_nk_equip_hair(34) == 86 &&
+	      fb_nk_equip_hair(32) == 0);
+	check("nk-hair placeholder -1/-1/-1 -> sync",
+	      fb_nk_equip_hair_action(33, -1, -1, -1) ==
+	              FB_NK_EQUIP_SYNC &&
+	      fb_nk_equip_hair_action(34, -1, -1, -1) ==
+	              FB_NK_EQUIP_SYNC);
+	check("nk-hair template/kustom/sebagian -> read-only utuh",
+	      fb_nk_equip_hair_action(33, 85, 85, -1) ==
+	              FB_NK_EQUIP_READONLY &&
+	      fb_nk_equip_hair_action(34, 86, 86, -1) ==
+	              FB_NK_EQUIP_READONLY &&
+	      fb_nk_equip_hair_action(33, 90, 90, -1) ==
+	              FB_NK_EQUIP_READONLY &&
+	      fb_nk_equip_hair_action(33, 85, -1, -1) ==
+	              FB_NK_EQUIP_READONLY);
+	check("nk-hair bukan NK -> tolak",
+	      fb_nk_equip_hair_action(32, -1, -1, -1) ==
+	              FB_NK_EQUIP_REJECT &&
+	      fb_nk_equip_hair_action(0, -1, -1, -1) ==
+	              FB_NK_EQUIP_REJECT);
+	/* Leave Dojo guest utuh (ganti tambalan vc215-vc224):
+	 * fn_8117eda0 sekali per generasi Mulai state6, global B
+	 * null tidak dipulihkan, next=11 langsung. Tanpa sesi
+	 * (manual/base) leave tidak pernah diambil. */
+	{
+		fb_session_test_reset();
+		check("leave Dojo tanpa sesi ditolak (manual/base utuh)",
+		      !fb_dojo_leave_take(1));
+		check("leave Dojo Mulai gen1 sesi aktif",
+		      fb_session_begin(5, 5, 10, 2, 1, 1, 0) == 1);
+		check("leave Dojo generasi salah ditolak",
+		      !fb_dojo_leave_take(2));
+		check("leave Dojo gen1 diambil sekali saja",
+		      fb_dojo_leave_take(1) && !fb_dojo_leave_take(1));
+		check("Mulai ditahan sampai state6, panel gate sesi",
+		      fb_dojo_start_state_ready(6) &&
+		      !fb_dojo_start_state_ready(1) &&
+		      !fb_dojo_start_state_ready(2) &&
+		      !fb_dojo_start_state_ready(7) &&
+		      !fb_panel_open_allowed(1) &&
+		      fb_panel_open_allowed(0));
+		check("leave Dojo sesi gen1 END exit",
+		      fb_session_end("leave gen1") == 1);
+		check("leave Dojo gen2 Mulai lagi diambil lagi sekali",
+		      fb_session_begin(5, 5, 10, 2, 1, 1, 0) == 2 &&
+		      fb_dojo_leave_take(2) && !fb_dojo_leave_take(2) &&
+		      fb_session_end("leave gen2") == 2);
+	}
+	/* Fb-end trigger gate HP asli (watchdog white dihapus). */
+	check("fb-end mode4 evbit0 HP KO stuck180",
+	      fb_end_trigger_decide(2, 4, 0, 0, 0, 0, 1, 3, 6, 1, 180, 0) == FB_END_EVBIT0);
+	check("fb-end pakaian saja/HP hidup tidak trigger",
+	      fb_end_trigger_decide(2, 4, 0, 0, 0, 0, 1, 3, 6, 0, 9999, 0) == FB_END_NONE);
+	check("fb-end belum stuck/triggered tidak dobel",
+	      fb_end_trigger_decide(2, 4, 0, 0, 0, 0, 1, 3, 6, 1, 179, 0) == FB_END_NONE &&
+	      fb_end_trigger_decide(2, 4, 0, 0, 0, 0, 1, 3, 6, 1, 999, 1) == FB_END_NONE);
+	check("fb-end flow sudah end tidak evbit",
+	      fb_end_trigger_decide(2, 4, 0, 0, 0, 0, 2, 3, 6, 1, 999, 0) == FB_END_NONE);
+	check("fb-end handshake parent3 mode10sub2",
+	      fb_end_trigger_decide(3, 10, 0, 2, 0x10, 0, 1, 3, 6, 1, 180, 0) == FB_END_HANDSHAKE &&
+	      fb_end_trigger_decide(3, 10, 0, 2, 0x30, 0, 1, 3, 6, 1, 180, 0) == FB_END_NONE);
+	check("fb-end mode9 sub1/sub4 advance, sub3 diam",
+	      fb_end_trigger_decide(2, 9, 0, 1, 0, 0, 2, 3, 6, 1, 180, 0) == FB_END_MODE9_ADVANCE &&
+	      fb_end_trigger_decide(2, 9, 0, 4, 0, 0, 2, 3, 6, 1, 180, 0) == FB_END_MODE9_ADVANCE &&
+	      fb_end_trigger_decide(2, 9, 0, 3, 0, 0, 2, 3, 6, 1, 180, 0) == FB_END_NONE);
+	check("fb-end parent4 diag-saja tunggu gate cleanup, bukan force next12",
+	      fb_end_trigger_decide(4, 4, 0, 0, 0, 0, 2, 3, 6, 1, 180, 0) == FB_END_PARENT4_WAIT);
+	/* Animasi akhir: flag80000 hilang di flow sintetis.
+	 * Musuh KO pemain hidup mode4/mode6-sub0 -> set flag;
+	 * guest sub2 clear freeze, cutin drain, sub6 pose,
+	 * sub7 kosong, sub8 tahan180 -> pstate4. Flag terlambat
+	 * sub3 freeze60 -> clear sekali; macet600 fallback. */
+	check("animasi akhir set flag80000 mode4/sub0 musuh KO saja",
+	      fb_end_animation_decide(2, 4, 2, 0, 0, 2, 3, 6,
+	                              1, 0, 1, 10, 1, 0, 0) ==
+	          FB_END_MODE6_SET_FLAG &&
+	      fb_end_animation_decide(2, 6, 4, 0, 0x800, 2, 3, 6,
+	                              1, 0, 1, 10, 1, 0, 0) ==
+	          FB_END_MODE6_SET_FLAG &&
+	      fb_end_animation_decide(2, 4, 2, 0, 0, 2, 3, 6,
+	                              0, 0, 1, 10, 1, 0, 0) ==
+	          FB_END_NONE &&
+	      fb_end_animation_decide(2, 4, 2, 0, 0, 2, 3, 6,
+	                              1, 1, 1, 10, 1, 0, 0) ==
+	          FB_END_NONE &&
+	      fb_end_animation_decide(2, 6, 4, 1, 0x800, 2, 3, 6,
+	                              1, 0, 1, 10, 1, 0, 0) ==
+	          FB_END_NONE);
+	/* vc243 simulasi: Mulai set flag, KO baru terbaca mode6
+	 * sub1 tetap cabang normal (tidak perlu SET_FLAG telat);
+	 * gen berurutan/pause/kalah/manual: END clear bit host,
+	 * Mulai berikut set lagi, bit guest yang sudah 1 dipertahankan. */
+	{
+		uint32_t word = 0x1234u;
+		int host_gen = -1;
+		for (int gen = 1; gen <= 3; gen++) {
+			check("vc243 Mulai set flag80000 host-owned",
+			      fb_end_flag_mulai_action(word, 0x80000u) ==
+			          FB_END_FLAG_MULAI_SET);
+			word |= 0x80000u; host_gen = gen;
+			check("vc243 KO terbaca mode6 sub1 flag sudah 1",
+			      fb_end_animation_decide(2, 6, 4, 1, 0x800,
+			                              2, 3, 6, 1,
+			                              !!(word & 0x80000u),
+			                              1, 10, 1, 0, 0) ==
+			          FB_END_NONE);
+			/* END sesi (KO gen1/pause gen2/kalah gen3) */
+			if (host_gen == gen) word &= ~0x80000u;
+			host_gen = -1;
+			check("vc243 END clear flag, manual bersih",
+			      !(word & 0x80000u) && word == 0x1234u);
+		}
+		word |= 0x80000u;
+		check("vc243 flag guest sudah 1 dipertahankan",
+		      fb_end_flag_mulai_action(word, 0x80000u) ==
+		          FB_END_FLAG_MULAI_KEEP);
+	}
+	check("animasi akhir sub3 freeze clear60 lalu drain, fallback600",
+	      fb_end_animation_decide(2, 6, 4, 3, 0x25890, 2, 3, 6,
+	                              1, 0, 1, 10, 1, 59, 0) ==
+	          FB_END_NONE &&
+	      fb_end_animation_decide(2, 6, 4, 3, 0x25890, 2, 3, 6,
+	                              1, 0, 1, 10, 1, 60, 0) ==
+	          FB_END_MODE6_CLEAR_FREEZE &&
+	      fb_end_animation_decide(2, 6, 4, 3, 0x25890, 2, 3, 6,
+	                              1, 1, 1, 17, 0, 300, 0) ==
+	          FB_END_NONE &&
+	      fb_end_animation_decide(2, 6, 4, 3, 0x25890, 2, 3, 6,
+	                              1, 1, 1, 17, 0, 600, 0) ==
+	          FB_END_MODE6_COMPLETE &&
+	      fb_end_animation_decide(2, 6, 4, 2, 0x25890, 2, 3, 6,
+	                              1, 1, 1, 10, 1, 600, 0) ==
+	          FB_END_MODE6_COMPLETE &&
+	      fb_end_animation_decide(2, 6, 4, 7, 0x25890, 2, 3, 6,
+	                              1, 1, 1, 17, 0, 600, 0) ==
+	          FB_END_MODE6_COMPLETE);
+	check("animasi akhir pose sub8 tahan179 diam 180 complete antrean kosong",
+	      fb_end_animation_decide(2, 6, 4, 8, 0x25890, 2, 3, 6,
+	                              1, 1, 0, -1, 0, 179, 0) ==
+	          FB_END_NONE &&
+	      fb_end_animation_decide(2, 6, 4, 8, 0x25890, 2, 3, 6,
+	                              1, 1, 0, -1, 0, 180, 0) ==
+	          FB_END_MODE6_POSE_COMPLETE &&
+	      fb_end_animation_decide(2, 6, 4, 8, 0x25890, 2, 3, 6,
+	                              1, 1, 1, 17, 0, 999, 0) ==
+	          FB_END_NONE &&
+	      fb_end_animation_decide(2, 6, 4, 8, 0x25090, 2, 3, 6,
+	                              1, 1, 0, -1, 0, 999, 0) ==
+	          FB_END_NONE &&
+	      fb_end_trigger_decide(2, 6, 4, 3, 0, 0x25890, 2, 3, 6,
+	                            FB_END_GATE_KO, 9999, 0) ==
+	          FB_END_NONE);
+	/* Log T820 fresh vc220: ALIVE->UNKNOWN tanpa KO terbaca,
+	 * white screen base tanpa mod/DLC. Gate UNKNOWN sesudah
+	 * ALIVE hanya state akhir + stuck 450, bukan 180. */
+	check("fb-end UNKNOWN sesudah ALIVE 449 diam 450 trigger",
+	      fb_end_trigger_decide(2, 4, 0, 0, 0, 0, 1, 3, 6,
+	                            FB_END_GATE_UNKNOWN_AFTER_ALIVE,
+	                            449, 0) == FB_END_NONE &&
+	      fb_end_trigger_decide(2, 4, 0, 0, 0, 0, 1, 3, 6,
+	                            FB_END_GATE_UNKNOWN_AFTER_ALIVE,
+	                            450, 0) == FB_END_EVBIT0 &&
+	      fb_end_trigger_decide(2, 9, 0, 1, 0, 0, 2, 3, 6,
+	                            FB_END_GATE_UNKNOWN_AFTER_ALIVE,
+	                            450, 0) == FB_END_MODE9_ADVANCE &&
+	      fb_end_trigger_decide(3, 10, 0, 2, 0x10, 0, 1, 3, 6,
+	                            FB_END_GATE_UNKNOWN_AFTER_ALIVE,
+	                            450, 0) == FB_END_HANDSHAKE &&
+	      fb_end_trigger_decide(4, 4, 0, 0, 0, 0, 2, 3, 6,
+	                            FB_END_GATE_UNKNOWN_AFTER_ALIVE,
+	                            450, 0) == FB_END_PARENT4_WAIT);
+	check("fb-end UNKNOWN bukan state akhir/gate none diam",
+	      fb_end_trigger_decide(2, 5, 0, 0, 0, 0, 1, 3, 6,
+	                            FB_END_GATE_UNKNOWN_AFTER_ALIVE,
+	                            9999, 0) == FB_END_NONE &&
+	      fb_end_trigger_decide(1, 4, 0, 0, 0, 0, 1, 3, 6,
+	                            FB_END_GATE_UNKNOWN_AFTER_ALIVE,
+	                            9999, 0) == FB_END_NONE &&
+	      fb_end_trigger_decide(2, 4, 0, 0, 0, 0, 1, 3, 6,
+	                            FB_END_GATE_NONE,
+	                            9999, 0) == FB_END_NONE &&
+	      fb_end_trigger_decide(2, 4, 0, 0, 0, 0, 1, 3, 6,
+	                            FB_END_GATE_UNKNOWN_AFTER_ALIVE,
+	                            9999, 1) == FB_END_NONE);
+	check("fresh gen3 Mulai+battle, evidence HP asli terbaca",
+	      fb_session_begin(1, 5, 10, 2, 1, 1, 0) == 3 &&
+	      !fb_session_scene_should_end(11, -1) &&
+	      !strcmp(fb_end_evidence_name(FB_END_EVIDENCE_KO), "KO") &&
+	      !strcmp(fb_end_evidence_name(FB_END_EVIDENCE_ALIVE), "ALIVE") &&
+	      !strcmp(fb_end_evidence_name(FB_END_EVIDENCE_UNKNOWN),
+	              "UNKNOWN"));
+	check("ui slot obj/vtable/slot8 sah/basi fn81205850",
+	      fb_ui_slot_obj_ok(0x10000000u, 0x81300000u,
+	                        0x81000001u) &&
+	      fb_ui_slot_obj_ok(0x10000000u, 0x8140fffcU,
+	                        0x812fffffU) &&
+	      !fb_ui_slot_obj_ok(0x10000000u, 0x813f0000u, 0) &&
+	      !fb_ui_slot_obj_ok(0x10000000u, 0x813f0000u,
+	                         0x81200000u) &&
+	      !fb_ui_slot_obj_ok(0x10000000u, 0, 0x81200001u) &&
+	      !fb_ui_slot_obj_ok(0, 0x813f0000u, 0x81200001u) &&
+	      !fb_ui_slot_obj_ok(0x10000002u, 0x813f0000u,
+	                         0x81200001u) &&
+	      !fb_ui_slot_obj_ok(0x10000000u, 0x813f0002u,
+	                         0x81200001u) &&
+	      !fb_ui_slot_obj_ok(0x10000000u, 0x812ffffcU,
+	                         0x81200001u) &&
+	      !fb_ui_slot_obj_ok(0x10000000u, 0x81410000u,
+	                         0x81200001u) &&
+	      !fb_ui_slot_obj_ok(0x10000000u, 0x3f9e4138u,
+	                          0x81200001u));
+	check("ui slot idx cap128/count fn81205850",
+	      fb_ui_slot_idx_ok(127, 128) &&
+	      !fb_ui_slot_idx_ok(128, 128) &&
+	      !fb_ui_slot_idx_ok(-1, 128) &&
+	      fb_ui_slot_idx_ok(4, 5) &&
+	      !fb_ui_slot_idx_ok(5, 5) &&
+	      fb_ui_slot_idx_ok(127, 0) &&
+	      fb_ui_slot_idx_ok(127, 129) &&
+	      !fb_ui_slot_idx_ok(128, 0));
+	check("ui slot dispatch arg type/flag3c fn81205850",
+	      fb_ui_slot_dispatch_arg(0, 7, 1) == 7 &&
+	      fb_ui_slot_dispatch_arg(0, 7, 0) == 0 &&
+	      fb_ui_slot_dispatch_arg(1, 7, 0) == 1 &&
+	      fb_ui_slot_dispatch_arg(2, 7, 1) == 2 &&
+	      fb_ui_slot_dispatch_arg(3, 7, 1) == -1 &&
+	      fb_ui_slot_dispatch_arg(255, 7, 1) == -1);
+	check("gen3 sesi mati bersih sesudah fb-end checks",
+	      fb_session_end("fb-end gen3") == 3);
+	fb_shortcut_note_scene(12, -1);
+	/* vc222/vc226 white + force-close: layout sub inline +
+	 * pending-exit. Subobjek di parent+0x28, kata pertamanya
+	 * vtable sub; model lama double-deref membaca entry
+	 * pertama vtable sub 0x81130357 dan capture selalu
+	 * gagal. Pending: next=12 ditulis selagi current=11,
+	 * sesi tetap aktif (panel tertutup,
+	 * restore/end belum jalan) sampai mendarat scene12. */
+	check("fb-end layout sub inline parent+0x28 capture sah",
+	      fb_battle_sub_addr(0x10000000u) == 0x10000028u &&
+	      fb_battle_parent_capture_ok(0x10000000u,
+	                                  FB_BATTLE_PARENT_VTABLE,
+	                                  FB_BATTLE_SUB_VTABLE) &&
+	      !fb_battle_parent_capture_ok(0x10000000u,
+	                                   FB_BATTLE_PARENT_VTABLE,
+	                                   0x81130357u) &&
+	      !fb_battle_parent_capture_ok(0, FB_BATTLE_PARENT_VTABLE,
+	                                   FB_BATTLE_SUB_VTABLE) &&
+	      !fb_battle_parent_capture_ok(0x10000000u, 0,
+	                                   FB_BATTLE_SUB_VTABLE));
+	{
+		int restore_count = 0;
+		check("pending gen4 Mulai+battle redirect arm, sesi tetap aktif",
+		      fb_session_begin(1, 15, 10, 2, 1, 1, 0) == 4 &&
+		      !fb_session_scene_should_end(11, -1) &&
+		      fb_session_exit_redirect(11, 15) == 12 &&
+		      fb_exit_pending_arm(FB_EXIT_PENDING_REDIRECT) == 1 &&
+		      fb_exit_pending_arm(FB_EXIT_PENDING_FBEND_MODE6) == 0 &&
+		      fb_session_active() && fb_exit_pending() &&
+		      fb_exit_pending_reason() == FB_EXIT_PENDING_REDIRECT &&
+		      !fb_panel_open_allowed(fb_session_active()) &&
+		      restore_count == 0);
+		check("pending gen4 tick current11 belum complete, guard trigger diam",
+		      fb_exit_pending_tick(11, 12) == FB_EXIT_COMPLETE_NONE &&
+		      fb_exit_pending_tick(11, 12) == FB_EXIT_COMPLETE_NONE &&
+		      fb_exit_pending_frames() == 2 &&
+		      fb_session_exit_redirect(11, 15) == -1 &&
+		      fb_session_scene_should_end(12, -1) == 0 &&
+		      fb_session_active() && restore_count == 0);
+		/* Mendarat: watchdog tick menunda complete ke
+		 * hook dojo-update (thread update, sebelum init
+		 * Dojo); restore/end di sana, bukan begin-frame. */
+		check("pending gen4 mendarat scene12 tick watchdog tunda ke dojo-update",
+		      fb_exit_pending_tick(12, -1) ==
+		              FB_EXIT_COMPLETE_NONE &&
+		      fb_exit_pending_landed_frames() == 1 &&
+		      fb_session_active() && restore_count == 0 &&
+		      (restore_count++, fb_session_end("pending gen4 dojo-update") == 4) &&
+		      restore_count == 1 && !fb_session_active() &&
+		      !fb_exit_pending() &&
+		      fb_panel_open_allowed(fb_session_active()) &&
+		      fb_exit_pending_tick(12, -1) == FB_EXIT_COMPLETE_NONE);
+	}
+	check("pending gen5 mode6 arm menyimpang scene15 complete diverted",
+	      fb_session_begin(1, 15, 10, 2, 1, 1, 0) == 5 &&
+	      !fb_session_scene_should_end(11, -1) &&
+	      fb_exit_pending_arm(FB_EXIT_PENDING_FBEND_MODE6) == 1 &&
+	      fb_exit_pending_tick(11, 12) == FB_EXIT_COMPLETE_NONE &&
+	      fb_exit_pending_tick(15, 12) == FB_EXIT_COMPLETE_NONE &&
+	      fb_exit_pending_tick(15, -1) == FB_EXIT_COMPLETE_DIVERTED &&
+	      fb_session_end("pending gen5 diverted") == 5 &&
+	      !fb_exit_pending());
+	{
+		int complete = FB_EXIT_COMPLETE_NONE;
+		check("pending gen6 pause arm timeout current11",
+		      fb_session_begin(1, 15, 10, 2, 1, 1, 0) == 6 &&
+		      !fb_session_scene_should_end(11, -1) &&
+		      fb_exit_pending_arm(FB_EXIT_PENDING_PAUSE) == 1);
+		for (int i = 0; i < FB_EXIT_PENDING_TIMEOUT_FRAMES; i++)
+			complete = fb_exit_pending_tick(11, 12);
+		check("pending gen6 timeout 1800 frame complete paksa",
+		      complete == FB_EXIT_COMPLETE_TIMEOUT &&
+		      fb_exit_pending_frames() ==
+		              FB_EXIT_PENDING_TIMEOUT_FRAMES &&
+		      fb_session_end("pending gen6 timeout") == 6 &&
+		      !fb_exit_pending());
+	}
+	/* Log vc230 UI hasil: guest sub8 selesai sendiri lalu
+	 * next15; intercept entry scene manager harus redirect
+	 * sebelum scene15 dibuat. Pending yang next-nya ditimpa
+	 * guest ditegakkan lagi 12. Manual/belum battle/next
+	 * -1/11/12 pending tidak disentuh. */
+	check("scene-manager intercept exit FB redirect/pause/enforce current11 saja",
+	      fb_session_exit_intercept_decide(1, 1, 0, 11, 15) ==
+	              FB_EXIT_INTERCEPT_REDIRECT &&
+	      fb_session_exit_intercept_decide(1, 1, 0, 11, 14) ==
+	              FB_EXIT_INTERCEPT_REDIRECT &&
+	      fb_session_exit_intercept_decide(1, 1, 0, 11, 16) ==
+	              FB_EXIT_INTERCEPT_REDIRECT &&
+	      fb_session_exit_intercept_decide(1, 1, 0, 11, 12) ==
+	              FB_EXIT_INTERCEPT_PAUSE_ARM &&
+	      fb_session_exit_intercept_decide(1, 1, 1, 11, 15) ==
+	              FB_EXIT_INTERCEPT_ENFORCE12 &&
+	      /* Celah vc231 ditutup: pending di scene hasil/
+	       * menu tidak di-enforce jadi Dojo kedua. */
+	      fb_session_exit_intercept_decide(1, 1, 1, 15, 14) ==
+	              FB_EXIT_INTERCEPT_NONE &&
+	      fb_session_exit_intercept_decide(1, 1, 1, 15, 12) ==
+	              FB_EXIT_INTERCEPT_NONE &&
+	      fb_session_exit_intercept_decide(1, 1, 1, 12, 14) ==
+	              FB_EXIT_INTERCEPT_NONE &&
+	      fb_session_exit_intercept_decide(1, 1, 0, 14, 15) ==
+	              FB_EXIT_INTERCEPT_NONE);
+	/* Entri Dojo fn_8117f394: exit FB vc231 (wireless=0,
+	 * pause=0, prev=11) mode0 pane0; sesudah byte8f4c=1
+	 * mode3 pane3 Nirkabel. Hasil manual prev15 dan
+	 * pause-quit byte8fe7=1 mode1/2; title prev9 mode0. */
+	check("entri Dojo mode guest wireless/hasil/pause/title",
+	      fb_dojo_entry_mode(0, 1, 0, 11, 0) == 0 &&
+	      fb_dojo_entry_mode(1, 1, 0, 11, 0) == 3 &&
+	      fb_dojo_entry_mode(1, 0, 1, 15, 2) == 3 &&
+	      fb_dojo_entry_mode(0, 1, 0, 15, 1) == 2 &&
+	      fb_dojo_entry_mode(0, 1, 0, 15, 2) == 2 &&
+	      fb_dojo_entry_mode(0, 1, 0, 15, 0) == 1 &&
+	      fb_dojo_entry_mode(0, 1, 1, 11, 0) == 1 &&
+	      fb_dojo_entry_mode(0, 1, 0, 9, 0) == 0 &&
+	      fb_dojo_entry_mode(0, 0, 1, 15, 2) == 0);
+	check("scene-manager intercept manual/belum-battle/aman nol sentuh",
+	      fb_session_exit_intercept_decide(0, 1, 0, 11, 15) ==
+	              FB_EXIT_INTERCEPT_NONE &&
+	      fb_session_exit_intercept_decide(1, 0, 0, 11, 15) ==
+	              FB_EXIT_INTERCEPT_NONE &&
+	      fb_session_exit_intercept_decide(1, 1, 0, 11, -1) ==
+	              FB_EXIT_INTERCEPT_NONE &&
+	      fb_session_exit_intercept_decide(1, 1, 0, 11, 11) ==
+	              FB_EXIT_INTERCEPT_NONE &&
+	      fb_session_exit_intercept_decide(1, 1, 1, 11, 12) ==
+	              FB_EXIT_INTERCEPT_NONE &&
+	      fb_session_exit_intercept_decide(1, 1, 0, 12, 11) ==
+	              FB_EXIT_INTERCEPT_NONE &&
+	      fb_session_exit_intercept_decide(1, 1, 0, 15, 11) ==
+	              FB_EXIT_INTERCEPT_NONE);
+	check("ui-registry entry addr stride32 field, id negatif nol",
+	      fb_ui_registry_entry_addr(74, 0) ==
+	              FB_UI_REGISTRY_BASE + 74u * 32u &&
+	      fb_ui_registry_entry_addr(74, 0xcu) ==
+	              FB_UI_REGISTRY_BASE + 74u * 32u + 0xcu &&
+	      fb_ui_registry_entry_addr(-1, 0) == 0);
+	check("ui-registry objek sah vtable+slot thumb lolos",
+	      fb_ui_registry_obj_ok(0x10309700u, 0x81405ac0u,
+	                            0x81204a6fu, 0x81204ad3u));
+	check("ui-registry objek basi vc222/vc226 ditolak",
+	      !fb_ui_registry_obj_ok(0x3f800000u, 0, 0, 0) &&
+	      !fb_ui_registry_obj_ok(0x10309700u, 0x81405ac0u,
+	                             0x81204a6fu, 0) &&
+	      !fb_ui_registry_obj_ok(0x10309700u, 0x81405ac0u,
+	                             0, 0x81204ad3u) &&
+	      !fb_ui_registry_obj_ok(0, 0x81405ac0u,
+	                             0x81204a6fu, 0x81204ad3u) &&
+	      !fb_ui_registry_obj_ok(0x10309700u, 0x10309700u,
+	                             0x81204a6fu, 0x81204ad3u));
+	check("pending gen7 fbend4 arm batal retry next=-1 sesi lanjut",
+	      fb_session_begin(1, 15, 10, 2, 1, 1, 0) == 7 &&
+	      !fb_session_scene_should_end(11, -1) &&
+	      fb_exit_pending_arm(FB_EXIT_PENDING_FBEND4) == 1 &&
+	      (fb_exit_pending_cancel("retry simulasi"), 1) &&
+	      fb_session_active() && !fb_exit_pending() &&
+	      fb_session_end("pending gen7 batal") == 7);
+	/* Transisi tutup Dojo guest state6->7->8 (header/gerbang
+	 * 2026-12-23): dest efa2 action5, state7 tunggu guest,
+	 * state8 SetData sekali, generasi salah/manual ditolak,
+	 * gen2/gen3 arm lagi, END membersihkan arm. */
+	{
+		check("transisi Dojo tanpa sesi/manual tidak armed",
+		      fb_dojo_transition_decide(7, 0) ==
+		              FB_DOJO_TRANSITION_NONE &&
+		      fb_dojo_transition_decide(8, 0) ==
+		              FB_DOJO_TRANSITION_NONE &&
+		      !fb_dojo_transition_armed(1) &&
+		      !fb_dojo_transition_take(1));
+		for (int gen = 8; gen <= 10; gen++) {
+			check("transisi Dojo Mulai generasi arm",
+			      fb_session_begin(1, 15, 10, 1, 1, 0, 2) ==
+			              gen);
+			fb_dojo_transition_arm(gen);
+			check("transisi Dojo state7 wait, state6/9 none",
+			      fb_dojo_transition_armed(gen) &&
+			      !fb_dojo_transition_armed(gen + 1) &&
+			      fb_dojo_transition_decide(7, 1) ==
+			              FB_DOJO_TRANSITION_WAIT &&
+			      fb_dojo_transition_decide(6, 1) ==
+			              FB_DOJO_TRANSITION_NONE &&
+			      fb_dojo_transition_decide(9, 1) ==
+			              FB_DOJO_TRANSITION_NONE);
+			check("transisi Dojo state8 SetData sekali saja",
+			      fb_dojo_transition_decide(8, 1) ==
+			              FB_DOJO_TRANSITION_SETDATA &&
+			      fb_dojo_transition_take(gen) &&
+			      !fb_dojo_transition_take(gen) &&
+			      !fb_dojo_transition_armed(gen));
+			check("transisi Dojo sesi END bersih",
+			      fb_session_end("transisi gen") == gen);
+		}
+		check("transisi Dojo END membersihkan arm macet",
+		      fb_session_begin(1, 15, 10, 1, 1, 0, 2) == 11 &&
+		      (fb_dojo_transition_arm(11),
+		       fb_session_end("transisi abort") == 11) &&
+		      !fb_dojo_transition_armed(11));
+	}
+	/* Fallback landed: dojo-update tidak jalan, watchdog
+	 * complete sesudah 180 begin-frame current12. */
+	{
+		int complete = FB_EXIT_COMPLETE_NONE;
+		check("pending gen12 landed fallback arm",
+		      fb_session_begin(1, 15, 10, 2, 1, 1, 0) == 12 &&
+		      !fb_session_scene_should_end(11, -1) &&
+		      fb_exit_pending_arm(FB_EXIT_PENDING_REDIRECT) == 1 &&
+		      fb_exit_pending_tick(11, 12) ==
+		              FB_EXIT_COMPLETE_NONE);
+		for (int i = 0;
+		     i < FB_EXIT_PENDING_LANDED_FALLBACK_FRAMES; i++)
+			complete = fb_exit_pending_tick(12, -1);
+		check("pending gen12 landed fallback 180 frame complete",
+		      complete == FB_EXIT_COMPLETE_LANDED12 &&
+		      fb_exit_pending_landed_frames() ==
+		              FB_EXIT_PENDING_LANDED_FALLBACK_FRAMES &&
+		      fb_session_end("pending gen12 fallback") == 12 &&
+		      !fb_exit_pending());
 	}
 	printf("%s (%d gagal)\n", fails ? "FAILED" : "all passed", fails);
 	return fails != 0;

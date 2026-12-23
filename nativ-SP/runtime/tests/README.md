@@ -189,6 +189,16 @@ parser took 1..4 only and stopped at the first 0, so the glow buffers drew at th
 
     cc -O1 -g -Wall -I ../gfx target_scale_test.c -o /tmp/target_scale_test && /tmp/target_scale_test
 
+## Main resolution + serial gap: `render_scale_test.c`, `serial_gap_test.c`
+
+Quarter-unit render scale (`runtime/gfx/render_scale.h`): 0.5x = 480x272 and 0.75x = 720x408 exact, every scale the
+old half units could name bit-identical (dim/coord swept), Hor+ cap keeps Asli's pixel count at sub-1x. Serial gap
+(`runtime/gfx/serial_gap.h`): present -> first scene (guest) and first scene -> first submit (record) averages/maxima
+plus submits/draws/passes per frame; counters only, `RECOMP_SERIAL_GAP=0` off.
+
+    cc -O1 -g -Wall -I ../gfx render_scale_test.c -o /tmp/render_scale_test && /tmp/render_scale_test
+    cc -O1 -g -Wall -I ../gfx serial_gap_test.c -o /tmp/serial_gap_test && /tmp/serial_gap_test
+
 ## What the dialogs that finish at once answer: `dialog_result_test.c`
 
 Checks `runtime/core/apputil.c`'s results offline. `sceMsgDialogGetResult` fills SceMsgDialogResult as a console

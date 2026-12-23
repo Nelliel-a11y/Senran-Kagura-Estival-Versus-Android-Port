@@ -364,6 +364,24 @@ int main(void) {
 	      senran_fb_init_level(1, 0, 1, 0, 1, 15, 50, 1, 15, 17) == -1 &&
 	      senran_fb_init_level(1, 0, 1, 2, 1, 15, 50, 1, 15, 17) == -1 &&
 	      senran_fb_init_level(1, 0, 1, 4, 1, 15, 50, 1, 15, 17) == -1);
+	/* vc213 Naraku pl33 musuh mati instan level-max Keduanya:
+	 * ai33/ai34 baris45-49 HP0, baris44 terkuat asli HP2500;
+	 * cap musuh 33/34=44, pemain 33/34 tetap 49 (plNN baris49
+	 * HP1500/1520), musuh lain tetap 49 (Ryofu pl31 regresi:
+	 * ai31 placeholder baris49 HP2550, pl31 baris49 HP1500). */
+	check("vc213 cap musuh pl33/pl34=44, lain 49",
+	      senran_fb_enemy_level_cap(33) == 44 &&
+	      senran_fb_enemy_level_cap(34) == 44 &&
+	      senran_fb_enemy_level_cap(31) == 49 &&
+	      senran_fb_enemy_level_cap(28) == 49 &&
+	      senran_fb_enemy_level_cap(0) == 49);
+	check("vc213 init level musuh 33/34 Keduanya=44, pemain 33/34=49, musuh Ryofu31=49",
+	      senran_fb_init_level(1, 2, 1, 0, 1, 33, 33, 34, 33, 0) == 44 &&
+	      senran_fb_init_level(1, 2, 1, 0, 1, 34, 34, 33, 34, 0) == 44 &&
+	      senran_fb_init_level(1, 2, 1, 0, 0, 33, 33, 33, 34, 0) == 49 &&
+	      senran_fb_init_level(1, 2, 1, 0, 0, 34, 34, 34, 33, 0) == 49 &&
+	      senran_fb_init_level(1, 2, 1, 0, 1, 31, 31, 34, 31, 0) == 49 &&
+	      senran_fb_init_level(1, 1, 1, 0, 1, 33, 33, 34, 33, 0) == -1);
 	printf(fails ? "%d of %d checks FAILED\n" : "%d checks, all passed\n", fails ? fails : checks, checks);
 	return fails != 0;
 }

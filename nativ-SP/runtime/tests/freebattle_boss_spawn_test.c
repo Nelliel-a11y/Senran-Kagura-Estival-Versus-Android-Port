@@ -24,8 +24,20 @@
  *        freebattle_boss_spawn_test.c -o /tmp/fb_boss_test
  * Run:   /tmp/fb_boss_test pl05_ac000.cat arcade.bin
  */
+/* Flag siap Ayame (repatch.h di produksi) untuk blok mirror. */
+int repatch_dlc_ayame_ready_shared;
+int repatch_dlc_sonsaku_ready_shared;
+int repatch_dlc_ayane29_ready_shared;
+int repatch_dlc_rin_ready_shared;
+int repatch_dlc_daidoji_ready_shared;
+int repatch_dlc_kanu_ready_shared;
+int repatch_dlc_naraku_ready_shared;
+int repatch_dlc_kagura_ready_shared;
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Waddress" /* definisi kuat di test saja */
 #include "freebattle.h"
 #include "freebattle_session.h"
+#pragma GCC diagnostic pop
 #include <assert.h>
 
 static int fails;
@@ -58,6 +70,8 @@ int main(int argc, char **argv) {
 	if (!orig || !arcade) return 1;
 	uint8_t *pl = malloc(plen);
 	memcpy(pl, orig, plen);
+	uint8_t *arcade_orig = malloc(alen);
+	memcpy(arcade_orig, arcade, alen);
 
 	/* Panel from Nelliel's v153 log run1: Ikaruga pl1 vs Yozakura
 	 * pl12, stage bg6. */
@@ -159,7 +173,112 @@ int main(int argc, char **argv) {
 	      fb_session_descriptor_claim(53) == FB_DESCRIPTOR_ALLOW &&
 	      fb_session_descriptor_claim(0) == FB_DESCRIPTOR_ALLOW);
 
-	free(orig); free(pl); free(arcade);
+	/* Mirror Ayame pl28 vs Ayame (log vc206 session.prev macet
+	 * loading, nol cast-init): placement asli dipatch boss=28,
+	 * arcade unit25 pemain=28, lalu dua descriptor param28
+	 * distinct harus ter-claim ENEMY + PLAYER. OFF (flag siap
+	 * 0) placement/arcade pl28 ditolak persis base. */
+	{
+		uint8_t *mpl = malloc(plen), *marc = malloc(alen);
+		memcpy(mpl, orig, plen);
+		memcpy(marc, arcade_orig, alen);
+		__atomic_store_n(&repatch_dlc_ayame_ready_shared, 0,
+		                 __ATOMIC_RELEASE);
+		check("mirror Ayame OFF: roster/sesi pl28 ditolak persis base",
+		      !fb_char_ok(28) && !fb_session_char_ok(28) &&
+		      fb_session_begin(28, 28, 10, 2, 0, 1, 0) == 0);
+		__atomic_store_n(&repatch_dlc_ayame_ready_shared, 1,
+		                 __ATOMIC_RELEASE);
+		memcpy(mpl, orig, plen);
+		check("mirror Ayame: placement boss pl28 + arcade pemain pl28 ok",
+		      fb_patch_placement(mpl, plen, 28, &old_enemy, &mobs,
+		                         err, sizeof err) == 0 &&
+		      fb_patch_arcade(marc, alen, 25, 28, 10, &old_stage,
+		                      err, sizeof err) == 0);
+		int mplayers = 0, mbosses = 0, mboss = -1, mboss48 = -1;
+		for (uint32_t i = 0; i < n0; i++) {
+			const size_t r = (size_t)leaf0 + 16 + (size_t)i * 128;
+			const int id = fb_rd16s(mpl, r + 40);
+			if (id == 255) mplayers++;
+			else { mbosses++; mboss = id; mboss48 = fb_rd16s(mpl, r + 48); }
+		}
+		check("mirror Ayame leaf0: spawn pemain 255 utuh, satu boss pl28@40/@48",
+		      mplayers == 3 && mbosses == 1 && mboss == 28 && mboss48 == 28 &&
+		      fb_rd16s(marc, unit_off + 32) == 28);
+		fb_session_test_reset();
+		check("mirror Ayame sesi: descriptor param28 #1 ENEMY #2 PLAYER distinct",
+		      fb_session_begin(28, 28, 10, 2, 0, 1, 0) == 1 &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_ENEMY &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_PLAYER &&
+		      fb_session_descriptor_claim(28) == FB_DESCRIPTOR_SUPPRESS_EXTRA &&
+		      fb_session_end("mirror Ayame simulation") == 1);
+		__atomic_store_n(&repatch_dlc_ayame_ready_shared, 0,
+		                 __ATOMIC_RELEASE);
+		free(mpl); free(marc);
+	}
+
+	/* Mirror Sonsaku30/Ayane29/Rin26/Daidoji25/Kan'u32/
+	 * Naraku33/Kagura34 data asli: placement boss +
+	 * arcade pemain id itu, descriptor ENEMY+PLAYER distinct;
+	 * OFF roster/sesi ditolak persis base. */
+	{
+		static const struct { int id; int *ready; const char *name; }
+		nc[7] = {
+			{ 30, &repatch_dlc_sonsaku_ready_shared, "Sonsaku" },
+			{ 29, &repatch_dlc_ayane29_ready_shared, "Ayane" },
+			{ 26, &repatch_dlc_rin_ready_shared, "Rin" },
+			{ 25, &repatch_dlc_daidoji_ready_shared, "Daidoji" },
+			{ 32, &repatch_dlc_kanu_ready_shared, "Kan'u" },
+			{ 33, &repatch_dlc_naraku_ready_shared, "Naraku" },
+			{ 34, &repatch_dlc_kagura_ready_shared, "True Kagura" },
+		};
+		for (int i = 0; i < 7; i++) {
+			char what[160];
+			uint8_t *mpl = malloc(plen), *marc = malloc(alen);
+			memcpy(mpl, orig, plen);
+			memcpy(marc, arcade_orig, alen);
+			__atomic_store_n(nc[i].ready, 0, __ATOMIC_RELEASE);
+			snprintf(what, sizeof what,
+			         "mirror %s OFF: roster/sesi pl%02d ditolak persis base",
+			         nc[i].name, nc[i].id);
+			check(what, !fb_char_ok(nc[i].id) &&
+			      !fb_session_char_ok(nc[i].id) &&
+			      fb_session_begin(nc[i].id, nc[i].id, 10, 2, 0, 1, 0) == 0);
+			__atomic_store_n(nc[i].ready, 1, __ATOMIC_RELEASE);
+			snprintf(what, sizeof what,
+			         "mirror %s: placement boss pl%02d@40/@48 + arcade pemain ok",
+			         nc[i].name, nc[i].id);
+			int okc = fb_patch_placement(mpl, plen, nc[i].id,
+			                             &old_enemy, &mobs,
+			                             err, sizeof err) == 0 &&
+			          fb_patch_arcade(marc, alen, 25, nc[i].id, 10,
+			                          &old_stage, err, sizeof err) == 0;
+			int mboss = -1, mboss48 = -1, mplayers = 0;
+			for (uint32_t k = 0; k < n0; k++) {
+				const size_t r = (size_t)leaf0 + 16 + (size_t)k * 128;
+				const int id = fb_rd16s(mpl, r + 40);
+				if (id == 255) mplayers++;
+				else { mboss = id; mboss48 = fb_rd16s(mpl, r + 48); }
+			}
+			check(what, okc && mplayers == 3 &&
+			      mboss == nc[i].id && mboss48 == nc[i].id &&
+			      fb_rd16s(marc, unit_off + 32) == nc[i].id);
+			fb_session_test_reset();
+			snprintf(what, sizeof what,
+			         "mirror %s sesi: descriptor #1 ENEMY #2 PLAYER distinct",
+			         nc[i].name);
+			check(what,
+			      fb_session_begin(nc[i].id, nc[i].id, 10, 2, 0, 1, 0) == 1 &&
+			      fb_session_descriptor_claim(nc[i].id) == FB_DESCRIPTOR_ENEMY &&
+			      fb_session_descriptor_claim(nc[i].id) == FB_DESCRIPTOR_PLAYER &&
+			      fb_session_descriptor_claim(nc[i].id) == FB_DESCRIPTOR_SUPPRESS_EXTRA &&
+			      fb_session_end("mirror simulation") == 1);
+			__atomic_store_n(nc[i].ready, 0, __ATOMIC_RELEASE);
+			free(mpl); free(marc);
+		}
+	}
+
+	free(orig); free(pl); free(arcade); free(arcade_orig);
 	printf("%s (%d gagal)\n", fails ? "FAILED" : "all passed", fails);
 	return fails != 0;
 }

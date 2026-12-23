@@ -25,6 +25,7 @@
 #include <string.h>
 #include <time.h>
 #include "hle.h"
+#include "../core/freebattle_session.h"   /* vc234: adhoc CONNECTED hanya selama mendarat pane Nirkabel sesudah exit Free Battle */
 
 enum { NO_MAXSOCK = 128, NO_QUEUE = 64, NO_MAXDGRAM = 65535, NO_MAXEPOLL = 32, NO_EPOLL_IDS = 64, NO_EPHEMERAL = 49152 };
 enum { E_BADF = 9, E_AGAIN = 35, E_DESTADDRREQ = 39, E_PROTONOSUPPORT = 43, E_OPNOTSUPP = 45, E_AFNOSUPPORT = 47, E_ADDRINUSE = 48,
@@ -312,9 +313,29 @@ static int nc_inited;
 static uint32_t nc_next_cid = 1;
 static void hnc_init(Cpu *c) { if (__atomic_exchange_n(&nc_inited, 1, __ATOMIC_ACQ_REL)) { RET(NC_NOT_TERMINATED); return; } RET(0); }
 static void hnc_term(Cpu *c) { __atomic_store_n(&nc_inited, 0, __ATOMIC_RELEASE); RET(0); }
-static void hnc_state(Cpu *c) {   /* Inet/AdhocGetState(int *state) */
+static void hnc_state(Cpu *c) {   /* InetGetState(int *state) */
 	if (!__atomic_load_n(&nc_inited, __ATOMIC_ACQUIRE)) { RET(NC_NOT_INITIALIZED); return; }
 	if (!A0) { RET(NC_INVALID_ADDR); return; }
+	WR32(A0, 0); RET(0);   /* SCE_NETCTL_STATE_DISCONNECTED */
+}
+static void hnc_adhoc_state(Cpu *c) {   /* AdhocGetState(int *state) */
+	if (!__atomic_load_n(&nc_inited, __ATOMIC_ACQUIRE)) { RET(NC_NOT_INITIALIZED); return; }
+	if (!A0) { RET(NC_INVALID_ADDR); return; }
+	/* vc234 popup "Koneksi terputus": hanya selama mendarat
+	 * pane Nirkabel sesudah exit Free Battle adhoc dilaporkan
+	 * CONNECTED (3); selain itu DISCONNECTED asli. Log query
+	 * pertama per generasi membuktikan engage di log HP. */
+	const int generation = fb_adhoc_connected_generation();
+	if (generation > 0) {
+		static int logged_gen;
+		if (__atomic_exchange_n(&logged_gen, generation,
+		                        __ATOMIC_ACQ_REL) != generation)
+			fprintf(stderr,
+			        "    net: AdhocGetState CONNECTED generation=%d (popup koneksi vc234, mendarat pane Nirkabel sesudah exit Free Battle)\n",
+			        generation);
+		WR32(A0, 3); RET(0);   /* SCE_NETCTL_STATE_CONNECTED */
+		return;
+	}
 	WR32(A0, 0); RET(0);   /* SCE_NETCTL_STATE_DISCONNECTED */
 }
 static void hnc_info(Cpu *c) {   /* InetGetInfo(code, info) */
@@ -344,7 +365,7 @@ const HleEntry hle_net_offline[] = {
 	{"sceNetHtons", hn_htons}, {"sceNetNtohs", hn_htons}, {"sceNetHtonl", hn_htonl}, {"sceNetNtohl", hn_htonl},
 	{"sceNetHtonll", hn_swap64}, {"sceNetNtohll", hn_swap64},
 	{"sceNetInetPton", hn_inet_pton}, {"sceNetInetNtop", hn_inet_ntop},
-	{"sceNetCtlInit", hnc_init}, {"sceNetCtlTerm", hnc_term}, {"sceNetCtlInetGetState", hnc_state}, {"sceNetCtlAdhocGetState", hnc_state},
+	{"sceNetCtlInit", hnc_init}, {"sceNetCtlTerm", hnc_term}, {"sceNetCtlInetGetState", hnc_state}, {"sceNetCtlAdhocGetState", hnc_adhoc_state},
 	{"sceNetCtlInetGetInfo", hnc_info}, {"sceNetCtlInetRegisterCallback", hnc_register}, {"sceNetCtlAdhocRegisterCallback", hnc_register},
 	{"sceNetCtlInetUnregisterCallback", hnc_ok}, {"sceNetCtlAdhocUnregisterCallback", hnc_ok}, {"sceNetCtlCheckCallback", hnc_ok},
 	{0, 0},

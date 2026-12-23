@@ -51,6 +51,69 @@ static void test_bind_memo(void) {
 		if (bind_memo_lookup(tab, 3, 0x10000 + i * 0x1000, 0x0c000000, 64, 64, 0, 0, &f))
 			CHECK(f == i);
 	}
+	/* vc215-fix epoch simulation (stutter G85): scene begin no
+	 * longer bumps the serial, so a negative answer stored in
+	 * scene N still hits in scenes N+1..N+K while the target/depth
+	 * tables are structurally unchanged; only a structural bump
+	 * (entry create/repurpose, kind switch, render-scale change)
+	 * invalidates it. Model: 82 distinct textures bound per scene
+	 * (vc215 G85: 277035 scans / 3383 frames ~= 82/frame at ~2.6
+	 * scenes/frame), 300 frames. Old epoch-per-scene rescans
+	 * every texture every scene; new epoch scans each texture
+	 * once until a structural change. */
+	{
+		static BindMemoEntry tab2[BIND_MEMO_SLOTS];
+		const int ntex = 82, frames = 300, scenes_per_frame = 3;
+		long old_scans = 0, new_scans = 0, new_hits = 0;
+		uint64_t old_serial = 1, new_serial = 1;
+		for (int fr = 0; fr < frames; fr++) {
+			for (int sc = 0; sc < scenes_per_frame; sc++) {
+				old_serial++;   /* old: bump at every scene begin */
+				for (int i = 0; i < ntex; i++) {
+					uint32_t data = 0x200000 + (uint32_t)i * 0x8000;
+					uint32_t f;
+					if (!bind_memo_lookup(tab2, old_serial, data,
+					                      0x0c000000, 128, 128, 0, 0, &f)) {
+						old_scans++;
+						bind_memo_store(tab2, old_serial, data,
+						                0x0c000000, 128, 128, 0, 0, 0);
+					}
+				}
+			}
+		}
+		memset(tab2, 0, sizeof tab2);
+		for (int fr = 0; fr < frames; fr++) {
+			if (fr == 150) new_serial++;   /* one structural change mid-run */
+			for (int sc = 0; sc < scenes_per_frame; sc++) {
+				/* new: scene begin does not bump */
+				for (int i = 0; i < ntex; i++) {
+					uint32_t data = 0x200000 + (uint32_t)i * 0x8000;
+					uint32_t f;
+					if (bind_memo_lookup(tab2, new_serial, data,
+					                     0x0c000000, 128, 128, 0, 0, &f))
+						new_hits++;
+					else {
+						new_scans++;
+						bind_memo_store(tab2, new_serial, data,
+						                0x0c000000, 128, 128, 0, 0, 0);
+					}
+				}
+			}
+		}
+		printf("bind-memo vc215-fix sim: old scans %ld, new scans %ld, "
+		       "new hits %ld (300 frames x 3 scenes x 82 tex)\n",
+		       old_scans, new_scans, new_hits);
+		CHECK(old_scans == (long)frames * scenes_per_frame * ntex);
+		CHECK(new_scans < old_scans / 10);   /* once per epoch + direct-mapped collision churn */
+		CHECK(new_hits > old_scans * 9 / 10);
+		/* structural bump still invalidates a stored negative */
+		bind_memo_store(tab2, new_serial, 0x300000, 0x0c000000, 64, 64, 0, 0, 9);
+		uint32_t f = 0;
+		CHECK(bind_memo_lookup(tab2, new_serial, 0x300000, 0x0c000000,
+		                       64, 64, 0, 0, &f) && f == 9);
+		CHECK(!bind_memo_lookup(tab2, new_serial + 1, 0x300000, 0x0c000000,
+		                        64, 64, 0, 0, &f));
+	}
 }
 
 static void test_present_grid(void) {
