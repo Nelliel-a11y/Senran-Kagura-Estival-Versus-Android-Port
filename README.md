@@ -3,35 +3,36 @@
 Port native Android untuk **Senran Kagura: Estival Versus (US, PCSE00787, base v1.00)**,
 berbasis static recompilation Project Nativ / nativ-SP. Bukan emulator.
 
-**v1.0** · package `com.senran.ev` · versionCode 1 · basis internal importer188
-(stamp log `importer188 vc190`).
+**Versi GitHub v1.0** · build internal **vc245** (`importer196-test`,
+versionCode 245, stamp log `vc245+daleman-gate-...`). Penamaan GitHub
+disederhanakan jadi v1.0; vc245 tetap identitas internal untuk log/fallback.
 
 > APK tidak berisi data game. Impor sendiri **PKG + `work.bin`** dari
 > salinan game milikmu. Update/DLC/save diimpor sendiri sebagai ZIP.
+> APK v1.0 (internal vc245) belum terpasang sebagai GitHub Release asset;
+> lihat `PATCH_NOTES-v1.0.md`.
 
 ## Install
 
-1. Install APK v1.0. Package baru: tidak menimpa build lama, data lama
-   tidak otomatis pindah.
+1. Install APK v1.0 menimpa build sebelumnya, jangan uninstall.
 2. Buka aplikasi, impor PKG + `work.bin`, lalu MAIN.
 3. Opsional: impor update/DLC/save dan mod dari menu aplikasi.
 
 ## Fitur inti
 
-- Render 1×/1,5×/2×, Hor+ tanpa crop/squash, Native 45/60, framegen,
-  driver sistem/custom, HUD performa.
+- Render 1×/1,5×/2×, Hor+ tanpa crop/squash, Native 45/60/90/120,
+  framegen, driver sistem/custom, HUD performa.
 - Kontrol Emulator/Macro/Mobile, tombol geser, kamera layar penuh.
 - Bahasa Indonesia ID/EN.
 - MODS ZIP on/off/prioritas, kelompok Umum/Karakter/Kostum/Lainnya.
-- Update/DLC overlay per-entri, cheat HP/SP/Zeni + impor `.psv`.
-- Free Battle lewat Nirkabel: pilih pemain/musuh/tempat, AI lima mode,
-  level 50, tanpa dialog misi.
+- Update/DLC overlay per-entri, cheat HP/SP/Zeni.
+- Free Battle lewat Nirkabel: pilih pemain/musuh/tempat, tanpa dialog misi.
 
 ## Status
 
-Belum terverifikasi penuh di HP. Kostum DLC patch-only belum tampil.
-Endpoint Kirim log kosong (placeholder) — log dikirim manual/SAF.
-Source: `nativ-SP/` + `android-importer/`; aset PNG/FSR disimpan
-`.b64`, pulihkan dengan `python3 tools/restore_binary_assets.py`.
+Belum phone-proven untuk fix vc243–vc245. Bug belum difix (DLC,
+Ayame/Naraku/True Kagura langsung transformasi, misi DLC, popup,
+stuck loading jarang/random, online) dicatat di `PATCH_NOTES-v1.0.md`.
+Source: `nativ-SP/` + `android-importer/`.
 Data game, `work.bin`, keystore, dan mod berlisensi tidak ada di repo.
 Lisensi GPL-2.0-or-later (`LICENSE`, `THIRD_PARTY.md`).

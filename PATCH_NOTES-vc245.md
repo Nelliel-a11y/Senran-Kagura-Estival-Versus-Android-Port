@@ -1,6 +1,7 @@
-# Senran Kagura: Estival Versus — Android Port vc245 (TES)
+# Senran Kagura: Estival Versus — Android Port v1.0
 
-Build tes sementara `importer196-test` versionCode **245**, bukan v197.
+Versi GitHub **v1.0** = build internal **vc245** (`importer196-test`, versionCode 245). Penamaan GitHub dibedakan dari build tes Drive; vc245 tetap dicatat sebagai identitas internal/log.
+
 APK: `importer196-test-vc245.apk`, 32.873.538 byte,
 MD5 `080fb7a99aa2028fa780b88b96743a4f`,
 SHA-256 `63f5e7ad1ddac81ff5efa544c4f42507e86a22c4ea51e7c90eb5711d49cbcf2c`.
