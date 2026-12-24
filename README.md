@@ -1,38 +1,39 @@
 # Senran Kagura: Estival Versus — Android Port
 
-Port native Android untuk **Senran Kagura: Estival Versus (US, PCSE00787, base v1.00)**,
+Port native Android untuk **Senran Kagura: Estival Versus (US, PCSE00787)**,
 berbasis static recompilation Project Nativ / nativ-SP. Bukan emulator.
 
-**Versi GitHub v1.0** · build internal **vc245** (`importer196-test`,
-versionCode 245, stamp log `vc245+daleman-gate-...`). Penamaan GitHub
-disederhanakan jadi v1.0; vc245 tetap identitas internal untuk log/fallback.
+**Versi GitHub v1.1** · build internal **vc252** (`importer196-test`,
+versionCode 252). Build ini menjalankan **eboot update 1.21 secara native**;
+penamaan GitHub disederhanakan jadi v1.1, vc252 tetap identitas internal
+untuk log/fallback.
 
 > APK tidak berisi data game. Impor sendiri **PKG + `work.bin`** dari
-> salinan game milikmu. Update/DLC/save diimpor sendiri sebagai ZIP.
-> APK v1.0 (internal vc245) belum terpasang sebagai GitHub Release asset;
-> lihat `PATCH_NOTES-v1.0.md`.
+> salinan game milikmu. **Update v1.21 wajib terpasang dan ON**; DLC/save
+> diimpor sendiri sebagai ZIP. Base 1.00 saja tetap pakai v1.0 (vc245).
+> Lihat `PATCH_NOTES-v1.1.md`.
 
 ## Install
 
-1. Install APK v1.0 menimpa build sebelumnya, jangan uninstall.
-2. Buka aplikasi, impor PKG + `work.bin`, lalu MAIN.
-3. Opsional: impor update/DLC/save dan mod dari menu aplikasi.
+1. Install APK v1.1 menimpa build sebelumnya, jangan uninstall.
+2. Buka aplikasi, impor PKG + `work.bin`, impor update v1.21, lalu MAIN.
+3. Opsional: impor DLC/save dan mod dari menu aplikasi.
 
 ## Fitur inti
 
-- Render 1×/1,5×/2×, Hor+ tanpa crop/squash, Native 45/60/90/120,
-  framegen, driver sistem/custom, HUD performa.
+- Render 1×/1,5×/2× (sampai 6×), Hor+ tanpa crop/squash,
+  Native 45/60/90/120, framegen, driver sistem/custom, HUD performa.
 - Kontrol Emulator/Macro/Mobile, tombol geser, kamera layar penuh.
 - Bahasa Indonesia ID/EN.
 - MODS ZIP on/off/prioritas, kelompok Umum/Karakter/Kostum/Lainnya.
-- Update/DLC overlay per-entri, cheat HP/SP/Zeni.
+- DLC native 1.21, cheat HP/SP/Zeni.
 - Free Battle lewat Nirkabel: pilih pemain/musuh/tempat, tanpa dialog misi.
+- Compile shader di awal, PGO-use.
 
 ## Status
 
-Belum phone-proven untuk fix vc243–vc245. Bug belum difix (DLC,
-Ayame/Naraku/True Kagura langsung transformasi, misi DLC, popup,
-stuck loading jarang/random, online) dicatat di `PATCH_NOTES-v1.0.md`.
+Gain PGO dan fix animasi UI v1.1 belum phone-proven penuh. Bug yang masih
+ada dicatat di `PATCH_NOTES-v1.1.md`.
 Source: `nativ-SP/` + `android-importer/`.
 Data game, `work.bin`, keystore, dan mod berlisensi tidak ada di repo.
 Lisensi GPL-2.0-or-later (`LICENSE`, `THIRD_PARTY.md`).
