@@ -32,6 +32,12 @@ Baru diuji pada GPU Mali. GPU Adreno belum diuji.
 - **Unisoc T612, RAM 4 GB** — resolusi 1x, sekitar 28–30 FPS
 - **Helio G80, RAM 4 GB** — resolusi 1x, sekitar 20–30 FPS
 
+### Kontributor
+
+- Nelliel
+- Muse (AI)
+- Claude (AI)
+
 ---
 
 ## English
@@ -65,6 +71,12 @@ Tested only on Mali GPUs so far. Adreno GPUs have not been tested yet.
 - **Unisoc T820, 8 GB RAM** — 2x resolution, around 45–60 FPS
 - **Unisoc T612, 4 GB RAM** — 1x resolution, around 28–30 FPS
 - **Helio G80, 4 GB RAM** — 1x resolution, around 20–30 FPS
+
+### Contributors
+
+- Nelliel
+- Muse (AI)
+- Claude (AI)
 
 ---
 
