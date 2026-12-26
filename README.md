@@ -1,39 +1,35 @@
-# Senran Kagura: Estival Versus — Android Port
+# Senran Kagura: Estival Versus Recompile (PS Vita)
 
-Port native Android untuk **Senran Kagura: Estival Versus (US, PCSE00787)**,
-berbasis static recompilation Project Nativ / nativ-SP. Bukan emulator.
+Port Android native ARM64 dari versi PS Vita, dibuat menggunakan AI dengan basis Project Nativ. Karena masih dalam pengembangan, kemungkinan masih ada bug. Pengaturan di dalamnya mirip emulator.
 
-**Versi GitHub v1.1** · build internal **vc252** (`importer196-test`,
-versionCode 252). Build ini menjalankan **eboot update 1.21 secara native**;
-penamaan GitHub disederhanakan jadi v1.1, vc252 tetap identitas internal
-untuk log/fallback.
+> APK tidak berisi data game. Impor sendiri PKG dan `work.bin` dari salinan game milikmu.
 
-> APK tidak berisi data game. Impor sendiri **PKG + `work.bin`** dari
-> salinan game milikmu. **Update v1.21 wajib terpasang dan ON**; DLC/save
-> diimpor sendiri sebagai ZIP. Base 1.00 saja tetap pakai v1.0 (vc245).
-> Lihat `PATCH_NOTES-v1.1.md`.
+## Fitur
 
-## Install
+- Hor+ fullscreen tanpa gambar gepeng
+- Native 30–120 FPS dan frame generation
+- Mod loader
+- Bahasa Indonesia
+- Native ARM64
+- Free Battle
 
-1. Install APK v1.1 menimpa build sebelumnya, jangan uninstall.
-2. Buka aplikasi, impor PKG + `work.bin`, impor update v1.21, lalu MAIN.
-3. Opsional: impor DLC/save dan mod dari menu aplikasi.
+## Versi aplikasi
 
-## Fitur inti
+- **v1.0** — hanya membutuhkan base game.
+- **v1.1+** — wajib memasang patch dan DLC.
 
-- Render 1×/1,5×/2× (sampai 6×), Hor+ tanpa crop/squash,
-  Native 45/60/90/120, framegen, driver sistem/custom, HUD performa.
-- Kontrol Emulator/Macro/Mobile, tombol geser, kamera layar penuh.
-- Bahasa Indonesia ID/EN.
-- MODS ZIP on/off/prioritas, kelompok Umum/Karakter/Kostum/Lainnya.
-- DLC native 1.21, cheat HP/SP/Zeni.
-- Free Battle lewat Nirkabel: pilih pemain/musuh/tempat, tanpa dialog misi.
-- Compile shader di awal, PGO-use.
+Perbedaan keduanya hanya pada beberapa fitur. Performa keduanya hampir sama, jadi disarankan mencoba **v1.0** terlebih dahulu, kemudian memperbarui ke **v1.1+**.
 
-## Status
+Compile shader saat pertama kali bermain dapat dimatikan jika tidak ingin menunggu terlalu lama.
 
-Gain PGO dan fix animasi UI v1.1 belum phone-proven penuh. Bug yang masih
-ada dicatat di `PATCH_NOTES-v1.1.md`.
-Source: `nativ-SP/` + `android-importer/`.
-Data game, `work.bin`, keystore, dan mod berlisensi tidak ada di repo.
-Lisensi GPL-2.0-or-later (`LICENSE`, `THIRD_PARTY.md`).
+## Performa
+
+Baru diuji pada GPU Mali. GPU Adreno belum diuji.
+
+- **Unisoc T820, RAM 8 GB** — resolusi 2x, sekitar 45–60 FPS
+- **Unisoc T612, RAM 4 GB** — resolusi 1x, sekitar 28–30 FPS
+- **Helio G80, RAM 4 GB** — resolusi 1x, sekitar 20–30 FPS
+
+## Lisensi
+
+GPL-2.0-or-later. Lihat `LICENSE` dan `THIRD_PARTY.md`.
