@@ -1,5 +1,7 @@
 # Senran Kagura: Estival Versus Recompile (PS Vita)
 
+[![Project Nativ](https://img.shields.io/badge/Project%20Nativ-GitHub-blue)](https://github.com/TheLostPantheon/nativ)
+
 ## Bahasa Indonesia
 
 Port Android native ARM64 dari versi PS Vita, dibuat menggunakan AI dengan basis Project Nativ. Karena masih dalam pengembangan, kemungkinan masih ada bug. Pengaturan di dalamnya mirip emulator.
